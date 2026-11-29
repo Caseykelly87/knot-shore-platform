@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Acceptance test for the whole platform. Starts from empty volumes,
 # builds and runs the stack, checks that the API serves the live ETL
-# output, that the API and the portal return the canary values and that
-# the detection report carries the seed-43 holdout, then tears everything
-# down. Prints PASS or the first failing check.
+# output, that the API and the portal return the canary values, that
+# the detection report carries the seed-43 holdout and that the warehouse
+# dbt build passed, then tears everything down. Prints PASS or the first
+# failing check.
 #
 # Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
 # Set KEEP_UP=1 to leave the stack running after a pass.
@@ -60,13 +61,13 @@ check() {
   echo "  ok  $label = $got"
 }
 
-echo "1/5 Removing any earlier stack and its volumes"
+echo "1/6 Removing any earlier stack and its volumes"
 docker compose down -v --remove-orphans >/dev/null 2>&1
 
-echo "2/5 Building images, running both sim runs then etl, starting api (first build takes several minutes)"
+echo "2/6 Building images, running both sim runs then etl, starting api (first build takes several minutes)"
 docker compose up -d --build || fail "docker compose up: a build failed, sim-engine, sim-engine-holdout or etl exited non-zero, or the api never became healthy"
 
-echo "3/5 Waiting for the portal healthcheck"
+echo "3/6 Waiting for the portal healthcheck"
 portal=$(docker compose ps -q portal)
 for _ in $(seq 1 36); do
   [ "$(docker inspect -f '{{.State.Health.Status}}' "$portal" 2>/dev/null)" = healthy ] && break
@@ -74,7 +75,7 @@ for _ in $(seq 1 36); do
 done
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$portal" 2>/dev/null)" = healthy ] || fail "portal not healthy after 3 minutes"
 
-echo "4/5 Checking the API"
+echo "4/6 Checking the API"
 check "api /health mode" "$API/health" live grocery_pipeline mode
 check "api 2025 net sales" "$API/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "api anomaly flags" "$API/anomalies?limit=1" "$FLAGS" total
@@ -91,7 +92,7 @@ check "api holdout injected store-days" "$DQ" "$HOLDOUT_INJECTED" holdout global
 check "api holdout store-days caught" "$DQ" "$HOLDOUT_CAUGHT" holdout global matched_pairs
 check "api holdout false positives" "$DQ" "$HOLDOUT_FALSE_POSITIVES" holdout false_positives
 
-echo "5/5 Checking the portal"
+echo "5/6 Checking the portal"
 check "portal /api/health mode" "$PORTAL/api/health" live grocery_pipeline mode
 check "portal 2025 net sales" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "portal anomaly flags" "$PORTAL/api/anomalies?limit=1" "$FLAGS" total
@@ -104,6 +105,25 @@ case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it is serving fixtur
 case $home in *"Fallback"*) fail "portal / says Fallback: it could not reach the api and served fixtures" ;; esac
 case $home in *"Live Data"*) ;; *) fail "portal / does not contain Live Data" ;; esac
 echo "  ok  portal / says Live Data"
+
+# Nothing waits for the warehouse service, so wait for it here. It
+# starts when etl exits and usually finishes before the portal is up.
+echo "6/6 Checking the warehouse dbt build"
+warehouse=$(docker compose ps -a -q warehouse)
+[ -n "$warehouse" ] || fail "warehouse: compose created no container (did etl exit 0?)"
+for _ in $(seq 1 60); do
+  [ "$(docker inspect -f '{{.State.Status}}' "$warehouse" 2>/dev/null)" = exited ] && break
+  sleep 5
+done
+state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$warehouse" 2>/dev/null)
+case $state in
+  "exited 0") ;;
+  exited*) fail "warehouse: dbt build exited ${state#exited }: a model or a data test failed (see the warehouse-1 lines below)" ;;
+  *) fail "warehouse: still '$state' after 5 minutes" ;;
+esac
+summary=$(docker compose logs --no-color warehouse | grep -o 'PASS=[0-9]*.*TOTAL=[0-9]*' | tail -n 1)
+[ -n "$summary" ] || fail "warehouse: exited 0 but printed no dbt summary line"
+echo "  ok  warehouse dbt build exited 0: $summary"
 
 if [ "${KEEP_UP:-0}" = 1 ]; then
   echo "PASS (stack left running: $PORTAL)"
