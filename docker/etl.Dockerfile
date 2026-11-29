@@ -1,8 +1,8 @@
 # economic-data-etl canonical pipeline.
 #
-# One-shot service: reads the simulation engine's CSV output, builds the
-# four canonical parquets and detection_quality.json in the shared
-# canonical volume, then exits.
+# One-shot service: reads the simulation engine's CSV output (seed 42,
+# and seed 43 as the holdout), builds the four canonical parquets and
+# detection_quality.json in the shared canonical volume, then exits.
 
 FROM python:3.12-slim
 
@@ -35,7 +35,13 @@ USER appuser
 # build_canonical_fixtures.py runs sim_cli, detect_cli (with the
 # promotions file from the sim output) and evaluate_detection.py into a
 # staging folder inside --output-dir, then moves the five files into
-# place. It exits non-zero if any step fails.
+# place. It exits non-zero if any step fails. The holdout options run
+# sim_cli and detect_cli on the seed-43 tree with the same rules file and
+# add the holdout block to detection_quality.json; the four parquets come
+# from the seed-42 tree only.
 CMD python scripts/build_canonical_fixtures.py \
  --sim-output-root /data/sim-output \
- --output-dir /data/canonical
+ --output-dir /data/canonical \
+ --training-seed 42 \
+ --holdout-sim-output-root /data/sim-output-seed43 \
+ --holdout-seed 43

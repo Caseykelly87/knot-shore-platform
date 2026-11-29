@@ -7,11 +7,11 @@
 #   sim-engine          (one-shot)  seed 42 daily CSVs to sim-output
 #   sim-engine-holdout  (one-shot)  seed 43 daily CSVs to sim-output-seed43
 #        v
-#   etl         (one-shot)  writes the canonical files to the canonical volume
+#   etl                 (one-shot)  canonical files, with the seed-43
+#        v                          holdout scored, to canonical
+#   api                 (service)   serves the canonical files on :8000
 #        v
-#   api         (service)   serves the canonical files on :8000
-#        v
-#   portal      (service)   renders the dashboards on :3000 from the api
+#   portal              (service)   renders the dashboards on :3000
 
 name: knot-shore-platform
 
@@ -46,9 +46,12 @@ services:
       dockerfile: ../../docker/etl.Dockerfile
     volumes:
       - sim-output:/data/sim-output:ro
+      - sim-output-seed43:/data/sim-output-seed43:ro
       - canonical:/data/canonical
     depends_on:
       sim-engine:
+        condition: service_completed_successfully
+      sim-engine-holdout:
         condition: service_completed_successfully
 
   api:
