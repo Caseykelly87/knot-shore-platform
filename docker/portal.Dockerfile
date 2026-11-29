@@ -1,8 +1,10 @@
 # knot-shore-portal.
 #
 # Long-running Next.js dashboard, built and served through the standalone
-# output target. API_MODE and API_BASE_URL are read at runtime, so the
-# same image runs online (compose) or offline (bundled fixtures).
+# output target. The image is built in online mode: the data pages are
+# rendered per request from the API at API_BASE_URL, which compose sets
+# for the running container. The offline demo on bundled fixtures is the
+# Vercel deployment built from the portal repo.
 #
 # Node 22 and pnpm 9 match the portal's engines field and CI. Fonts and
 # Mermaid are bundled packages, so the build needs no network beyond the
@@ -23,6 +25,10 @@ RUN pnpm install --frozen-lockfile
 FROM base AS builder
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
+# Online mode makes Next render the data pages per request. Without it
+# they are prerendered from fixtures at build time. No API is needed
+# while building.
+ENV API_MODE=online
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN pnpm build
