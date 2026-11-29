@@ -1,16 +1,18 @@
-# Knot Shore Grocery Platform — end-to-end orchestration.
+# Knot Shore Grocery Platform: end-to-end orchestration.
 #
 # The four services form a one-direction pipeline. The two one-shot
 # services run in sequence and exit; the two long-running services start
 # once their upstream data is in place:
 #
-#   sim-engine  (one-shot)  generates daily CSV output
+#   sim-engine  (one-shot)  writes daily CSVs to the sim-output volume
 #        v
-#   etl         (one-shot)  builds the canonical parquets
+#   etl         (one-shot)  writes the canonical files to the canonical volume
 #        v
-#   api         (service)   serves the canonical parquets
+#   api         (service)   serves the canonical files on :8000
 #        v
-#   portal      (service)   renders the dashboard from the api
+#   portal      (service)   renders the dashboards on :3000 from the api
+
+name: knot-shore-platform
 
 services:
   sim-engine:
@@ -41,29 +43,23 @@ services:
     volumes:
       - canonical:/data/canonical:ro
     environment:
-      # The four canonical parquet paths select online mode: when all
-      # four resolve to readable files, /health reports mode "online".
+      # One path per canonical file. /health reports mode "live" only
+      # when all five resolve to readable files here; a missing file is
+      # served from the bundled copy and the mode becomes "mixed".
+      # No DB_* variables are set: the macro database is not part of
+      # this platform, so /health reports it as not_configured.
       STORE_METRICS_PATH: /data/canonical/store_daily_metrics.parquet
-      ANOMALY_FLAGS_PATH: /data/canonical/anomaly_flags.parquet
       DEPARTMENT_METRICS_PATH: /data/canonical/department_daily_metrics.parquet
+      ANOMALY_FLAGS_PATH: /data/canonical/anomaly_flags.parquet
       DIM_STORES_PATH: /data/canonical/dim_stores.parquet
-      # The macro pipeline's Postgres is out of scope for this platform.
-      # Settings still requires these to construct, and the SQLAlchemy
-      # engine is created lazily, so the API serves the grocery side
-      # normally; /health reports the macro pipeline as unavailable,
-      # which is the "degraded" (HTTP 200) case. DB_HOST is a literal
-      # address that refuses connections immediately — this keeps the
-      # /health macro probe fast, where a bogus hostname would stall
-      # every probe on a slow DNS lookup.
-      DB_HOST: 127.0.0.1
-      DB_NAME: unused
-      DB_USER: unused
-      DB_PASSWORD: unused
+      DETECTION_QUALITY_PATH: /data/canonical/detection_quality.json
     depends_on:
       etl:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      # /health answers 503 when a grocery file cannot be read, and
+      # urlopen raises on any non-2xx status.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -82,6 +78,14 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      # /api/health relays the api's /health, so the portal is healthy
+      # only while it can reach the api.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
 
 volumes:
   sim-output:

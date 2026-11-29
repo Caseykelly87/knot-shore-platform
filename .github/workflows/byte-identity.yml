@@ -1,18 +1,25 @@
 name: byte-identity
 
+# Static cross-repo checks between the pinned ETL and API: the API's
+# bundled fixtures must equal the ETL's canonical files, and the
+# constants the API copies from the ETL must still match their source.
 on:
   push:
-    branches:
-      - dev
-      - main
+    branches: [dev, main]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
-    branches:
-      - dev
-      - main
+    branches: [dev, main]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify-canonical-byte-identity:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository with submodules
         uses: actions/checkout@v4
@@ -20,135 +27,11 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Compare ETL canonical artifacts against API fixtures
+      - name: Compare the five canonical files between ETL and API
         shell: bash
-        run: |
-          set -euo pipefail
+        run: bash scripts/check_byte_identity.sh
 
-          etl_canonical_dir="services/etl/data/processed/canonical"
-          api_fixtures_dir="services/api/app/fixtures"
-
-          if [ ! -d "$etl_canonical_dir" ]; then
-            echo "ETL canonical directory not found: $etl_canonical_dir"
-            exit 1
-          fi
-          if [ ! -d "$api_fixtures_dir" ]; then
-            echo "API fixtures directory not found: $api_fixtures_dir"
-            exit 1
-          fi
-
-          shopt -s nullglob
-          etl_parquets=("$etl_canonical_dir"/*.parquet)
-          shopt -u nullglob
-
-          if [ "${#etl_parquets[@]}" -eq 0 ]; then
-            echo "No .parquet files found in $etl_canonical_dir"
-            exit 1
-          fi
-
-          matched=0
-          mismatched=0
-          missing=0
-          total=0
-
-          for etl_parquet in "${etl_parquets[@]}"; do
-            total=$((total + 1))
-            parquet_name=$(basename "$etl_parquet")
-            api_parquet="$api_fixtures_dir/$parquet_name"
-
-            if [ ! -f "$api_parquet" ]; then
-              echo "MISSING: $parquet_name in $api_fixtures_dir"
-              missing=$((missing + 1))
-              continue
-            fi
-
-            etl_hash=$(sha256sum "$etl_parquet" | awk '{print $1}')
-            api_hash=$(sha256sum "$api_parquet" | awk '{print $1}')
-
-            if [ "$etl_hash" = "$api_hash" ]; then
-              printf 'MATCH    %s  %s\n' "$parquet_name" "$etl_hash"
-              matched=$((matched + 1))
-            else
-              echo "MISMATCH $parquet_name"
-              echo "  ETL canonical ($etl_parquet): $etl_hash"
-              echo "  API fixture   ($api_parquet): $api_hash"
-              mismatched=$((mismatched + 1))
-            fi
-          done
-
-          shopt -s nullglob
-          api_parquets=("$api_fixtures_dir"/*.parquet)
-          shopt -u nullglob
-
-          for api_parquet in "${api_parquets[@]}"; do
-            parquet_name=$(basename "$api_parquet")
-            etl_parquet="$etl_canonical_dir/$parquet_name"
-            if [ ! -f "$etl_parquet" ]; then
-              echo "ORPHAN: $parquet_name in $api_fixtures_dir has no counterpart in $etl_canonical_dir"
-              missing=$((missing + 1))
-            fi
-          done
-
-          # JSON artifacts are text: Git's `* text=auto` normalizes them to LF
-          # in the index, but a Windows working tree restores CRLF. Normalize
-          # line endings before hashing so the comparison reflects content,
-          # not the committer's platform. Parquets are binary and bypass
-          # autocrlf entirely, so they're hashed raw.
-          json_matched=0
-          json_mismatched=0
-          json_missing=0
-          json_total=0
-
-          shopt -s nullglob
-          etl_jsons=("$etl_canonical_dir"/*.json)
-          shopt -u nullglob
-
-          for etl_json in "${etl_jsons[@]}"; do
-            json_total=$((json_total + 1))
-            json_name=$(basename "$etl_json")
-            api_json="$api_fixtures_dir/$json_name"
-
-            if [ ! -f "$api_json" ]; then
-              echo "MISSING: $json_name in $api_fixtures_dir"
-              json_missing=$((json_missing + 1))
-              continue
-            fi
-
-            etl_hash=$(sed 's/\r$//' "$etl_json" | sha256sum | awk '{print $1}')
-            api_hash=$(sed 's/\r$//' "$api_json" | sha256sum | awk '{print $1}')
-
-            if [ "$etl_hash" = "$api_hash" ]; then
-              printf 'MATCH    %s  %s  (lf-normalized)\n' "$json_name" "$etl_hash"
-              json_matched=$((json_matched + 1))
-            else
-              echo "MISMATCH $json_name (lf-normalized)"
-              echo "  ETL canonical ($etl_json): $etl_hash"
-              echo "  API fixture   ($api_json): $api_hash"
-              json_mismatched=$((json_mismatched + 1))
-            fi
-          done
-
-          shopt -s nullglob
-          api_jsons=("$api_fixtures_dir"/*.json)
-          shopt -u nullglob
-
-          for api_json in "${api_jsons[@]}"; do
-            json_name=$(basename "$api_json")
-            etl_json="$etl_canonical_dir/$json_name"
-            if [ ! -f "$etl_json" ]; then
-              echo "ORPHAN: $json_name in $api_fixtures_dir has no counterpart in $etl_canonical_dir"
-              json_missing=$((json_missing + 1))
-            fi
-          done
-
-          if [ "$mismatched" -gt 0 ] || [ "$missing" -gt 0 ] || [ "$json_mismatched" -gt 0 ] || [ "$json_missing" -gt 0 ]; then
-            echo ""
-            echo "Byte-identity check failed:"
-            echo "  parquets: $mismatched mismatched, $missing missing or orphan."
-            echo "  json:     $json_mismatched mismatched, $json_missing missing or orphan."
-            exit 1
-          fi
-
-          echo ""
-          echo "$matched of $total canonical parquets match between ETL and API."
-          echo "$json_matched of $json_total canonical json artifacts match between ETL and API (lf-normalized)."
+      # Standard library only, so the runner's python3 is enough.
+      - name: Check the constants the API copies from the ETL
+        shell: bash
+        run: python3 services/api/scripts/check_etl_contract.py services/etl
