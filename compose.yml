@@ -1,10 +1,11 @@
 # Knot Shore Grocery Platform: end-to-end orchestration.
 #
-# The four services form a one-direction pipeline. The two one-shot
-# services run in sequence and exit; the two long-running services start
-# once their upstream data is in place:
+# The services form a one-direction pipeline. The one-shot services
+# run in order and exit; the two long-running services start once their
+# upstream data is in place:
 #
-#   sim-engine  (one-shot)  writes daily CSVs to the sim-output volume
+#   sim-engine          (one-shot)  seed 42 daily CSVs to sim-output
+#   sim-engine-holdout  (one-shot)  seed 43 daily CSVs to sim-output-seed43
 #        v
 #   etl         (one-shot)  writes the canonical files to the canonical volume
 #        v
@@ -21,6 +22,23 @@ services:
       dockerfile: ../../docker/sim-engine.Dockerfile
     volumes:
       - sim-output:/data/sim-output
+
+  # The same image run on seed 43 into its own volume, over the same
+  # window. The ETL scores this tree with the thresholds fitted on seed 42
+  # and reports it as the holdout. init and backfill share the seed
+  # because the promotion schedule depends on the init seed.
+  sim-engine-holdout:
+    build:
+      context: ./services/sim-engine
+      dockerfile: ../../docker/sim-engine.Dockerfile
+    volumes:
+      - sim-output-seed43:/data/sim-output-seed43
+    command:
+      - sh
+      - -c
+      - >-
+        python -m knot_shore init --seed 43 --output /data/sim-output-seed43
+        && python -m knot_shore backfill --seed 43 --start-date 2024-01-01 --days 731 --output /data/sim-output-seed43
 
   etl:
     build:
@@ -89,6 +107,7 @@ services:
 
 volumes:
   sim-output:
+  sim-output-seed43:
   canonical:
 
 networks:
