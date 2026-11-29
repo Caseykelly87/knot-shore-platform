@@ -17,6 +17,8 @@ What one run produces:
 - 2025 net sales of $231,189,103.51 across the 8 stores
   ($225,516,853.87 in 2024).
 
+![Platform dashboard](docs/images/dashboard.png)
+
 ## Quick start
 
 You need Git and Docker with Compose v2 (the `docker compose` command).
@@ -107,6 +109,30 @@ graph LR
 This is start ordering, not scheduling: the pipeline runs once per `up`,
 with no retries, no schedule and no partial reruns.
 
+## The portal
+
+With the stack up, `http://localhost:3000` shows the data the pipeline
+just produced.
+
+The dashboard (`/`) gives platform-wide totals, the top stores and the
+exception counts by severity.
+
+![Dashboard](docs/images/dashboard.png)
+
+Each store has its own page (`/stores/1` to `/stores/8`) with its sales,
+departments and flags.
+
+![Stores drilldown](docs/images/stores-drilldown.png)
+
+The exceptions page (`/exceptions`) lists the detection flags and
+filters them by severity, store and rule.
+
+![Exceptions](docs/images/exceptions.png)
+
+The about pages explain the engineering choices.
+
+![About: engineering decisions](docs/images/about-decisions.png)
+
 ## Data contract
 
 The `canonical` volume holds the five files the API serves:
@@ -171,6 +197,20 @@ with the injected days left out, so these figures are a regression check
 on the sim, not an estimate of accuracy on real data.
 `detection_quality.json` says the same in its `scope` field.
 
+![Detection quality](docs/images/detection-quality.png)
+
+Decision record
+[0005](docs/decisions/0005-thresholds-from-clean-store-days.md) explains
+how the thresholds were derived and what the report does not show.
+
+## Design decisions
+
+Seven short records in [`docs/decisions`](docs/decisions/README.md) cover
+the choices behind this platform: the seeded simulator, files as the
+interface between services, the fixtures bundled in the API, the portal's
+two modes, how detection thresholds are derived, the one-repository-per-
+service layout and the one-shot batch run.
+
 ## Service repositories
 
 Each submodule is its own repository with its own CI, tests and README.
@@ -215,6 +255,11 @@ together.
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`.
+
+## Contributing
+
+Branch, commit and check conventions are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Changes to this repository are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Troubleshooting
 
