@@ -1,282 +1,140 @@
 #!/usr/bin/env python3
-"""Drift guard for the platform README.
+"""Check the platform README and compose file against the pinned services.
 
-Every service repo guards its own README test count with a
-``tests/test_docs_count.py`` that compares the README number against a
-live ``--collect-only``. The orchestration README, which summarizes all
-four services plus portal-derived facts (decision count, about-page set)
-and the detection rule set, had no equivalent guard. This script is that
-guard: it asserts the platform README's cross-cutting claims still match
-their sources in the checked-out submodules.
+Each fact is read from its source in the checked-out submodules, never
+from a number typed into this script:
 
-What it checks, and where each fact comes from:
+1. Detection rules: every rule id in the ETL's ``src/schemas.py``
+   ``RULE_IDS`` is named in the README.
+2. Canonical counts: the flag total and the store-day row count in the
+   ETL's committed ``detection_quality.json`` appear in the README.
+3. Date window: the sim CLI's default backfill window (end date and day
+   count in ``cli.py``) appears in the README, and the sim Dockerfile
+   generates exactly that window.
+4. API paths: every ``*_PATH`` setting the API reads for a grocery file
+   is set in ``compose.yml``.
+5. About pages: every ``/about/<page>`` the README links exists as a
+   route in the portal.
 
-1. Per-service test counts. The authoritative live count lives in each
-   service's own suite; running four ``pytest --collect-only`` passes in
-   CI is heavy and, for the sim engine, flaky — three of its 142 tests
-   need the optional SQLAlchemy extra and a bare checkout collects 139.
-   Rather than re-run the suites, this guard cross-checks the platform
-   README against each submodule's own README headline (which that
-   service's own guard keeps honest against its live count). The chain is
-   transitive: platform README == submodule README == live count, as long
-   as the submodule is pinned at a commit whose own guard passed. Residual
-   gap: if a submodule's own count guard is wrong or absent, this guard
-   inherits that. That is the trade for an environment-stable check that
-   needs no service dependencies and no optional extras.
-
-2. Decision count. Derived live from ``lib/about/decisions.ts`` in the
-   portal submodule (the source of truth the about page renders) and
-   asserted against the README's "N architectural decisions".
-
-3. About-page set. Derived live from the portal's ``app/about/*`` route
-   directories and asserted against the README's page count and the
-   named sub-page list.
-
-4. Detection framing. Asserts the README names the department-grain rules
-   (``gross_margin_band``, ``department_reconciliation``) and states the
-   nine-defined / six-firing framing, so a future detection change that
-   the README doesn't reflect fails here.
-
-5. ``.gitmodules`` branch tracking. The README claims ``--remote`` tracks
-   each service's ``main``; this asserts ``.gitmodules`` actually declares
-   ``branch = main`` for all four and that the URLs carry the ``.git``
-   suffix.
-
-Run from anywhere; paths resolve relative to the repo root. Exits 0 when
-every claim holds, 1 (listing each failure) otherwise.
+Standard library only. Run from anywhere; exits 0 when every check holds
+and 1, listing each failure, otherwise.
 """
 
 from __future__ import annotations
 
+import ast
+import json
 import re
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-README = REPO_ROOT / "README.md"
-GITMODULES = REPO_ROOT / ".gitmodules"
-SERVICES = REPO_ROOT / "services"
+ROOT = Path(__file__).resolve().parent.parent
+SERVICES = ROOT / "services"
+README = ROOT / "README.md"
+COMPOSE = ROOT / "compose.yml"
+SIM_DOCKERFILE = ROOT / "docker" / "sim-engine.Dockerfile"
 
-# Expected per-service full-suite counts. These are the released-state
-# headline numbers; the guard verifies both the submodule README and the
-# platform README still agree with them.
-EXPECTED_SERVICE_TESTS = {
-    "sim-engine": 142,
-    "etl": 287,
-    "api": 180,
-    "portal": 222,
-}
-EXPECTED_TOTAL = sum(EXPECTED_SERVICE_TESTS.values())  # 831
-
-# Regex that pulls each submodule README's own headline count.
-SUBMODULE_COUNT_PATTERNS = {
-    "sim-engine": r"test suite has (\d+) tests",
-    "etl": r"contains (\d+) tests",
-    "api": r"all (\d+) tests",
-    "portal": r"\((\d+) tests across \d+ files\)",
-}
-
-# The department-grain rules whose omission was the original drift, plus
-# the firing-rule framing the README must carry.
-REQUIRED_RULE_NAMES = ("gross_margin_band", "department_reconciliation")
-
-WORD_TO_NUM = {
-    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-}
-
-# The about route set the README's count and list must match.
-EXPECTED_ABOUT_PAGES = {
-    "architecture", "decisions", "detection-quality", "lessons",
-    "operations", "sim-engine", "etl", "api", "portal",
-}
-PER_SERVICE_PAGES = {"sim-engine", "etl", "api", "portal"}
+ETL_SCHEMAS = SERVICES / "etl" / "src" / "schemas.py"
+ETL_QUALITY = SERVICES / "etl" / "data" / "processed" / "canonical" / "detection_quality.json"
+SIM_CLI = SERVICES / "sim-engine" / "src" / "knot_shore" / "cli.py"
+API_CONFIG = SERVICES / "api" / "app" / "core" / "config.py"
+PORTAL_ABOUT = SERVICES / "portal" / "app" / "about"
 
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def check_service_counts(readme: str, failures: list[str]) -> None:
-    """Per-service counts: submodule headline == expected == in platform README."""
-    for service, expected in EXPECTED_SERVICE_TESTS.items():
-        sub_readme = SERVICES / service / "README.md"
-        if not sub_readme.is_file():
-            failures.append(
-                f"[counts] submodule README missing: {sub_readme} "
-                f"(is the submodule checked out?)"
-            )
+def _module_constant(path: Path, name: str) -> object:
+    """Value of a top-level ``NAME = <literal>`` or annotated assignment."""
+    for node in ast.parse(_read(path)).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        else:
             continue
-        text = _read(sub_readme)
-        match = re.search(SUBMODULE_COUNT_PATTERNS[service], text)
-        if not match:
-            failures.append(
-                f"[counts] could not find a test-count headline in "
-                f"{service}/README.md (pattern: "
-                f"{SUBMODULE_COUNT_PATTERNS[service]!r})"
-            )
-            continue
-        found = int(match.group(1))
-        if found != expected:
-            failures.append(
-                f"[counts] {service}/README.md headline is {found}, "
-                f"expected {expected}"
-            )
-        if not re.search(rf"\b{expected}\b", readme):
-            failures.append(
-                f"[counts] platform README does not cite {service}'s "
-                f"{expected} tests"
-            )
-
-    if EXPECTED_TOTAL != 831:
-        failures.append(
-            f"[counts] expected per-service counts sum to {EXPECTED_TOTAL}, "
-            f"not 831"
-        )
+        if isinstance(target, ast.Name) and target.id == name:
+            return ast.literal_eval(value)
+    raise LookupError(f"{name} not found in {path}")
 
 
-def check_decision_count(readme: str, failures: list[str]) -> None:
-    """README decision count must match the entries in decisions.ts."""
-    decisions = SERVICES / "portal" / "lib" / "about" / "decisions.ts"
-    if not decisions.is_file():
-        failures.append(f"[decisions] source missing: {decisions}")
+def check_rules(readme: str, failures: list[str]) -> None:
+    rule_ids = _module_constant(ETL_SCHEMAS, "RULE_IDS")
+    for rule_id in rule_ids:
+        if f"`{rule_id}`" not in readme:
+            failures.append(f"[rules] README does not name `{rule_id}` (ETL RULE_IDS)")
+
+
+def check_counts(readme: str, failures: list[str]) -> None:
+    quality = json.loads(_read(ETL_QUALITY))
+    for key in ("total_flags", "total_metric_rows"):
+        stated = f"{quality[key]:,}"
+        if not re.search(rf"(?<![\d,]){re.escape(stated)}(?![\d,])", readme):
+            failures.append(
+                f"[counts] README does not cite {key} = {stated} "
+                f"(ETL detection_quality.json)"
+            )
+
+
+def check_window(readme: str, failures: list[str]) -> None:
+    source = _read(SIM_CLI)
+    end = re.search(r"^DEFAULT_BACKFILL_END_DATE = date\((\d+), (\d+), (\d+)\)", source, re.M)
+    days = re.search(r"^DEFAULT_BACKFILL_DAYS = (\d+)", source, re.M)
+    if not end or not days:
+        failures.append("[window] sim cli.py default backfill window not found")
         return
-    # Each DecisionEntry begins with an indented `title: "..."`. The
-    # interface declaration uses `title: string;` (no quote), so anchoring
-    # on the opening quote counts entries and not the type definition.
-    entry_count = len(re.findall(r'^\s+title:\s*"', _read(decisions), re.M))
-    match = re.search(r"(\d+) architectural decisions", readme)
-    if not match:
-        failures.append(
-            "[decisions] platform README has no 'N architectural decisions' "
-            "claim to check"
-        )
-        return
-    stated = int(match.group(1))
-    if stated != entry_count:
-        failures.append(
-            f"[decisions] README says {stated} architectural decisions; "
-            f"decisions.ts has {entry_count}"
-        )
+    end_date = date(*(int(part) for part in end.groups()))
+    day_count = int(days.group(1))
+    start_date = end_date - timedelta(days=day_count - 1)
+    for text in (start_date.isoformat(), end_date.isoformat()):
+        if text not in readme:
+            failures.append(f"[window] README does not state the sim window date {text}")
+    dockerfile = _read(SIM_DOCKERFILE)
+    wanted = f"--start-date {start_date.isoformat()} --days {day_count}"
+    if wanted not in dockerfile:
+        failures.append(f"[window] sim-engine.Dockerfile does not run backfill {wanted}")
+
+
+def check_api_paths(failures: list[str]) -> None:
+    settings = re.findall(r'GroceryFile\(\s*"(\w+_PATH)"', _read(API_CONFIG))
+    if not settings:
+        failures.append("[compose] no GroceryFile settings found in the API config")
+    compose = _read(COMPOSE)
+    for setting in settings:
+        if not re.search(rf"^\s+{setting}:\s*\S", compose, re.M):
+            failures.append(f"[compose] {setting} (API grocery file) is not set in compose.yml")
 
 
 def check_about_pages(readme: str, failures: list[str]) -> None:
-    """README about-page count and list must match the portal's routes."""
-    about_dir = SERVICES / "portal" / "app" / "about"
-    if not about_dir.is_dir():
-        failures.append(f"[about] route directory missing: {about_dir}")
-        return
-    pages = {
-        d.name for d in about_dir.iterdir()
-        if d.is_dir() and (d / "page.tsx").is_file()
-    }
-    if pages != EXPECTED_ABOUT_PAGES:
-        missing = EXPECTED_ABOUT_PAGES - pages
-        extra = pages - EXPECTED_ABOUT_PAGES
-        detail = []
-        if missing:
-            detail.append(f"missing {sorted(missing)}")
-        if extra:
-            detail.append(f"unexpected {sorted(extra)}")
-        failures.append(f"[about] route set drift: {', '.join(detail)}")
-
-    # "<word>-page about section" must resolve to the live page count.
-    match = re.search(r"(\w+)-page about\s+section", readme)
-    if not match:
-        failures.append("[about] README has no '<word>-page about section' claim")
-    else:
-        word = match.group(1).lower()
-        stated = WORD_TO_NUM.get(word)
-        if stated is None:
-            failures.append(f"[about] unrecognized page-count word: {word!r}")
-        elif stated != len(pages):
-            failures.append(
-                f"[about] README says {word}-page ({stated}); "
-                f"portal ships {len(pages)} about pages"
-            )
-
-    # The sub-page count (non-per-service) must match too.
-    sub_match = re.search(r"(\w+) sub-pages plus four\s+per-service", readme)
-    expected_sub = len(pages - PER_SERVICE_PAGES)
-    if not sub_match:
-        failures.append("[about] README has no 'N sub-pages plus four per-service' claim")
-    else:
-        word = sub_match.group(1).lower()
-        stated = WORD_TO_NUM.get(word)
-        if stated != expected_sub:
-            failures.append(
-                f"[about] README says {word} sub-pages; "
-                f"portal ships {expected_sub} non-per-service about pages"
-            )
-
-    if "/about/detection-quality" not in readme:
-        failures.append(
-            "[about] README does not list /about/detection-quality"
-        )
-
-
-def check_detection_framing(readme: str, failures: list[str]) -> None:
-    """README must name the department-grain rules and the firing framing."""
-    for name in REQUIRED_RULE_NAMES:
-        if name not in readme:
-            failures.append(f"[detection] README does not mention `{name}`")
-    # "Nine ... defined; six fire" (case-insensitive, allowing prose between).
-    if not re.search(r"[Nn]ine\b[^.]*\bdefined\b", readme):
-        failures.append("[detection] README does not state nine rules defined")
-    if not re.search(r"\bsix\b[^.]*\bfire", readme):
-        failures.append("[detection] README does not state six rules fire")
-    if "178" not in readme:
-        failures.append("[detection] README does not cite the 178-flag total")
-
-
-def check_gitmodules(failures: list[str]) -> None:
-    """README claims --remote tracks main; .gitmodules must back that."""
-    if not GITMODULES.is_file():
-        failures.append(f"[gitmodules] missing: {GITMODULES}")
-        return
-    text = _read(GITMODULES)
-    branch_count = len(re.findall(r"^\s*branch\s*=\s*main\s*$", text, re.M))
-    if branch_count != 4:
-        failures.append(
-            f"[gitmodules] expected 4 'branch = main' lines, found "
-            f"{branch_count}"
-        )
-    url_lines = re.findall(r"^\s*url\s*=\s*(\S+)$", text, re.M)
-    non_git = [u for u in url_lines if not u.endswith(".git")]
-    if non_git:
-        failures.append(
-            f"[gitmodules] submodule URLs missing .git suffix: {non_git}"
-        )
+    for page in sorted(set(re.findall(r"/about/([a-z-]+)", readme))):
+        if not (PORTAL_ABOUT / page / "page.tsx").is_file():
+            failures.append(f"[about] README links /about/{page}, which the portal does not have")
 
 
 def main() -> int:
-    if not README.is_file():
-        print(f"FAIL: platform README not found at {README}", file=sys.stderr)
-        return 1
     readme = _read(README)
-
     failures: list[str] = []
-    check_service_counts(readme, failures)
-    check_decision_count(readme, failures)
-    check_about_pages(readme, failures)
-    check_detection_framing(readme, failures)
-    check_gitmodules(failures)
+    checks = (
+        lambda: check_rules(readme, failures),
+        lambda: check_counts(readme, failures),
+        lambda: check_window(readme, failures),
+        lambda: check_api_paths(failures),
+        lambda: check_about_pages(readme, failures),
+    )
+    for check in checks:
+        try:
+            check()
+        except (OSError, LookupError, ValueError) as exc:
+            failures.append(f"[source] {exc} (is every submodule checked out?)")
 
     if failures:
-        print("Platform README drift guard FAILED:\n")
-        for f in failures:
-            print(f"  - {f}")
-        print(
-            f"\n{len(failures)} check(s) failed. Update the README to match "
-            f"current source (or the source to match intent)."
-        )
+        print("Platform README guard FAILED:")
+        for failure in failures:
+            print(f"  - {failure}")
         return 1
-
-    print(
-        "Platform README drift guard passed: per-service counts "
-        f"({', '.join(f'{k} {v}' for k, v in EXPECTED_SERVICE_TESTS.items())}; "
-        f"total {EXPECTED_TOTAL}), decision count, about-page set, detection "
-        "framing, and .gitmodules branch tracking all match current source."
-    )
+    print("Platform README guard passed: rules, canonical counts, sim window, API paths and about pages match the pinned services.")
     return 0
 
 
