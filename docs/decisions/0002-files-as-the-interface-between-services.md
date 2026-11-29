@@ -11,8 +11,9 @@ Services hand data to each other as files, and each handoff has one writer and o
 - The simulator writes daily folders of CSV (`store_summary.csv`, `department_sales.csv`, `anomaly_log.csv`) and nothing else. Its output module is the only code in it that touches the filesystem (`services/sim-engine/src/knot_shore/output.py`).
 - The ETL reads those CSVs, validates them (`services/etl/src/sim_ingest.py`) and writes five canonical files: four parquet files and one JSON report.
 - The API reads those five files with pandas (`services/api/app/services/grocery.py`).
+- The warehouse service reads the same five files in place with DuckDB, through dbt sources (`services/etl/warehouse/models/staging/_sources.yml`), and writes its own database file to a separate volume.
 
-In `compose.yml` the handoffs are two named volumes, `sim-output` and `canonical`. The ETL writes into a staging folder and moves the files into place with `os.replace`, so a reader never sees a half-written file (`services/etl/src/atomic_io.py`).
+In `compose.yml` the handoffs are named volumes: `sim-output` and `sim-output-seed43` (one per simulator run), `canonical` and `warehouse`. The ETL writes into a staging folder and moves the files into place with `os.replace`, so a reader never sees a half-written file (`services/etl/src/atomic_io.py`).
 
 ## Consequences
 
