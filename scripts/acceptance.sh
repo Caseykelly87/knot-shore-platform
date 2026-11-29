@@ -26,6 +26,16 @@ fail() {
   exit 1
 }
 
+# Ctrl-C or a termination signal tears the stack down. Normal exits and
+# fail() already do it, so there is no EXIT trap and nothing runs twice.
+on_signal() {
+  echo
+  echo "Interrupted: removing the stack and its volumes"
+  docker compose down -v >/dev/null 2>&1
+  exit 130
+}
+trap on_signal INT TERM
+
 # Print one field of the JSON on stdin. Python runs inside the api
 # container, so the host needs no jq.
 field() {
@@ -68,8 +78,14 @@ check "portal /api/health mode" "$PORTAL/api/health" live grocery_pipeline mode
 check "portal 2025 net sales" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "portal anomaly flags" "$PORTAL/api/anomalies?limit=1" "$FLAGS" total
 check "portal store-days" "$PORTAL/api/store-metrics?limit=1" "$STORE_DAYS" total
-curl -fsS --max-time 60 -o /dev/null "$PORTAL/" || fail "portal dashboard page / did not answer 200"
+home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did not answer 200"
 echo "  ok  portal / renders"
+# The footer names the data source. A page prerendered from fixtures says
+# "Demo Mode"; a page that fell back to fixtures says "Live Data (Fallback)".
+case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it is serving fixtures, not the api" ;; esac
+case $home in *"Fallback"*) fail "portal / says Fallback: it could not reach the api and served fixtures" ;; esac
+case $home in *"Live Data"*) ;; *) fail "portal / does not contain Live Data" ;; esac
+echo "  ok  portal / says Live Data"
 
 if [ "${KEEP_UP:-0}" = 1 ]; then
   echo "PASS (stack left running: $PORTAL)"
