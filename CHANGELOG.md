@@ -15,6 +15,29 @@ pins are part of this repository, so a pin change is listed as a change.
 - Screenshots of the portal in the README, including a detection quality
   view, and links to the decision records.
 - `CHANGELOG.md`, `CONTRIBUTING.md` and a pull request template.
+- A `sim-engine-holdout` service that runs the simulator a second time at
+  seed 43 over the same window, into its own `sim-output-seed43` volume.
+- A `warehouse` service with its own image (`docker/warehouse.Dockerfile`)
+  that runs the ETL's dbt project on DuckDB over the canonical files after
+  the ETL succeeds and writes the database file to a `warehouse` volume.
+  The API and the portal do not depend on it.
+- Acceptance checks for the holdout block of the API's detection report
+  (seed 43, 313 of 313 injected store-days caught, no false positives) and
+  for the warehouse build's exit code, with dbt's pass count printed.
+- The README guard checks that the holdout sim run uses the sim's default
+  window.
+
+### Changed
+
+- The simulation engine, ETL and API pins moved to the commits that add
+  the holdout evaluation, the dbt warehouse and the holdout fields in the
+  API. The default seed-42 simulation output and the four canonical
+  parquet files are unchanged.
+- The ETL runs with `--training-seed 42` and the seed-43 holdout tree, so
+  the `detection_quality.json` it writes includes the `holdout` block and
+  matches the copy the API bundles.
+- The README and decision records 0002, 0005 and 0007 describe the
+  holdout run and the warehouse step.
 
 ## [1.0.0] - 2026-11-29
 
