@@ -1,7 +1,7 @@
 name: e2e-smoke
 
-# Builds the four images, runs the pipeline from empty volumes and checks
-# the served numbers. It is the same script the README gives for a local
+# Builds the images, runs the pipeline from empty volumes and checks the
+# served numbers, the detection holdout and the warehouse build. It is the same script the README gives for a local
 # run, so CI and a laptop check the same things.
 on:
   push:
@@ -19,9 +19,10 @@ concurrency:
 jobs:
   smoke-compose-stack:
     runs-on: ubuntu-latest
-    # A cold build of all four images plus the two-year sim and ETL run
-    # takes about ten minutes; 25 caps a hung healthcheck.
-    timeout-minutes: 25
+    # A cold build of every image, the two sim runs, the ETL over both
+    # trees and the dbt build take about 10 to 15 minutes; 35 caps a hung
+    # healthcheck or a warehouse container that never exits.
+    timeout-minutes: 35
     steps:
       - name: Check out repository with submodules
         uses: actions/checkout@v4
