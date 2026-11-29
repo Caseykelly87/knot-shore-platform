@@ -119,9 +119,9 @@ state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$warehouse" 2
 case $state in
   "exited 0") ;;
   exited*) fail "warehouse: dbt build exited ${state#exited }: a model or a data test failed (see the warehouse-1 lines below)" ;;
-  *) fail "warehouse: still '$state' after 5 minutes" ;;
+  *) fail "warehouse: container state '${state% *}' after 5 minutes, not exited" ;;
 esac
-summary=$(docker compose logs --no-color warehouse | grep -o 'PASS=[0-9]*.*TOTAL=[0-9]*' | tail -n 1)
+summary=$(docker compose logs --no-color warehouse | grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' | tail -n 1)
 [ -n "$summary" ] || fail "warehouse: exited 0 but printed no dbt summary line"
 echo "  ok  warehouse dbt build exited 0: $summary"
 
