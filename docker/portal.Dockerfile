@@ -1,13 +1,16 @@
 # knot-shore-portal.
 #
 # Long-running Next.js dashboard, built and served through the standalone
-# output target. API_MODE and API_BASE_URL are runtime variables set by
-# compose — the image is identical for online and offline use.
+# output target. API_MODE and API_BASE_URL are read at runtime, so the
+# same image runs online (compose) or offline (bundled fixtures).
+#
+# Node 22 matches the portal's CI. The build downloads the display fonts
+# from Google Fonts (next/font/google) and fails if it cannot reach them.
 
-FROM node:20-alpine AS base
+FROM node:22-alpine AS base
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
-RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
+RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 
 # --- dependencies --------------------------------------------------------
 FROM base AS deps
@@ -24,7 +27,7 @@ COPY . .
 RUN pnpm build
 
 # --- runtime -------------------------------------------------------------
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
@@ -41,9 +44,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 USER nextjs
 EXPOSE 3000
 
-# Probe the IPv4 loopback explicitly: the Next server binds 0.0.0.0
-# (IPv4) and busybox wget resolves "localhost" to ::1 without falling
-# back to IPv4.
+# Probe the IPv4 loopback: the server binds 0.0.0.0 and busybox wget
+# resolves "localhost" to ::1 without falling back to IPv4. compose.yml
+# sets the same check so the platform's healthchecks sit in one file.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
 
