@@ -94,7 +94,9 @@ graph LR
    file cannot be read.
 6. **portal** starts once the api is healthy. It runs with
    `API_MODE=online` and `API_BASE_URL=http://api:8000`, so its server
-   proxies every data request to the API over the compose network. Its
+   proxies every data request to the API over the compose network, and
+   serves its bundled fallback if the API takes longer than
+   `API_TIMEOUT_MS` (optional, default 10000). Its
    healthcheck calls its own `/api/health`, which relays the API's
    `/health`.
 7. **Steady state.** sim-engine and etl show `Exited (0)`; api and portal
@@ -138,7 +140,8 @@ This platform does not run the macro-economic database, so compose sets
 no `DB_*` variables and `/health` reports
 `macro_pipeline.status: "not_configured"` with overall status `healthy`.
 The portal's `/api/health` relays the same body without filesystem
-paths; in offline mode it reports mode `offline` instead.
+paths; when the portal runs on its own in offline mode it reports mode
+`fixture` instead.
 
 ## Detection
 
@@ -216,8 +219,6 @@ together.
 - **First build is slow.** Expect several minutes: pip installs pandas
   and pyarrow in three images, and the portal runs a full Next.js build.
   Later builds reuse cached layers.
-- **The portal build fails fetching fonts.** The portal loads its fonts
-  with `next/font/google`, so the build needs to reach Google Fonts.
 - **Old numbers after a pin change.** Run `docker compose down -v` and
   start again (see Quick start).
 - **Ports 3000 or 8000 in use.** Stop whatever holds them, or change the

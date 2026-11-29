@@ -4,8 +4,9 @@
 # output target. API_MODE and API_BASE_URL are read at runtime, so the
 # same image runs online (compose) or offline (bundled fixtures).
 #
-# Node 22 matches the portal's CI. The build downloads the display fonts
-# from Google Fonts (next/font/google) and fails if it cannot reach them.
+# Node 22 and pnpm 9 match the portal's engines field and CI. Fonts and
+# Mermaid are bundled packages, so the build needs no network beyond the
+# package registry.
 
 FROM node:22-alpine AS base
 ENV PNPM_HOME=/pnpm
