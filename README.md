@@ -92,13 +92,15 @@ graph LR
    compose points one `*_PATH` variable at each of the five files. Its
    healthcheck calls `/health` on 127.0.0.1, which returns 503 if any
    file cannot be read.
-6. **portal** starts once the api is healthy. It runs with
-   `API_MODE=online` and `API_BASE_URL=http://api:8000`, so its server
-   proxies every data request to the API over the compose network, and
-   serves its bundled fallback if the API takes longer than
-   `API_TIMEOUT_MS` (optional, default 10000). Its
-   healthcheck calls its own `/api/health`, which relays the API's
-   `/health`.
+6. **portal** starts once the api is healthy. The image is built with
+   `API_MODE=online`, and compose runs it with `API_MODE=online` and
+   `API_BASE_URL=http://api:8000`. Its server renders each data page
+   per request from the API over the compose network, and serves its
+   bundled fallback if the API takes longer than `API_TIMEOUT_MS`
+   (optional, default 10000). The footer reads "Live Data". The offline
+   demo on bundled fixtures is the Vercel deployment built from the
+   portal repo, not this image. The healthcheck calls the portal's own
+   `/api/health`, which relays the API's `/health`.
 7. **Steady state.** sim-engine and etl show `Exited (0)`; api and portal
    keep running and restart unless you stop them.
 
