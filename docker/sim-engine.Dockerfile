@@ -1,8 +1,8 @@
 # Knot Shore grocery simulation engine.
 #
-# One-shot service: generates the paired-year canonical window of daily
-# store and department CSV output, writes it to the shared sim-output
-# volume, then exits.
+# One-shot service: generates the two-year window of daily store and
+# department CSV output (2024-01-01 to 2025-12-31, seed 42) into the
+# shared sim-output volume, then exits.
 
 FROM python:3.12-slim
 
@@ -13,34 +13,31 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # Install the package editable so knot_shore stays under src/ next to
-# seed_data/. The realism layer resolves its bundled economic fixture by
-# a path relative to the package; a non-editable install moves the
-# package into site-packages and breaks that lookup.
+# seed_data/. The realism layer finds its bundled economic fixture by a
+# path relative to the package; a regular install moves the package into
+# site-packages and breaks that lookup.
+#
+# pyproject.toml only sets lower bounds. The numeric libraries are pinned
+# here to the versions the committed canonical files were generated with,
+# so a fresh build produces the same CSVs.
 COPY pyproject.toml ./
 COPY src ./src
 COPY seed_data ./seed_data
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir -e . \
+    numpy==2.5.5 pandas==3.1.1 pyarrow==26.0.1 structlog==26.1.0
 
-# Run as a non-root user. /app is chowned here; /data/sim-output is a
-# compose-managed named volume — if its default ownership prevents the
-# engine writing CSVs, the compose file will need a complementary
-# adjustment (entrypoint chown or user: directive).
+# Run as a non-root user. The mount point is created and chowned here
+# because an empty named volume takes the ownership of the image
+# directory it is mounted over; without this, Docker on Linux creates
+# it as root and appuser cannot write.
 RUN useradd --create-home --uid 1000 appuser \
- && chown -R appuser:appuser /app
-
-# Pre-create the named-volume mount point with appuser ownership.
-# On Docker Desktop, named volumes inherit ownership from the running
-# process. On the Linux overlay driver used by ubuntu-latest runners,
-# they default to root:root regardless — blocking the non-root appuser
-# from creating subdirectories. Pre-creating and chowning here makes
-# the volume mount inherit appuser ownership.
-USER root
-RUN mkdir -p /data/sim-output && chown -R appuser:appuser /data
+ && mkdir -p /data/sim-output \
+ && chown -R appuser:appuser /app /data
 USER appuser
 
-# Initialize the dimension and promotion tables, then backfill the two
-# 184-day canonical windows. backfill skips dates already present, so a
-# fresh volume yields a complete, deterministic run.
+# init writes the dimensions, calendar and promotion schedule; backfill
+# writes one folder per date under daily/YYYY/MM/DD/. Both skip files
+# that already exist, so on a reused volume this run changes nothing.
+# KNOT_SHORE_DB_URL is not set, so realism comes from the bundled fixture.
 CMD python -m knot_shore init --seed 42 --output /data/sim-output \
- && python -m knot_shore backfill --start-date 2024-07-01 --days 184 --output /data/sim-output \
- && python -m knot_shore backfill --start-date 2025-07-01 --days 184 --output /data/sim-output
+ && python -m knot_shore backfill --seed 42 --start-date 2024-01-01 --days 731 --output /data/sim-output
