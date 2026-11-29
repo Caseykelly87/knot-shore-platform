@@ -12,6 +12,11 @@
 #   api                 (service)   serves the canonical files on :8000
 #        v
 #   portal              (service)   renders the dashboards on :3000
+#
+# warehouse (one-shot) also starts after etl and runs dbt build over the
+# canonical files into the warehouse volume. Nothing depends on it, so a
+# failed warehouse build leaves the api and the portal running;
+# scripts/acceptance.sh checks its exit code.
 
 name: knot-shore-platform
 
@@ -52,6 +57,22 @@ services:
       sim-engine:
         condition: service_completed_successfully
       sim-engine-holdout:
+        condition: service_completed_successfully
+
+  warehouse:
+    build:
+      context: ./services/etl
+      dockerfile: ../../docker/warehouse.Dockerfile
+    volumes:
+      - canonical:/data/canonical:ro
+      - warehouse:/data/warehouse
+    environment:
+      # Read by the ETL's warehouse/profiles.yml and
+      # warehouse/models/staging/_sources.yml.
+      KS_CANONICAL_DIR: /data/canonical
+      KS_DUCKDB_PATH: /data/warehouse/knot_shore.duckdb
+    depends_on:
+      etl:
         condition: service_completed_successfully
 
   api:
@@ -112,6 +133,7 @@ volumes:
   sim-output:
   sim-output-seed43:
   canonical:
+  warehouse:
 
 networks:
   default:
