@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Acceptance test for the whole platform. Starts from empty volumes,
 # builds and runs the stack, checks that the API serves the live ETL
-# output and that the API and the portal return the canary values, then
-# tears everything down. Prints PASS or the first failing check.
+# output, that the API and the portal return the canary values and that
+# the detection report carries the seed-43 holdout, then tears everything
+# down. Prints PASS or the first failing check.
 #
 # Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
 # Set KEEP_UP=1 to leave the stack running after a pass.
@@ -17,6 +18,12 @@ PORTAL=http://127.0.0.1:3000
 SALES_2025=231189103.51
 FLAGS=476
 STORE_DAYS=5848
+# The holdout block of detection_quality.json: the seed-43 tree scored
+# with the thresholds fitted on seed 42.
+HOLDOUT_SEED=43
+HOLDOUT_INJECTED=313
+HOLDOUT_CAUGHT=313
+HOLDOUT_FALSE_POSITIVES=0
 
 fail() {
   echo "FAIL: $1"
@@ -56,8 +63,8 @@ check() {
 echo "1/5 Removing any earlier stack and its volumes"
 docker compose down -v --remove-orphans >/dev/null 2>&1
 
-echo "2/5 Building images, running sim-engine then etl, starting api (first build takes several minutes)"
-docker compose up -d --build || fail "docker compose up: a build failed, sim-engine or etl exited non-zero, or the api never became healthy"
+echo "2/5 Building images, running both sim runs then etl, starting api (first build takes several minutes)"
+docker compose up -d --build || fail "docker compose up: a build failed, sim-engine, sim-engine-holdout or etl exited non-zero, or the api never became healthy"
 
 echo "3/5 Waiting for the portal healthcheck"
 portal=$(docker compose ps -q portal)
@@ -72,6 +79,17 @@ check "api /health mode" "$API/health" live grocery_pipeline mode
 check "api 2025 net sales" "$API/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "api anomaly flags" "$API/anomalies?limit=1" "$FLAGS" total
 check "api store-days" "$API/store-metrics?limit=1" "$STORE_DAYS" total
+# The api serves holdout as null when the report has none, which happens
+# when the etl ran without the seed-43 tree.
+DQ="$API/insights/detection-quality"
+body=$(curl -fsS --max-time 30 "$DQ") || fail "api holdout: $DQ did not answer 200"
+holdout=$(printf '%s' "$body" | field holdout) || fail "api holdout: $DQ has no holdout field (api pin older than the holdout fields?)"
+[ "$holdout" != None ] || fail "api holdout: $DQ has holdout null: the etl ran without the seed-43 tree (check sim-engine-holdout and the etl command)"
+echo "  ok  api holdout block present"
+check "api holdout seed" "$DQ" "$HOLDOUT_SEED" holdout seed
+check "api holdout injected store-days" "$DQ" "$HOLDOUT_INJECTED" holdout global injected_pairs
+check "api holdout store-days caught" "$DQ" "$HOLDOUT_CAUGHT" holdout global matched_pairs
+check "api holdout false positives" "$DQ" "$HOLDOUT_FALSE_POSITIVES" holdout false_positives
 
 echo "5/5 Checking the portal"
 check "portal /api/health mode" "$PORTAL/api/health" live grocery_pipeline mode
