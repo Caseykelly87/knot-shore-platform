@@ -55,7 +55,10 @@ net sales, the flag count and the store-day count equal the values above.
 It checks that the API's detection report has a holdout block for seed
 43 with 313 of 313 injected store-days caught and no false positives,
 and that the warehouse service's `dbt build` exited 0, and prints dbt's
-pass count. It prints `PASS` or the first failing check, followed by container state
+pass count. It fails if the portal's `/api/health`, `/api/dashboard-summary`,
+`/api/anomalies` or `/api/store-metrics` response carries the header
+`X-Data-Source: fallback`, which the portal sets when it serves a bundled
+fixture because the API was unreachable. It prints `PASS` or the first failing check, followed by container state
 and recent logs, and then removes the stack. `KEEP_UP=1 bash
 scripts/acceptance.sh` leaves the stack running after a pass. The
 `e2e-smoke` workflow runs the same script in CI.
@@ -287,7 +290,7 @@ together.
 
 | Workflow | What it checks | Local equivalent |
 |---|---|---|
-| `e2e-smoke` | Builds and runs the stack and checks the served values, the holdout block and the warehouse build | `bash scripts/acceptance.sh` |
+| `e2e-smoke` | Builds and runs the stack and checks the served values, the holdout block, that the portal is not serving fixtures and the warehouse build | `bash scripts/acceptance.sh` |
 | `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, and the constants the API copies from the ETL still match | `bash scripts/check_byte_identity.sh` and `python3 services/api/scripts/check_etl_contract.py services/etl` |
 | `readme-guard` | This README's rule names, counts, window and about links, and the compose paths, against the pinned services | `python3 scripts/check_platform_readme.py` |
 

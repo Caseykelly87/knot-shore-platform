@@ -2,9 +2,9 @@
 # Acceptance test for the whole platform. Starts from empty volumes,
 # builds and runs the stack, checks that the API serves the live ETL
 # output, that the API and the portal return the canary values, that
-# the detection report carries the seed-43 holdout and that the warehouse
-# dbt build passed, then tears everything down. Prints PASS or the first
-# failing check.
+# the detection report carries the seed-43 holdout, that the portal is not
+# serving fixtures in place of the api and that the warehouse dbt build
+# passed, then tears everything down. Prints PASS or the first failing check.
 #
 # Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
 # Set KEEP_UP=1 to leave the stack running after a pass.
@@ -61,6 +61,20 @@ check() {
   echo "  ok  $label = $got"
 }
 
+# not_fallback <label> <url>: the portal sets "X-Data-Source: fallback" on a
+# response that is the bundled fixture because the api was unreachable. The
+# fixtures hold the same numbers as the canonical files, so the value checks
+# cannot tell the two apart; this header can. Header names are matched
+# case-insensitively, and no header means the response came from the api.
+not_fallback() {
+  local label=$1 url=$2 headers
+  headers=$(curl -fsS --max-time 30 -D - -o /dev/null "$url") || fail "$label: $url did not answer 200"
+  if printf '%s' "$headers" | tr -d '\r' | grep -qi '^x-data-source:[[:space:]]*fallback[[:space:]]*$'; then
+    fail "$label: $url carries X-Data-Source: fallback, so the portal served fixtures because it could not reach the api"
+  fi
+  echo "  ok  $label is not a fixture fallback"
+}
+
 echo "1/6 Removing any earlier stack and its volumes"
 docker compose down -v --remove-orphans >/dev/null 2>&1
 
@@ -97,12 +111,16 @@ check "portal /api/health mode" "$PORTAL/api/health" live grocery_pipeline mode
 check "portal 2025 net sales" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "portal anomaly flags" "$PORTAL/api/anomalies?limit=1" "$FLAGS" total
 check "portal store-days" "$PORTAL/api/store-metrics?limit=1" "$STORE_DAYS" total
+not_fallback "portal /api/health" "$PORTAL/api/health"
+not_fallback "portal /api/dashboard-summary" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31"
+not_fallback "portal /api/anomalies" "$PORTAL/api/anomalies?limit=1"
+not_fallback "portal /api/store-metrics" "$PORTAL/api/store-metrics?limit=1"
 home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did not answer 200"
 echo "  ok  portal / renders"
-# The footer names the data source. A page prerendered from fixtures says
-# "Demo Mode"; a page that fell back to fixtures says "Live Data (Fallback)".
+# A page prerendered from fixtures says "Demo Mode". In online mode the
+# footer says "Live Data" even when the portal fell back to fixtures, so
+# the footer cannot show a fallback; the header checks above do.
 case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it is serving fixtures, not the api" ;; esac
-case $home in *"Fallback"*) fail "portal / says Fallback: it could not reach the api and served fixtures" ;; esac
 case $home in *"Live Data"*) ;; *) fail "portal / does not contain Live Data" ;; esac
 echo "  ok  portal / says Live Data"
 
