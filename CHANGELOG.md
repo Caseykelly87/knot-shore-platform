@@ -12,8 +12,10 @@ pins are part of this repository, so a pin change is listed as a change.
   simulator, files as the interface between services, the fixtures bundled
   in the API, the portal's two modes, how detection thresholds are derived,
   the repository layout and the one-shot batch run.
-- Screenshots of the portal in the README, including a detection quality
-  view, and links to the decision records.
+- Screenshot slots for the portal's pages in the README, including a
+  detection quality view, and links to the decision records. The image files
+  are replaced separately from the README text, so a screenshot may not show
+  the current page.
 - `CHANGELOG.md`, `CONTRIBUTING.md` and a pull request template.
 - A `sim-engine-holdout` service that runs the simulator a second time at
   seed 43 over the same window, into its own `sim-output-seed43` volume.
@@ -29,10 +31,16 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- The simulation engine, ETL and API pins moved to the commits that add
-  the holdout evaluation, the dbt warehouse and the holdout fields in the
-  API. The default seed-42 simulation output and the four canonical
-  parquet files are unchanged.
+- The simulation engine, ETL, API and portal pins moved to the commits that
+  add the holdout evaluation, the dbt warehouse, the holdout fields in the
+  API and the holdout display in the portal. The API pin also brings the
+  PostgreSQL integration tests and type checking, and the portal pin the
+  documentation corrections. The default seed-42 simulation output and the
+  four canonical parquet files are unchanged.
+- `scripts/acceptance.sh` no longer looks for "Fallback" in the portal's
+  home page. It fails if the portal's `/api/health`, `/api/dashboard-summary`,
+  `/api/anomalies` or `/api/store-metrics` response carries
+  `X-Data-Source: fallback`.
 - The ETL runs with `--training-seed 42` and the seed-43 holdout tree, so
   the `detection_quality.json` it writes includes the `holdout` block and
   matches the copy the API bundles.
