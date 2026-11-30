@@ -2,11 +2,11 @@
 
 ## Context
 
-The platform has four services. The usual way to connect a producer and a consumer is a shared database. For a dataset of 5,848 store-days, that would add a server to run, a schema to migrate and a credential to manage, and it would hide the contract between the services inside a connection string.
+The platform runs six compose services built from four repositories. The usual way to connect a producer and a consumer is a shared database. For a dataset of 5,848 store-days, that would add a server to run, a schema to migrate and a credential to manage, and it would hide the contract between the services inside a connection string.
 
 ## Decision
 
-Services hand data to each other as files, and each handoff has one writer and one reader.
+Services hand data to each other as files, and each handoff has one writer. A handoff has one reader, except the canonical files, which the API and the warehouse both read.
 
 - The simulator writes daily folders of CSV (`store_summary.csv`, `department_sales.csv`, `anomaly_log.csv`) and nothing else. Its output module is the only code in it that touches the filesystem (`services/sim-engine/src/knot_shore/output.py`).
 - The ETL reads those CSVs, validates them (`services/etl/src/sim_ingest.py`) and writes five canonical files: four parquet files and one JSON report.
