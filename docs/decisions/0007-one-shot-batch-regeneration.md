@@ -6,7 +6,7 @@ The data is simulated for a fixed window, 2024-01-01 to 2025-12-31, so there is 
 
 ## Decision
 
-The pipeline runs once per `docker compose up`. The two simulator runs (seed 42, and seed 43 for the detection holdout), the ETL and the warehouse are one-shot services that exit when they finish. Each starts only after its upstream exited successfully, using `depends_on` with `service_completed_successfully` in `compose.yml`, and so do the API and the portal. Each simulator run writes the whole window in one `backfill`. The ETL builds all five files in a staging folder and publishes them only if every step passed. The warehouse runs `dbt build` over the published files; nothing depends on it, so `scripts/acceptance.sh` checks its exit code instead.
+The pipeline runs once per `docker compose up`. The two simulator runs (seed 42, and seed 43 for the detection holdout), the ETL and the warehouse are one-shot services that exit when they finish. Each starts only after its upstream exited successfully, using `depends_on` with `service_completed_successfully` in `compose.yml`. The API does the same after the ETL. The portal waits for the API to be healthy (`service_healthy`), because the API keeps running instead of exiting. Each simulator run writes the whole window in one `backfill`. The ETL builds all five files in a staging folder and publishes them only if every step passed. The warehouse runs `dbt build` over the published files; nothing depends on it, so `scripts/acceptance.sh` checks its exit code instead.
 
 The simulator skips any date whose folder already exists (`services/sim-engine/src/knot_shore/cli.py`). Rerunning against an old volume therefore keeps the old data, and `docker compose down -v` is the way to regenerate.
 
