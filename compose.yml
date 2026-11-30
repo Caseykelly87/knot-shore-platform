@@ -1,16 +1,22 @@
 # Knot Shore Grocery Platform: end-to-end orchestration.
 #
-# The four services form a one-direction pipeline. The two one-shot
-# services run in sequence and exit; the two long-running services start
-# once their upstream data is in place:
+# The services form a one-direction pipeline. The one-shot services
+# run in order and exit; the two long-running services start once their
+# upstream data is in place:
 #
-#   sim-engine  (one-shot)  writes daily CSVs to the sim-output volume
+#   sim-engine          (one-shot)  seed 42 daily CSVs to sim-output
+#   sim-engine-holdout  (one-shot)  seed 43 daily CSVs to sim-output-seed43
 #        v
-#   etl         (one-shot)  writes the canonical files to the canonical volume
+#   etl                 (one-shot)  canonical files, with the seed-43
+#        v                          holdout scored, to canonical
+#   api                 (service)   serves the canonical files on :8000
 #        v
-#   api         (service)   serves the canonical files on :8000
-#        v
-#   portal      (service)   renders the dashboards on :3000 from the api
+#   portal              (service)   renders the dashboards on :3000
+#
+# warehouse (one-shot) also starts after etl and runs dbt build over the
+# canonical files into the warehouse volume. Nothing depends on it, so a
+# failed warehouse build leaves the api and the portal running;
+# scripts/acceptance.sh checks its exit code.
 
 name: knot-shore-platform
 
@@ -22,15 +28,51 @@ services:
     volumes:
       - sim-output:/data/sim-output
 
+  # The same image run on seed 43 into its own volume, over the same
+  # window. The ETL scores this tree with the thresholds fitted on seed 42
+  # and reports it as the holdout. init and backfill share the seed
+  # because the promotion schedule depends on the init seed.
+  sim-engine-holdout:
+    build:
+      context: ./services/sim-engine
+      dockerfile: ../../docker/sim-engine.Dockerfile
+    volumes:
+      - sim-output-seed43:/data/sim-output-seed43
+    command:
+      - sh
+      - -c
+      - >-
+        python -m knot_shore init --seed 43 --output /data/sim-output-seed43
+        && python -m knot_shore backfill --seed 43 --start-date 2024-01-01 --days 731 --output /data/sim-output-seed43
+
   etl:
     build:
       context: ./services/etl
       dockerfile: ../../docker/etl.Dockerfile
     volumes:
       - sim-output:/data/sim-output:ro
+      - sim-output-seed43:/data/sim-output-seed43:ro
       - canonical:/data/canonical
     depends_on:
       sim-engine:
+        condition: service_completed_successfully
+      sim-engine-holdout:
+        condition: service_completed_successfully
+
+  warehouse:
+    build:
+      context: ./services/etl
+      dockerfile: ../../docker/warehouse.Dockerfile
+    volumes:
+      - canonical:/data/canonical:ro
+      - warehouse:/data/warehouse
+    environment:
+      # Read by the ETL's warehouse/profiles.yml and
+      # warehouse/models/staging/_sources.yml.
+      KS_CANONICAL_DIR: /data/canonical
+      KS_DUCKDB_PATH: /data/warehouse/knot_shore.duckdb
+    depends_on:
+      etl:
         condition: service_completed_successfully
 
   api:
@@ -89,7 +131,9 @@ services:
 
 volumes:
   sim-output:
+  sim-output-seed43:
   canonical:
+  warehouse:
 
 networks:
   default:

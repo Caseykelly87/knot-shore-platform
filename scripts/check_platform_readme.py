@@ -9,8 +9,9 @@ from a number typed into this script:
 2. Canonical counts: the flag total and the store-day row count in the
    ETL's committed ``detection_quality.json`` appear in the README.
 3. Date window: the sim CLI's default backfill window (end date and day
-   count in ``cli.py``) appears in the README, and the sim Dockerfile
-   generates exactly that window.
+   count in ``cli.py``) appears in the README, and both the sim
+   Dockerfile and the holdout sim run in ``compose.yml`` generate exactly
+   that window.
 4. API paths: every ``*_PATH`` setting the API reads for a grocery file
    is set in ``compose.yml``.
 5. About pages: every ``/about/<page>`` the README links exists as a
@@ -95,6 +96,8 @@ def check_window(readme: str, failures: list[str]) -> None:
     wanted = f"--start-date {start_date.isoformat()} --days {day_count}"
     if wanted not in dockerfile:
         failures.append(f"[window] sim-engine.Dockerfile does not run backfill {wanted}")
+    if wanted not in _read(COMPOSE):
+        failures.append(f"[window] the holdout sim run in compose.yml does not run backfill {wanted}")
 
 
 def check_api_paths(failures: list[str]) -> None:
