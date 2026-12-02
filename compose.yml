@@ -1,26 +1,53 @@
 # Knot Shore Grocery Platform: end-to-end orchestration.
 #
 # The services form a one-direction pipeline. The one-shot services
-# run in order and exit; the two long-running services start once their
+# run in order and exit; the long-running services start once their
 # upstream data is in place:
 #
+#   postgres            (service)   Postgres 16, local only
 #   sim-engine          (one-shot)  seed 42 daily CSVs to sim-output
 #   sim-engine-holdout  (one-shot)  seed 43 daily CSVs to sim-output-seed43
 #        v
-#   etl                 (one-shot)  canonical files, with the seed-43
-#        v                          holdout scored, to canonical
-#   api                 (service)   serves the canonical files on :8000
+#   etl                 (one-shot)  migrates the database, writes the
+#        v                          canonical files (seed-43 holdout
+#        v                          scored) to canonical, and loads
+#        v                          2024-01-01..2025-12-31 into Postgres
+#   api                 (service)   serves the database on :8000
 #        v
 #   portal              (service)   renders the dashboards on :3000
 #
-# warehouse (one-shot) also starts after etl and runs dbt build over the
-# canonical files into the warehouse volume. Nothing depends on it, so a
-# failed warehouse build leaves the api and the portal running;
-# scripts/acceptance.sh checks its exit code.
+#   warehouse           (one-shot)  after etl, dbt build on the database
+#
+# Nothing depends on warehouse, so a failed dbt build leaves the api and
+# the portal running; scripts/acceptance.sh checks its exit code.
+
+# Local-only database settings. Postgres is reachable only on the compose
+# network (no host port), and this user and password exist only so the
+# containers can reach it. They are not used anywhere else and are not a
+# secret; the deployed system's settings are named in docs/runbook.md.
+x-local-database-url: &local-database-url postgresql://knotshore:local-only-password@postgres:5432/knotshore
 
 name: knot-shore-platform
 
 services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: knotshore
+      POSTGRES_PASSWORD: local-only-password
+      POSTGRES_DB: knotshore
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # TCP on 127.0.0.1, not the socket: during first start the image
+      # runs a temporary server on the socket only, which would pass a
+      # socket check before the real server is up.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "knotshore", "-d", "knotshore"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
   sim-engine:
     build:
       context: ./services/sim-engine
@@ -53,7 +80,11 @@ services:
       - sim-output:/data/sim-output:ro
       - sim-output-seed43:/data/sim-output-seed43:ro
       - canonical:/data/canonical
+    environment:
+      DATABASE_URL: *local-database-url
     depends_on:
+      postgres:
+        condition: service_healthy
       sim-engine:
         condition: service_completed_successfully
       sim-engine-holdout:
@@ -63,14 +94,8 @@ services:
     build:
       context: ./services/etl
       dockerfile: ../../docker/warehouse.Dockerfile
-    volumes:
-      - canonical:/data/canonical:ro
-      - warehouse:/data/warehouse
     environment:
-      # Read by the ETL's warehouse/profiles.yml and
-      # warehouse/models/staging/_sources.yml.
-      KS_CANONICAL_DIR: /data/canonical
-      KS_DUCKDB_PATH: /data/warehouse/knot_shore.duckdb
+      DATABASE_URL: *local-database-url
     depends_on:
       etl:
         condition: service_completed_successfully
@@ -85,22 +110,27 @@ services:
     volumes:
       - canonical:/data/canonical:ro
     environment:
-      # One path per canonical file. /health reports mode "live" only
-      # when all five resolve to readable files here; a missing file is
-      # served from the bundled copy and the mode becomes "mixed".
-      # No DB_* variables are set: the macro database is not part of
-      # this platform, so /health reports it as not_configured.
+      # Database mode: the grocery endpoints read the landing tables
+      # because DATABASE_URL is set and they have rows, and /health
+      # reports mode "database". The macro tables exist (the ETL's
+      # migrations create them) but stay empty here.
+      DATABASE_URL: *local-database-url
+      # The detection report is always a file. The other four paths are
+      # the fallback the api serves, with the canonical files this run
+      # wrote, if the database stops answering.
       STORE_METRICS_PATH: /data/canonical/store_daily_metrics.parquet
       DEPARTMENT_METRICS_PATH: /data/canonical/department_daily_metrics.parquet
       ANOMALY_FLAGS_PATH: /data/canonical/anomaly_flags.parquet
       DIM_STORES_PATH: /data/canonical/dim_stores.parquet
       DETECTION_QUALITY_PATH: /data/canonical/detection_quality.json
     depends_on:
+      postgres:
+        condition: service_healthy
       etl:
         condition: service_completed_successfully
     healthcheck:
-      # /health answers 503 when a grocery file cannot be read, and
-      # urlopen raises on any non-2xx status.
+      # /health answers 503 only when no source can serve the grocery
+      # data, and urlopen raises on any non-2xx status.
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 5s
       timeout: 5s
@@ -130,10 +160,10 @@ services:
       start_period: 20s
 
 volumes:
+  postgres-data:
   sim-output:
   sim-output-seed43:
   canonical:
-  warehouse:
 
 networks:
   default:

@@ -9,9 +9,10 @@ from a number typed into this script:
 2. Canonical counts: the flag total and the store-day row count in the
    ETL's committed ``detection_quality.json`` appear in the README.
 3. Date window: the sim CLI's default backfill window (end date and day
-   count in ``cli.py``) appears in the README, and both the sim
-   Dockerfile and the holdout sim run in ``compose.yml`` generate exactly
-   that window.
+   count in ``cli.py``) appears in the README, both the sim Dockerfile
+   and the holdout sim run in ``compose.yml`` generate exactly that
+   window, and the ETL Dockerfile loads exactly that window into the
+   database.
 4. API paths: every ``*_PATH`` setting the API reads for a grocery file
    is set in ``compose.yml``.
 5. About pages: every ``/about/<page>`` the README links exists as a
@@ -35,6 +36,7 @@ SERVICES = ROOT / "services"
 README = ROOT / "README.md"
 COMPOSE = ROOT / "compose.yml"
 SIM_DOCKERFILE = ROOT / "docker" / "sim-engine.Dockerfile"
+ETL_DOCKERFILE = ROOT / "docker" / "etl.Dockerfile"
 
 ETL_SCHEMAS = SERVICES / "etl" / "src" / "schemas.py"
 ETL_QUALITY = SERVICES / "etl" / "data" / "processed" / "canonical" / "detection_quality.json"
@@ -98,6 +100,9 @@ def check_window(readme: str, failures: list[str]) -> None:
         failures.append(f"[window] sim-engine.Dockerfile does not run backfill {wanted}")
     if wanted not in _read(COMPOSE):
         failures.append(f"[window] the holdout sim run in compose.yml does not run backfill {wanted}")
+    load = f"--start {start_date.isoformat()} --end {end_date.isoformat()}"
+    if load not in _read(ETL_DOCKERFILE):
+        failures.append(f"[window] etl.Dockerfile does not load {load} into the database")
 
 
 def check_api_paths(failures: list[str]) -> None:
@@ -137,7 +142,10 @@ def main() -> int:
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print("Platform README guard passed: rules, canonical counts, sim window, API paths and about pages match the pinned services.")
+    print(
+        "Platform README guard passed: rules, canonical counts, sim window, API paths "
+        "and about pages match the pinned services."
+    )
     return 0
 
 

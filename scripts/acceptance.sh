@@ -90,7 +90,7 @@ done
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$portal" 2>/dev/null)" = healthy ] || fail "portal not healthy after 3 minutes"
 
 echo "4/6 Checking the API"
-check "api /health mode" "$API/health" live grocery_pipeline mode
+check "api /health mode" "$API/health" database grocery_pipeline mode
 check "api 2025 net sales" "$API/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "api anomaly flags" "$API/anomalies?limit=1" "$FLAGS" total
 check "api store-days" "$API/store-metrics?limit=1" "$STORE_DAYS" total
@@ -107,7 +107,7 @@ check "api holdout store-days caught" "$DQ" "$HOLDOUT_CAUGHT" holdout global mat
 check "api holdout false positives" "$DQ" "$HOLDOUT_FALSE_POSITIVES" holdout false_positives
 
 echo "5/6 Checking the portal"
-check "portal /api/health mode" "$PORTAL/api/health" live grocery_pipeline mode
+check "portal /api/health mode" "$PORTAL/api/health" database grocery_pipeline mode
 check "portal 2025 net sales" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "portal anomaly flags" "$PORTAL/api/anomalies?limit=1" "$FLAGS" total
 check "portal store-days" "$PORTAL/api/store-metrics?limit=1" "$STORE_DAYS" total
