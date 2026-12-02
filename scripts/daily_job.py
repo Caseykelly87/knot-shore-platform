@@ -23,22 +23,36 @@ Commands::
     replace --output DIR --start D --end D [--with-macro]  backfill (re-load a range)
     status                                       data through, last run, row counts (JSON)
     counts                                       row counts as one line
-    mark-failed --since TS --reason TEXT         close this job's runs as failed
+    clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
+    warm --api-url URL                           wait for the API's /health
+    revalidate --portal-url URL                  ask the portal to rebuild its cached pages
+    verify --api-url URL --portal-url URL --through D [--run-id N]
+                                                 check both serve the database through D
+    mark-failed --run-ids IDS --reason TEXT      leave this job's runs failed
 
-``plan``, ``status`` and ``mark-failed`` also write their results as
-``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
-prints the database URL or any part of it; database errors are reported
+Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
+run lock (nothing was loaded; not a failure of this run).
+
+``plan``, ``load``, ``replace``, ``status``, ``revalidate`` and
+``mark-failed`` also write their results as ``key=value`` lines to
+``$GITHUB_OUTPUT`` when it is set. No command prints the database URL,
+any part of it or the revalidation secret; database errors are reported
 by exception type only.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
+import re
 import subprocess
 import sys
-from datetime import date, datetime, timedelta, timezone
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -53,8 +67,17 @@ SIM_PYTHON = os.environ.get("SIM_PYTHON") or "python3"
 SIM_DATABASE_ENV = "KNOT_SHORE_DB_URL"
 
 
+EXIT_FAILED = 1
+EXIT_BUSY = 3
+HTTP_TIMEOUT_SECONDS = 60
+
+
 class JobError(Exception):
     """A step failed; the message is safe to print."""
+
+
+class BusyError(JobError):
+    """Another grocery load holds the ETL's run lock."""
 
 
 def _github_output(values: dict[str, object]) -> None:
@@ -115,6 +138,79 @@ def _relay(result: subprocess.CompletedProcess[str]) -> None:
     if result.stdout:
         sys.stdout.write(result.stdout)
         sys.stdout.flush()
+
+
+def _events(result: subprocess.CompletedProcess[str]) -> list[dict]:
+    """The ETL's JSON log lines (structlog writes JSON when stdout is a pipe)."""
+    events = []
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+    return events
+
+
+def _load_command(name: str, result: subprocess.CompletedProcess[str]) -> int:
+    """Relay a load's output, record its run ids, and classify its exit."""
+    _relay(result)
+    events = _events(result)
+    run_ids = sorted({e["run_id"] for e in events if e.get("event") == "run_started" and "run_id" in e})
+    _github_output({"run_ids": ",".join(map(str, run_ids))})
+    if result.returncode == 0:
+        return 0
+    if any(e.get("event") == "run_in_progress" for e in events):
+        raise BusyError(f"{name}: another grocery load holds the run lock; nothing was loaded")
+    raise JobError(f"{name} exited {result.returncode}; the run row says why")
+
+
+def _http(method: str, url: str, headers: dict[str, str] | None = None) -> tuple[int, dict, str]:
+    """One request: (status, headers, body). Connection errors give status 0."""
+    data = b"" if method == "POST" else None
+    request = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            return response.status, dict(response.headers), response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers or {}), exc.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as exc:
+        return 0, {}, type(exc).__name__
+
+
+def _retry_after(headers: dict, default: float, cap: float = 30.0) -> float:
+    value = {k.lower(): v for k, v in headers.items()}.get("retry-after", "")
+    try:
+        return min(float(value), cap)
+    except ValueError:
+        return default
+
+
+def _delays() -> list[float]:
+    """Waits between attempts; DAILY_JOB_RETRY_DELAYS overrides (comma list, seconds)."""
+    raw = os.environ.get("DAILY_JOB_RETRY_DELAYS")
+    if raw:
+        return [float(x) for x in raw.split(",") if x.strip()]
+    return [5, 10, 20, 40, 60, 60]
+
+
+def _get_json(url: str, what: str) -> dict:
+    """GET with retries on connection errors and on 503 (honouring Retry-After)."""
+    delays = _delays()
+    for attempt in range(len(delays) + 1):
+        status, headers, body = _http("GET", url)
+        if status == 200:
+            try:
+                return json.loads(body)
+            except ValueError:
+                raise JobError(f"{what} did not answer JSON") from None
+        if attempt == len(delays) or status not in (0, 502, 503, 504):
+            raise JobError(f"{what} answered {status or body}")
+        wait = _retry_after(headers, delays[attempt]) if status == 503 else delays[attempt]
+        print(f"{what}: {status or body}, trying again in {wait:g} s", flush=True)
+        time.sleep(wait)
+    raise JobError(f"{what} did not answer")
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +278,19 @@ def cmd_generate(args: argparse.Namespace) -> int:
         if done.returncode != 0:
             raise JobError(f"sim {cli[0]} exited {done.returncode}")
 
+    # The sim's calendar, and so the range it can generate, ends at
+    # knot_shore.config.CALENDAR_END.
+    probe = subprocess.run(
+        [SIM_PYTHON, "-c", "from knot_shore.config import CALENDAR_END; print(CALENDAR_END)"],
+        env=env, check=False, text=True, stdout=subprocess.PIPE,
+    )
+    if probe.returncode == 0 and probe.stdout.strip():
+        last = date.fromisoformat(probe.stdout.strip())
+        if args.end > last:
+            raise JobError(
+                f"end {args.end} is after {last}, the last date the sim's calendar supports"
+            )
+
     run("init", "--seed", str(SEED), "--output", str(out))
     # run --date D writes D, the six days before it and the date a year
     # earlier, so one anchor every seven days covers the range.
@@ -211,10 +320,7 @@ def cmd_load(args: argparse.Namespace) -> int:
         "src.grocery_cli", "run-daily", "--sim-output-root", str(args.output),
         "--through", args.through.isoformat(), *_macro(args),
     )
-    _relay(result)
-    if result.returncode != 0:
-        raise JobError(f"run-daily exited {result.returncode}; the run row says why")
-    return 0
+    return _load_command("run-daily", result)
 
 
 def cmd_replace(args: argparse.Namespace) -> int:
@@ -222,10 +328,7 @@ def cmd_replace(args: argparse.Namespace) -> int:
         "src.grocery_cli", "backfill", "--sim-output-root", str(args.output),
         "--start", args.start.isoformat(), "--end", args.end.isoformat(), *_macro(args),
     )
-    _relay(result)
-    if result.returncode != 0:
-        raise JobError(f"backfill exited {result.returncode}; the run row says why")
-    return 0
+    return _load_command("backfill", result)
 
 
 COUNTS_SQL = (
@@ -270,36 +373,140 @@ def cmd_counts(_: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_mark_failed(args: argparse.Namespace) -> int:
-    """Leave every run this job started as failed, or record one if the
-    job failed before it started any."""
-    since = args.since
-    if since.tzinfo is None:
-        since = since.replace(tzinfo=timezone.utc)
-    rows = _query(
-        "UPDATE ops.pipeline_runs SET status = 'failed', "
-        "finished_at = coalesce(finished_at, now()), "
-        "detail = concat_ws('; ', detail, CAST(:reason AS text)) "
-        "WHERE started_at >= :since AND status <> 'failed' RETURNING run_id",
-        {"since": since, "reason": args.reason}, write=True,
+def cmd_clean_day_flags(args: argparse.Namespace) -> int:
+    """Flags per rule on the store-days the sim did not inject an anomaly
+    into, over a range, read from the sim's anomaly logs in ``--output``.
+    A rule that flags clean store-days every day has drifted from the
+    data its thresholds were fitted on."""
+    days = [args.start + timedelta(days=i) for i in range((args.end - args.start).days + 1)]
+    injected: set[tuple[str, int]] = set()
+    for day in days:
+        log_file = _date_folder(args.output, day) / "anomaly_log.csv"
+        if not log_file.is_file():
+            raise JobError(f"no anomaly log for {day} in {args.output}")
+        with log_file.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                injected.add((row["date_key"], int(row["store_id"])))
+    store_days = _query(
+        "SELECT DISTINCT date, store_id FROM grocery.store_daily_metrics "
+        "WHERE date BETWEEN :s AND :e",
+        {"s": args.start, "e": args.end},
     )
-    ids = [r["run_id"] for r in rows]
-    if not ids:
-        started = _query(
-            "SELECT run_id FROM ops.pipeline_runs WHERE started_at >= :since",
-            {"since": since},
-        )
-        if started:
-            print("mark-failed: this job's runs are already marked failed")
-            _github_output({"failed_run_ids": ",".join(str(r["run_id"]) for r in started)})
+    clean = {(r["date"].isoformat(), r["store_id"]) for r in store_days} - injected
+    flags = _query(
+        "SELECT date, store_id, rule_id FROM grocery.anomaly_flags WHERE date BETWEEN :s AND :e",
+        {"s": args.start, "e": args.end},
+    )
+    by_rule: dict[str, int] = {}
+    for f in flags:
+        if (f["date"].isoformat(), f["store_id"]) in clean:
+            by_rule[f["rule_id"]] = by_rule.get(f["rule_id"], 0) + 1
+    print(json.dumps({"clean_store_days": len(clean), "flags_on_clean_days": dict(sorted(by_rule.items()))}))
+    return 0
+
+
+def cmd_warm(args: argparse.Namespace) -> int:
+    _get_json(args.api_url.rstrip("/") + "/health", "the API's /health")
+    print("warm: the API answered /health")
+    return 0
+
+
+def cmd_revalidate(args: argparse.Namespace) -> int:
+    """POST /api/revalidate with the secret as a bearer token. 409
+    run_in_progress is retried; 409 upstream_serving_fixtures and 502 mean
+    the API is not serving its database, and the portal kept its cache."""
+    secret = os.environ.get("REVALIDATE_SECRET")
+    if not secret:
+        raise JobError("REVALIDATE_SECRET is not set")
+    url = args.portal_url.rstrip("/") + "/api/revalidate"
+    delays = _delays()
+    for attempt in range(len(delays) + 1):
+        status, headers, body = _http("POST", url, {"Authorization": f"Bearer {secret}"})
+        try:
+            payload = json.loads(body) if body.startswith("{") else {}
+        except ValueError:
+            payload = {}
+        reason = payload.get("reason") or payload.get("detail") or body[:80]
+        if status == 200:
+            print("revalidate: the portal revalidated its pages "
+                  f"(data through {payload.get('data_through')})")
+            _github_output({"portal_data_through": payload.get("data_through")})
             return 0
+        retry = (status == 409 and reason == "run_in_progress") or status in (0, 503, 504)
+        if status == 503 and "REVALIDATE_SECRET" in str(reason):
+            raise JobError("the portal has no REVALIDATE_SECRET set, so revalidation is disabled")
+        if status == 401:
+            raise JobError("the portal refused the token (401): REVALIDATE_SECRET differs "
+                           "between the job and the portal")
+        if status == 409 and reason == "upstream_serving_fixtures":
+            raise JobError("the portal kept its cache: the API is serving its bundled fixtures, "
+                           "not the database (409)")
+        if status == 502:
+            raise JobError("the portal kept its cache: it could not read the API's /freshness (502)")
+        if not retry or attempt == len(delays):
+            raise JobError(f"revalidation answered {status or body} ({reason})")
+        wait = _retry_after(headers, delays[attempt]) if status == 503 else delays[attempt]
+        print(f"revalidate: {status or body} {reason}, trying again in {wait:g} s", flush=True)
+        time.sleep(wait)
+    raise JobError("revalidation did not succeed")
+
+
+FRESHNESS_ATTRS = re.compile(r'<[^>]*data-testid="data-freshness"[^>]*>')
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    through = args.through.isoformat()
+    fresh = _get_json(args.api_url.rstrip("/") + "/freshness", "the API's /freshness")
+    last_run = fresh.get("last_run") or {}
+    if fresh.get("source") != "database":
+        raise JobError(f"the API serves source {fresh.get('source')!r} "
+                       f"({fresh.get('reason')}), not the database")
+    if fresh.get("data_through") != through:
+        raise JobError(f"the API reports data through {fresh.get('data_through')}, expected {through}")
+    if args.run_id is not None and last_run.get("run_id") != args.run_id:
+        raise JobError(f"the API's last run is {last_run.get('run_id')}, expected {args.run_id}")
+    if last_run.get("status") != "succeeded":
+        raise JobError(f"the API's last run is {last_run.get('status')!r}, expected 'succeeded'")
+    print(f"verify: the API serves the database through {through} (run {last_run.get('run_id')})")
+    status, _, html = _http("GET", args.portal_url.rstrip("/") + "/")
+    if status != 200:
+        raise JobError(f"the portal's / answered {status or html}")
+    tag = FRESHNESS_ATTRS.search(html)
+    if not tag:
+        raise JobError("the portal's / has no data-freshness element")
+    attrs = dict(re.findall(r'(data-[a-z-]+)="([^"]*)"', tag.group(0)))
+    if attrs.get("data-source") != "database":
+        raise JobError(f"the portal's / shows data-source={attrs.get('data-source')!r}, expected 'database'")
+    if attrs.get("data-through") != through:
+        raise JobError(f"the portal's / shows data-through={attrs.get('data-through')!r}, "
+                       f"expected {through!r}")
+    print(f"verify: the portal's / shows the database through {through}")
+    return 0
+
+
+def cmd_mark_failed(args: argparse.Namespace) -> int:
+    """Leave the runs this job wrote as failed, or record one failed run
+    if the job failed before it started any."""
+    ids = [int(x) for x in args.run_ids.split(",") if x.strip()]
+    if ids:
+        rows = _query(
+            "UPDATE ops.pipeline_runs SET status = 'failed', "
+            "finished_at = coalesce(finished_at, now()), "
+            "detail = left(concat_ws('; ', detail, CAST(:reason AS text)), 500) "
+            "WHERE run_id = ANY(:ids) AND status <> 'failed' RETURNING run_id",
+            {"ids": ids, "reason": args.reason}, write=True,
+        )
+        changed = [r["run_id"] for r in rows]
+        print(f"mark-failed: run(s) {', '.join(map(str, ids))} are failed"
+              f"{' (changed ' + ', '.join(map(str, changed)) + ')' if changed else ''}")
+    else:
         rows = _query(
             "INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail) "
-            "VALUES (:since, now(), 'failed', :reason) RETURNING run_id",
-            {"since": since, "reason": args.reason}, write=True,
+            "VALUES (now(), now(), 'failed', left(:reason, 500)) RETURNING run_id",
+            {"reason": args.reason}, write=True,
         )
         ids = [r["run_id"] for r in rows]
-    print(f"mark-failed: run(s) {', '.join(map(str, ids))} recorded as failed")
+        print(f"mark-failed: no run was started; run {ids[0]} records the failure")
     _github_output({"failed_run_ids": ",".join(map(str, ids))})
     return 0
 
@@ -325,8 +532,21 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--with-macro", action="store_true")
     sub.add_parser("status")
     sub.add_parser("counts")
+    clean = sub.add_parser("clean-day-flags")
+    clean.add_argument("--output", type=Path, required=True)
+    clean.add_argument("--start", type=_iso, required=True)
+    clean.add_argument("--end", type=_iso, required=True)
+    warm = sub.add_parser("warm")
+    warm.add_argument("--api-url", required=True)
+    reval = sub.add_parser("revalidate")
+    reval.add_argument("--portal-url", required=True)
+    verify = sub.add_parser("verify")
+    verify.add_argument("--api-url", required=True)
+    verify.add_argument("--portal-url", required=True)
+    verify.add_argument("--through", type=_iso, required=True)
+    verify.add_argument("--run-id", type=int)
     mark = sub.add_parser("mark-failed")
-    mark.add_argument("--since", type=datetime.fromisoformat, required=True)
+    mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)
     return parser
 
@@ -334,7 +554,8 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "migrate": cmd_migrate, "plan": cmd_plan, "generate": cmd_generate, "load": cmd_load,
     "replace": cmd_replace, "status": cmd_status, "counts": cmd_counts,
-    "mark-failed": cmd_mark_failed,
+    "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
+    "verify": cmd_verify, "mark-failed": cmd_mark_failed,
 }
 
 
@@ -342,9 +563,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return COMMANDS[args.command](args)
+    except BusyError as exc:
+        print(f"daily_job {args.command}: {exc}", file=sys.stderr)
+        return EXIT_BUSY
     except JobError as exc:
         print(f"daily_job {args.command}: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":
