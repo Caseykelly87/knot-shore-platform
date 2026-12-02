@@ -20,6 +20,8 @@ from a number typed into this script:
 6. Sim pins: the numeric library pins in the sim Dockerfile equal
    ``docker/requirements-sim-engine.txt``, which the daily image and the
    daily workflow install.
+7. Pages to warm: ``PAGES_TO_WARM`` in ``scripts/daily_job.py`` equals
+   the list the pinned portal exports from ``lib/warm-pages.ts``.
 
 Standard library only. Run from anywhere; exits 0 when every check holds
 and 1, listing each failure, otherwise.
@@ -41,6 +43,8 @@ COMPOSE = ROOT / "compose.yml"
 SIM_DOCKERFILE = ROOT / "docker" / "sim-engine.Dockerfile"
 ETL_DOCKERFILE = ROOT / "docker" / "etl.Dockerfile"
 SIM_PINS = ROOT / "docker" / "requirements-sim-engine.txt"
+DAILY_JOB = ROOT / "scripts" / "daily_job.py"
+PORTAL_WARM_PAGES = SERVICES / "portal" / "lib" / "warm-pages.ts"
 
 ETL_SCHEMAS = SERVICES / "etl" / "src" / "schemas.py"
 ETL_QUALITY = SERVICES / "etl" / "data" / "processed" / "canonical" / "detection_quality.json"
@@ -142,6 +146,20 @@ def check_sim_pins(failures: list[str]) -> None:
         )
 
 
+def check_warm_pages(failures: list[str]) -> None:
+    source = _read(PORTAL_WARM_PAGES)
+    block = re.search(r"PAGES_TO_WARM\s*=\s*\[(.*?)\]", source, re.S)
+    if not block:
+        failures.append("[pages] PAGES_TO_WARM not found in the portal's lib/warm-pages.ts")
+        return
+    portal = re.findall(r'"([^"]+)"', block.group(1))
+    ours = list(_module_constant(DAILY_JOB, "PAGES_TO_WARM"))
+    if portal != ours:
+        failures.append(
+            f"[pages] daily_job.py PAGES_TO_WARM {ours} differs from the portal's {portal}"
+        )
+
+
 def main() -> int:
     readme = _read(README)
     failures: list[str] = []
@@ -152,6 +170,7 @@ def main() -> int:
         lambda: check_api_paths(failures),
         lambda: check_about_pages(readme, failures),
         lambda: check_sim_pins(failures),
+        lambda: check_warm_pages(failures),
     )
     for check in checks:
         try:
@@ -166,7 +185,7 @@ def main() -> int:
         return 1
     print(
         "Platform README guard passed: rules, canonical counts, sim window, API paths, "
-        "about pages and sim pins match the pinned services."
+        "about pages, sim pins and pages to warm match the pinned services."
     )
     return 0
 

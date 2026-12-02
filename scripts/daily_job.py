@@ -25,9 +25,10 @@ Commands::
     counts                                       row counts as one line
     clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
     warm --api-url URL                           wait for the API's /health
-    revalidate --portal-url URL                  ask the portal to rebuild its cached pages
+    revalidate --portal-url URL [--through D]    clear the portal's cached pages, then
+                                                 render and check each page in PAGES_TO_WARM
     verify --api-url URL --portal-url URL --through D [--run-id N]
-                                                 check both serve the database through D
+                                                 check the API and every page in PAGES_TO_WARM
     mark-failed --run-ids IDS --reason TEXT      leave this job's runs failed
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
@@ -412,9 +413,12 @@ def cmd_warm(args: argparse.Namespace) -> int:
 
 
 def cmd_revalidate(args: argparse.Namespace) -> int:
-    """POST /api/revalidate with the secret as a bearer token. 409
-    run_in_progress is retried; 409 upstream_serving_fixtures and 502 mean
-    the API is not serving its database, and the portal kept its cache."""
+    """POST /api/revalidate with the secret as a bearer token, then render
+    and check every page in PAGES_TO_WARM. The route only clears the
+    portal's cache; it renders nothing. 409 run_in_progress is retried with
+    backoff; 409 upstream_serving_fixtures and 502 mean the API is not
+    serving its database and the portal kept its cache; 401 and 503 mean
+    the token or the portal's setting is wrong. All of those fail the step."""
     secret = os.environ.get("REVALIDATE_SECRET")
     if not secret:
         raise JobError("REVALIDATE_SECRET is not set")
@@ -428,13 +432,19 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
             payload = {}
         reason = payload.get("reason") or payload.get("detail") or body[:80]
         if status == 200:
-            print("revalidate: the portal revalidated its pages "
-                  f"(data through {payload.get('data_through')})")
-            _github_output({"portal_data_through": payload.get("data_through")})
+            through = payload.get("data_through")
+            print(f"revalidate: the portal cleared its cached pages (data through {through})")
+            _github_output({"portal_data_through": through})
+            if args.through is not None and through != args.through.isoformat():
+                raise JobError(f"the portal read data through {through} from the API, "
+                               f"expected {args.through}")
+            if not through:
+                raise JobError("the portal's answer has no data_through")
+            check_pages(args.portal_url, through)
             return 0
-        retry = (status == 409 and reason == "run_in_progress") or status in (0, 503, 504)
-        if status == 503 and "REVALIDATE_SECRET" in str(reason):
-            raise JobError("the portal has no REVALIDATE_SECRET set, so revalidation is disabled")
+        retry = (status == 409 and reason == "run_in_progress") or status == 0
+        if status == 503:
+            raise JobError(f"the portal's revalidation is disabled (503: {reason})")
         if status == 401:
             raise JobError("the portal refused the token (401): REVALIDATE_SECRET differs "
                            "between the job and the portal")
@@ -451,7 +461,56 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
     raise JobError("revalidation did not succeed")
 
 
-FRESHNESS_ATTRS = re.compile(r'<[^>]*data-testid="data-freshness"[^>]*>')
+# The element that states what a page was built from: the data-freshness
+# line on most pages, the evaluation-window note on
+# /about/detection-quality. Either carries data-source and data-through.
+FRESHNESS_ATTRS = re.compile(r'<[^>]*\sdata-source="[^"]*"[^>]*>')
+
+# The portal's prerendered data pages, as listed in PAGES_TO_WARM in the
+# portal's lib/warm-pages.ts. The revalidate route only clears the cache;
+# the caller renders these pages and checks what they were built from.
+# scripts/check_platform_readme.py fails if this copy and the pinned
+# portal's list differ.
+PAGES_TO_WARM = ("/", "/stores", "/departments", "/exceptions", "/about/detection-quality")
+PAGE_ATTEMPTS = 3
+
+
+def _page_freshness(portal_url: str, path: str) -> tuple[int, dict[str, str]]:
+    status, _, html = _http("GET", portal_url.rstrip("/") + path)
+    tag = FRESHNESS_ATTRS.search(html) if status == 200 else None
+    attrs = dict(re.findall(r'(data-[a-z-]+)="([^"]*)"', tag.group(0))) if tag else {}
+    return status, attrs
+
+
+def check_pages(portal_url: str, through: str) -> None:
+    """GET every page in PAGES_TO_WARM; each must answer 200 and say it was
+    built from the database through ``through``. A page that does not is
+    requested again after a short wait, then the step fails."""
+    delays = _delays()[:PAGE_ATTEMPTS - 1]
+    problems: list[str] = []
+    for path in PAGES_TO_WARM:
+        for attempt in range(len(delays) + 1):
+            status, attrs = _page_freshness(portal_url, path)
+            ok = (status == 200 and attrs.get("data-source") == "database"
+                  and attrs.get("data-through") == through)
+            if ok:
+                print(f"page {path}: database through {through}")
+                break
+            if status != 200:
+                found = f"status {status or 'no answer'}"
+            elif attrs:
+                found = (f"data-source={attrs.get('data-source')!r} "
+                         f"data-through={attrs.get('data-through')!r}")
+            else:
+                found = "no element with data-source"
+            if attempt == len(delays):
+                problems.append(f"{path} ({found})")
+            else:
+                print(f"page {path}: {found}, trying again in {delays[attempt]:g} s", flush=True)
+                time.sleep(delays[attempt])
+    if problems:
+        raise JobError(f"portal pages not built from the database through {through}: "
+                       + "; ".join(problems))
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -468,19 +527,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if last_run.get("status") != "succeeded":
         raise JobError(f"the API's last run is {last_run.get('status')!r}, expected 'succeeded'")
     print(f"verify: the API serves the database through {through} (run {last_run.get('run_id')})")
-    status, _, html = _http("GET", args.portal_url.rstrip("/") + "/")
-    if status != 200:
-        raise JobError(f"the portal's / answered {status or html}")
-    tag = FRESHNESS_ATTRS.search(html)
-    if not tag:
-        raise JobError("the portal's / has no data-freshness element")
-    attrs = dict(re.findall(r'(data-[a-z-]+)="([^"]*)"', tag.group(0)))
-    if attrs.get("data-source") != "database":
-        raise JobError(f"the portal's / shows data-source={attrs.get('data-source')!r}, expected 'database'")
-    if attrs.get("data-through") != through:
-        raise JobError(f"the portal's / shows data-through={attrs.get('data-through')!r}, "
-                       f"expected {through!r}")
-    print(f"verify: the portal's / shows the database through {through}")
+    check_pages(args.portal_url, through)
+    print(f"verify: every warmed portal page shows the database through {through}")
     return 0
 
 
@@ -540,6 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     warm.add_argument("--api-url", required=True)
     reval = sub.add_parser("revalidate")
     reval.add_argument("--portal-url", required=True)
+    reval.add_argument("--through", type=_iso)
     verify = sub.add_parser("verify")
     verify.add_argument("--api-url", required=True)
     verify.add_argument("--portal-url", required=True)

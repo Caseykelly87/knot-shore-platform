@@ -47,8 +47,8 @@ job load --output "$out" --through "$THROUGH"
 # store-days stay inside the bands; this counts any that do not.
 echo "rehearsal clean-day flags: $(job clean-day-flags --output "$out" --start "$start" --end "$end")"
 
-echo "rehearsal step: wake the API, revalidate the portal, check both"
+echo "rehearsal step: wake the API, revalidate the portal and warm its pages, check both"
 job warm --api-url "$API_BASE_URL"
-job revalidate --portal-url "$PORTAL_URL"
+job revalidate --portal-url "$PORTAL_URL" --through "$THROUGH"
 job verify --api-url "$API_BASE_URL" --portal-url "$PORTAL_URL" --through "$THROUGH"
 echo "rehearsal status: $(job status)"
