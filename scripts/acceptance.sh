@@ -11,8 +11,9 @@
 #     /freshness and every /summary endpoint;
 #   - the portal: the same values through its proxy, no fixture
 #     fallback, its revalidate route (401 without the token, 200 with
-#     it), the home page built from the database through the rehearsal's
-#     last date and then served from cache, and the status of each page;
+#     it), each page it lists to warm built from the database through the
+#     rehearsal's last date and then served from cache, and the status of
+#     each page;
 #   - the warehouse: dbt build on Postgres exited 0, built the marts over
 #     the rehearsal's last date and granted them to the read role.
 # Then it tears everything down. Prints PASS or the first failing check.
@@ -205,33 +206,44 @@ not_fallback "portal /api/health" "$PORTAL/api/health"
 not_fallback "portal /api/dashboard-summary" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31"
 not_fallback "portal /api/anomalies" "$PORTAL/api/anomalies?limit=1&end_date=$WINDOW_END"
 not_fallback "portal /api/store-metrics" "$PORTAL/api/store-metrics?limit=1&end_date=$WINDOW_END"
-# The revalidate route clears the cached data pages. The rehearsal has
-# already called it; calling it again must succeed the same way.
+# The revalidate route clears the cached data pages and renders nothing;
+# the caller then requests each page the pinned portal lists in
+# PAGES_TO_WARM (lib/warm-pages.ts; scripts/daily_job.py keeps a copy that
+# the README guard holds equal). The rehearsal has already done this once; doing it again
+# must give the same result.
 code=$(curl -sS --max-time 60 -o /dev/null -w '%{http_code}' -X POST "$PORTAL/api/revalidate") || fail "portal revalidate: no response"
 [ "$code" = 401 ] || fail "portal revalidate without a token: status $code, expected 401"
 echo "  ok  portal revalidate without a token answers 401"
 reval=$(curl -sS --max-time 60 -X POST -H "Authorization: Bearer $REVALIDATE_TOKEN" -w '\n%{http_code}' "$PORTAL/api/revalidate") || fail "portal revalidate: no response"
 code=${reval##*$'\n'}
-[ "$code" = 200 ] || fail "portal revalidate with the token: status $code (${reval%$'\n'*}); 409 or 502 mean the api is not serving its database or a run is in progress"
-got=$(printf '%s' "${reval%$'\n'*}" | field data_through) || fail "portal revalidate: no data_through in its answer"
+body=${reval%$'\n'*}
+[ "$code" = 200 ] || fail "portal revalidate with the token: status $code ($body); 401 or 503: the token or the portal's REVALIDATE_SECRET; 409 or 502: the api is not serving its database, or a run is in progress"
+got=$(printf '%s' "$body" | field revalidated) || fail "portal revalidate: no 'revalidated' in its answer"
+[ "$got" = True ] || fail "portal revalidate: revalidated is $got"
+got=$(printf '%s' "$body" | field data_through) || fail "portal revalidate: no data_through in its answer"
 [ "$got" = "$DATA_THROUGH" ] || fail "portal revalidate: data_through $got, expected $DATA_THROUGH"
 echo "  ok  portal revalidate with the token answers 200, data through $got"
-home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did not answer 200"
-echo "  ok  portal / renders"
-fresh=$(printf '%s' "$home" | grep -o '<[^>]*data-testid="data-freshness"[^>]*>' | head -n 1)
-[ -n "$fresh" ] || fail "portal /: no data-freshness element"
-case $fresh in *'data-source="database"'*) ;; *) fail "portal /: freshness is not from the database: $fresh" ;; esac
-case $fresh in *"data-through=\"$DATA_THROUGH\""*) ;; *) fail "portal /: freshness does not show data through $DATA_THROUGH: $fresh" ;; esac
-echo "  ok  portal / is built from the database through $DATA_THROUGH"
-# next start marks a page served from its cache with x-nextjs-cache: HIT.
-# Right after a revalidation Next can render a page twice, so up to three
-# repeat requests are allowed to reach the cached copy.
-for _ in 1 2 3; do
-  cache=$(curl -fsS --max-time 60 -D - -o /dev/null "$PORTAL/" | tr -d '\r' | sed -n 's/^x-nextjs-cache:[[:space:]]*//Ip' | head -n 1)
-  [ "$cache" = HIT ] && break
+PAGES=$(sed -n '/PAGES_TO_WARM/,/]/p' services/portal/lib/warm-pages.ts | grep -o '"/[^"]*"' | tr -d '"')
+[ -n "$PAGES" ] || fail "portal: no PAGES_TO_WARM list in services/portal/lib/warm-pages.ts"
+for path in $PAGES; do
+  html=$(curl -fsS --max-time 60 "$PORTAL$path") || fail "portal $path did not answer 200 after the revalidation"
+  # The data-freshness line on most pages, the evaluation-window note on
+  # /about/detection-quality: the first element with data-source.
+  fresh=$(printf '%s' "$html" | grep -o '<[^>]*[[:space:]]data-source="[^"]*"[^>]*>' | head -n 1)
+  [ -n "$fresh" ] || fail "portal $path: no element with data-source"
+  case $fresh in *'data-source="database"'*) ;; *) fail "portal $path: freshness is not from the database: $fresh" ;; esac
+  case $fresh in *"data-through=\"$DATA_THROUGH\""*) ;; *) fail "portal $path: freshness does not show data through $DATA_THROUGH: $fresh" ;; esac
+  # next start marks a page served from its cache with x-nextjs-cache:
+  # HIT. Right after a revalidation Next can render a page twice, so up to
+  # three repeat requests may reach the cached copy.
+  for _ in 1 2 3; do
+    cache=$(curl -fsS --max-time 60 -D - -o /dev/null "$PORTAL$path" | tr -d '\r' | sed -n 's/^x-nextjs-cache:[[:space:]]*//Ip' | head -n 1)
+    [ "$cache" = HIT ] && break
+  done
+  [ "$cache" = HIT ] || fail "portal $path: three repeat requests were not served from the page cache (x-nextjs-cache '$cache', expected HIT)"
+  echo "  ok  portal $path built from the database through $DATA_THROUGH, then served from cache"
 done
-[ "$cache" = HIT ] || fail "portal /: three repeat requests were not served from the page cache (x-nextjs-cache '$cache', expected HIT)"
-echo "  ok  portal / repeat request served from cache"
+home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did not answer 200"
 # The footer names the configured mode only; "Demo Mode" means the image
 # was built or run offline.
 case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it was built or started in offline mode" ;; esac
