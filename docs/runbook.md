@@ -109,8 +109,8 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Load the grocery data | validation, detection or the database failed | the run row's `detail` names the date and the error; fix, then run the workflow with no dates |
 | Build the dbt marts | a model or a data test failed | the log names the test; the data is loaded and the API still answers, from the landing tables |
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
-| Ask the portal to revalidate | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 409 `upstream_serving_fixtures` or 502: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running` | fix the cause; the cached pages stay as they were until a revalidation succeeds |
-| Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or the home page's `data-source` / `data-through` attributes not `database` and the new date | the error says which; source `fixture` means the API cannot reach the database |
+| Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200, or does not say `data-source="database"` and the new date after three tries | fix the cause and run the workflow with no dates; a page that came back from fixtures is rebuilt within 300 seconds, or at once by the next revalidation |
+| Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
 
 A run that finds another load holding the ETL's run lock (a manual
 command on a laptop, for example) is not a failure: the load step warns
@@ -142,15 +142,17 @@ the workflow once with no dates to prove it.
 
 ## When the portal shows fixtures
 
-Each data page has a freshness line saying where its data came from.
-If the API fails while a page is being rebuilt, the portal builds it
-from its bundled fixtures, says so in that line, and keeps that page for
-five minutes before trying the API again (the home page keeps it until
-the next revalidation). The portal never serves the previous cached copy
-after a revalidation, which is why the revalidate route refuses while
-the API is down, serving fixtures or mid-run. To recover, fix the API,
-then run the workflow with no dates: its revalidation rebuilds every
-page.
+Each data page has a freshness line saying where its data came from,
+how far it runs and, worked out by the portal when it renders, whether
+it is stale. If the API fails while a page is being rebuilt, the portal
+builds it from its bundled fixtures, says so in that line, and keeps
+that page for 300 seconds before trying the API again; otherwise the
+static data pages re-render every hour from cached API results. The
+portal never serves the previous cached copy after the cache is cleared,
+which is why the revalidate route refuses while the API is down, serving
+fixtures or mid-run, and why the job requests and checks each page right
+after a revalidation. To recover, fix the API, then run the workflow
+with no dates: it clears the cache and rebuilds every listed page.
 
 ## The simulator's calendar
 

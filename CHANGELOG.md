@@ -14,7 +14,8 @@ pins are part of this repository, so a pin change is listed as a change.
   window into the landing tables after publishing the canonical files.
 - A `daily` one-shot service that runs the daily job's steps for
   2026-01-01 to 2026-01-03 once the portal is up, re-runs the last date,
-  then wakes the API, revalidates the portal and checks both.
+  then wakes the API, clears the portal's page cache, warms and checks
+  each page the portal lists in `PAGES_TO_WARM`, and checks the API.
   Its image (`docker/daily.Dockerfile`) builds the sim and the ETL into two
   virtual environments, as the daily workflow does.
 - `scripts/daily_job.py`, the daily job's steps, shared by the compose
@@ -33,12 +34,15 @@ pins are part of this repository, so a pin change is listed as a change.
   it.
 - Acceptance checks for the database, the rehearsal's rows and re-run,
   margin flags on the rehearsal's clean store-days, the API's database
-  mode, `/freshness` and `/summary/*`, the portal's revalidate route, its
-  home page's freshness attributes and page cache, page statuses, the
-  marts on Postgres and the read role's access to them.
+  mode, `/freshness` and `/summary/*`, the portal's revalidate route, the
+  freshness attributes and page cache of every page it lists to warm,
+  page statuses, the marts on Postgres and the read role's access to
+  them.
 - Decision records 0008 to 0012 and `docs/runbook.md`.
 - `docker/requirements-sim-engine.txt`; the README guard keeps it equal to
   the sim image's pins and checks the ETL's database window.
+- The README guard checks that `PAGES_TO_WARM` in `scripts/daily_job.py`
+  equals the pinned portal's list.
 
 ### Changed
 

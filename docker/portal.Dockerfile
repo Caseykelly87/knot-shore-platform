@@ -27,9 +27,8 @@ WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 # Online mode makes the data pages read the API. No API is reachable
 # while building, so the pages prerendered here fall back to the
-# portal's fixtures with a five-minute lifetime (the home page keeps its
-# fallback until the first revalidation; the daily rehearsal revalidates
-# once it has loaded).
+# portal's fixtures with a 300-second lifetime; the daily rehearsal
+# revalidates and warms them once it has loaded.
 ENV API_MODE=online
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .

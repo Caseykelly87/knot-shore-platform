@@ -74,9 +74,10 @@ the stack, waits for the portal healthcheck, then checks:
   `/api/store-metrics` responses carries `X-Data-Source: fallback`, which
   the portal sets when it serves a bundled fixture because the API was
   unreachable; `POST /api/revalidate` answers 401 without the token and
-  200 with it; the home page then says `data-source="database"` and
-  `data-through="2026-01-03"` in its freshness line, a repeat request is
-  served from the page cache, and the footer says Live Mode;
+  200 with it; each page the portal lists in `PAGES_TO_WARM` then says
+  `data-source="database"` and `data-through="2026-01-03"` in its
+  freshness line and a repeat request is served from the page cache; the
+  footer says Live Mode;
   `/stores/1`, `/departments`, `/departments/1`, `/exceptions` and
   `/about/detection-quality` answer 200, and `/stores/99` and
   `/stores/1abc` answer 404.
@@ -174,8 +175,9 @@ graph LR
    `run --date`, without `KNOT_SHORE_DB_URL`), loads them with
    `run-daily`, re-runs the last date with `backfill` and prints the row
    counts before and after, counts flags on the store-days the sim left
-   clean, then wakes the api, revalidates the portal and checks that
-   both show 2026-01-03.
+   clean, then wakes the api, clears the portal's page cache, requests
+   each page the portal lists to warm, and checks that the api and every
+   one of those pages show 2026-01-03.
 8. **warehouse** starts once daily exited 0 and runs `dbt build` on
    Postgres with `KS_READ_ROLE=ks_reader`: staging views and mart tables
    over the landing tables, the data tests, and the grants on the marts.
@@ -338,9 +340,10 @@ pages. It does nothing until the repository variable
   manual run can re-load a date range.
 - The macro refresh runs after the grocery load and records its own
   status; its failure does not fail the job.
-- After the load and the dbt build, the job revalidates the portal's
-  cached pages and checks the API's `/freshness` and the home page's
-  freshness attributes.
+- After the load and the dbt build, the job clears the portal's cached
+  pages, requests each page the portal lists to warm, and fails unless
+  the API's `/freshness` and every one of those pages show the database
+  and the new date.
 - A failed step fails the job and leaves its run row `failed`. A run
   that finds another load in progress loads nothing and does not fail.
 - Detection thresholds are revised from 2026-01-01, because the

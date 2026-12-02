@@ -14,7 +14,7 @@ The live portal shows one more simulated business day each day. The two-year win
 - **Where it runs.** `.github/workflows/daily-pipeline.yml` in this repository runs the pinned sim and ETL. Its steps live in `scripts/daily_job.py`, which the compose `daily` service also runs, so the acceptance test exercises the job's own code. A concurrency group stops two runs overlapping.
 - **Non-blocking macro refresh.** After the grocery load the ETL runs the FRED and BLS refresh and records `succeeded` or `failed` in `ops.pipeline_runs.macro_status`. A macro failure does not fail the job.
 - **Failures are recorded.** Any failed step leaves the job's run rows `failed`, or adds one if the job failed before loading, so `/freshness` shows it.
-- **The portal follows the database.** After the run row is final and dbt has rebuilt the marts, the job wakes the API, asks the portal to revalidate its cached pages ([0004](0004-two-portal-modes.md)) and checks that the API's `/freshness` and the home page's freshness attributes show the new date.
+- **The portal follows the database.** After the run row is final and dbt has rebuilt the marts, the job wakes the API, asks the portal to clear its cached pages ([0004](0004-two-portal-modes.md)), requests each page the portal lists to warm, and fails unless the API's `/freshness` and every one of those pages show the database and the new date.
 
 ## Consequences
 
