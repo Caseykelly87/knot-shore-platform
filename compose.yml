@@ -16,19 +16,23 @@
 #        v
 #   portal              (service)   renders the dashboards on :3000
 #
-#   daily               (one-shot)  once the api is up, runs the daily
-#        v                          job's steps for 2026-01-01..03 and
-#        v                          re-runs the last date
+#   daily               (one-shot)  once the portal is up, runs the daily
+#        v                          job's steps for 2026-01-01..03,
+#        v                          re-runs the last date, revalidates
+#        v                          the portal and checks both
 #   warehouse           (one-shot)  dbt build on the database
 #
 # Nothing depends on warehouse, so a failed dbt build leaves the api and
 # the portal running; scripts/acceptance.sh checks its exit code.
 
-# Local-only database settings. Postgres is reachable only on the compose
-# network (no host port), and this user and password exist only so the
-# containers can reach it. They are not used anywhere else and are not a
-# secret; the deployed system's settings are named in docs/runbook.md.
+# Local-only settings. Postgres is reachable only on the compose network
+# (no host port), and this user and password exist only so the containers
+# can reach it; the revalidation token exists only so the daily rehearsal
+# and the acceptance script can call the portal's revalidate route. None
+# of them is used anywhere else or is a secret; the deployed system's
+# settings are named in docs/runbook.md.
 x-local-database-url: &local-database-url postgresql://knotshore:local-only-password@postgres:5432/knotshore
+x-local-revalidate-secret: &local-revalidate-secret local-only-revalidate-secret
 
 name: knot-shore-platform
 
@@ -41,6 +45,9 @@ services:
       POSTGRES_DB: knotshore
     volumes:
       - postgres-data:/var/lib/postgresql/data
+      # Creates ks_reader, a local stand-in for the API's read-only role,
+      # on the first start of an empty volume.
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # TCP on 127.0.0.1, not the socket: during first start the image
       # runs a temporary server on the socket only, which would pass a
@@ -95,9 +102,10 @@ services:
 
   # The daily job's steps (scripts/daily_job.py, as the scheduled
   # workflow runs them) for the three business dates after the frozen
-  # window: a fresh sim folder, init, run --date, run-daily, then a
-  # re-run of the last date. It starts after the api is up, so the api
-  # sees the data grow while it runs. The two read-only canonical mounts
+  # window: a fresh sim folder, init, run --date, run-daily, a re-run of
+  # the last date, then the API wake-up, the portal revalidation and the
+  # check of both. It starts once the portal is up, so the api and the
+  # portal see the data grow while they run. The two read-only canonical mounts
   # are for scripts/check_db_matches_canonical.py, which the acceptance
   # script runs in this image.
   daily:
@@ -110,6 +118,9 @@ services:
         platform-docker: ./docker
     environment:
       DATABASE_URL: *local-database-url
+      API_BASE_URL: http://api:8000
+      PORTAL_URL: http://portal:3000
+      REVALIDATE_SECRET: *local-revalidate-secret
       REHEARSAL_THROUGH: "2026-01-03"
     volumes:
       - canonical:/data/canonical:ro
@@ -117,7 +128,7 @@ services:
     depends_on:
       etl:
         condition: service_completed_successfully
-      api:
+      portal:
         condition: service_healthy
 
   warehouse:
@@ -126,6 +137,8 @@ services:
       dockerfile: ../../docker/warehouse.Dockerfile
     environment:
       DATABASE_URL: *local-database-url
+      # dbt grants SELECT on the marts to this role on every build.
+      KS_READ_ROLE: ks_reader
     depends_on:
       daily:
         condition: service_completed_successfully
@@ -177,6 +190,11 @@ services:
     environment:
       API_MODE: online
       API_BASE_URL: http://api:8000
+      # Enables POST /api/revalidate, which clears the cached data pages.
+      REVALIDATE_SECRET: *local-revalidate-secret
+      # Per-request limit for page loaders, within the portal's 7 s page
+      # budget (its default, stated so it is visible here).
+      API_PAGE_TIMEOUT_MS: "5000"
     depends_on:
       api:
         condition: service_healthy
