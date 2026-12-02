@@ -35,7 +35,7 @@ COPY migrations /app/etl/migrations
 COPY src /app/etl/src
 COPY config /app/etl/config
 
-COPY --from=platform-scripts daily_job.py rehearse_daily_job.sh /app/scripts/
+COPY --from=platform-scripts daily_job.py rehearse_daily_job.sh check_db_matches_canonical.py /app/scripts/
 
 RUN useradd --create-home --uid 1000 appuser \
  && chown -R appuser:appuser /app

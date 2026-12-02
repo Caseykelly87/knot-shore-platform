@@ -97,7 +97,9 @@ services:
   # workflow runs them) for the three business dates after the frozen
   # window: a fresh sim folder, init, run --date, run-daily, then a
   # re-run of the last date. It starts after the api is up, so the api
-  # sees the data grow while it runs.
+  # sees the data grow while it runs. The two read-only canonical mounts
+  # are for scripts/check_db_matches_canonical.py, which the acceptance
+  # script runs in this image.
   daily:
     build:
       context: ./services/etl
@@ -109,6 +111,9 @@ services:
     environment:
       DATABASE_URL: *local-database-url
       REHEARSAL_THROUGH: "2026-01-03"
+    volumes:
+      - canonical:/data/canonical:ro
+      - ./services/etl/data/processed/canonical:/data/committed-canonical:ro
     depends_on:
       etl:
         condition: service_completed_successfully
