@@ -13,11 +13,17 @@ pins are part of this repository, so a pin change is listed as a change.
 - The ETL service migrates the database with Alembic and loads the seed-42
   window into the landing tables after publishing the canonical files.
 - A `daily` one-shot service that runs the daily job's steps for
-  2026-01-01 to 2026-01-03 once the API is up, then re-runs the last date.
+  2026-01-01 to 2026-01-03 once the portal is up, re-runs the last date,
+  then wakes the API, revalidates the portal and checks both.
   Its image (`docker/daily.Dockerfile`) builds the sim and the ETL into two
   virtual environments, as the daily workflow does.
 - `scripts/daily_job.py`, the daily job's steps, shared by the compose
   rehearsal and the daily workflow, and `scripts/rehearse_daily_job.sh`.
+  A load refused because another load holds the ETL's run lock exits 3
+  and is reported as "another run is active", not as a failure.
+- `ks_reader`, a local stand-in for the API's read-only role created on
+  Postgres's first start; the warehouse builds with `KS_READ_ROLE` so dbt
+  grants it the marts.
 - The `daily-pipeline` workflow: a daily schedule and a manual run with
   optional dates, inert until `LIVE_PIPELINE_ENABLED` is `true`.
 - `scripts/check_db_matches_canonical.py`, which compares the frozen window
@@ -25,26 +31,32 @@ pins are part of this repository, so a pin change is listed as a change.
 - `scripts/check_schema_contract.py`, which checks the API's read models
   against the ETL's migrations and marts; the `byte-identity` workflow runs
   it.
-- Acceptance checks for the database, the rehearsal's rows and re-run, the
-  API's database mode, `/freshness` and `/summary/*`, portal page statuses
-  and the marts on Postgres.
-- Decision records 0008 to 0011 and `docs/runbook.md`.
+- Acceptance checks for the database, the rehearsal's rows and re-run,
+  margin flags on the rehearsal's clean store-days, the API's database
+  mode, `/freshness` and `/summary/*`, the portal's revalidate route, its
+  home page's freshness attributes and page cache, page statuses, the
+  marts on Postgres and the read role's access to them.
+- Decision records 0008 to 0012 and `docs/runbook.md`.
 - `docker/requirements-sim-engine.txt`; the README guard keeps it equal to
   the sim image's pins and checks the ETL's database window.
 
 ### Changed
 
-- The sim, ETL and API pins moved to the commits that add the database
-  load, the daily commands, dbt on Postgres, the API's database mode and
-  page summaries. The default sim output and the five canonical files are
-  unchanged.
+- The sim, ETL, API and portal pins moved to the commits that add the
+  database load, the daily commands, the run lock, dbt on Postgres with
+  read-role grants, the detection threshold revision from 2026-01-01,
+  the API's database mode, page summaries and busy-database answer, and
+  the portal's cached pages, revalidate route and freshness line. The
+  default sim output and the five canonical files are unchanged.
 - The API runs in database mode; the canonical files are its fallback.
 - The warehouse runs dbt on Postgres after the daily rehearsal; its volume
   is gone.
 - The acceptance run's frozen-window canaries filter to 2025-12-31, since
   the database holds three more days.
-- Decision records 0002, 0003, 0006 and 0007, the README and
-  CONTRIBUTING describe the database, the daily job and how pins are set.
+- The portal runs with a local-only `REVALIDATE_SECRET` and its page
+  timeout; the acceptance footer check reads Live Mode.
+- Decision records 0002 to 0007, the README and CONTRIBUTING describe the
+  database, the daily job, the portal's cached pages and how pins are set.
 - `.gitignore` ignores `.env` and `.env.*` except examples.
 
 ## [1.1.0] - 2026-11-29

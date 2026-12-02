@@ -19,8 +19,10 @@ merged.
 | `DATABASE_URL_DIRECT` | secret | GitHub environment `production` | the job: migrations, loads, dbt (Neon direct URL, owner role) |
 | `FRED_API_KEY`, `BLS_API_KEY` | secrets | GitHub environment `production` | the job's macro refresh |
 | `REVALIDATE_SECRET` | secret | GitHub environment `production`, and the portal's Vercel project | the job's revalidation call; the portal's revalidate route |
-| `API_BASE_URL`, `PORTAL_URL` | variables | GitHub environment `production` | the job's wake-up and checks |
+| `API_BASE_URL`, `PORTAL_URL` | variables | GitHub environment `production` | the job's wake-up, revalidation and checks |
+| `KS_READ_ROLE` | variable | GitHub environment `production` | the dbt step: the API's read-only role, granted the marts on every build |
 | `DATABASE_URL` | secret | Google Secret Manager, read by Cloud Run | the API (Neon pooled URL, read-only role) |
+| `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 5000) |
 
 `LIVE_PIPELINE_ENABLED` must be a repository variable: GitHub decides
 whether to run a job before it loads the job's environment, so an
@@ -37,21 +39,21 @@ environment variable is not visible to the job's `if`.
    `python -m src.grocery_cli load-canonical`. That loads the frozen
    window, 2024-01-01 to 2025-12-31. The job refuses an empty database.
 3. **The API's read-only role.** As the owner, grant it `USAGE` on the
-   schemas `grocery`, `ops`, `marts`, `raw` and `public_analytics`, and
-   `SELECT` on their tables. dbt drops and recreates the mart tables on
-   every build, so also run
-   `ALTER DEFAULT PRIVILEGES FOR ROLE <owner role> IN SCHEMA marts GRANT SELECT ON TABLES TO <api role>`;
-   without it the role cannot read the marts after the first build. The
-   API treats that error like a database outage and serves its bundled
-   files for a while, so the job's last check fails with source
-   `fixture`.
+   schemas `grocery`, `ops`, `raw` and `public_analytics` and `SELECT` on
+   their tables, once: the migrations create them and nothing recreates
+   them. The marts are different: dbt drops and recreates them on every
+   build, so they are granted by the build itself when `KS_READ_ROLE`
+   names the role (step 6). The API's `docs/deploy.md` lists every role
+   and setting the API needs, including the role's `statement_timeout`.
 4. **API.** Follow `docs/deploy.md` in the API repository. Its secret
    `DATABASE_URL` is the pooled URL of the read-only role.
-5. **Portal.** In the Vercel project set `REVALIDATE_SECRET` (a long
-   random value, for example from `openssl rand -hex 32`) and the API's
-   address, then redeploy so the settings take effect.
+5. **Portal.** In the Vercel project set `API_MODE` to `online`,
+   `API_BASE_URL` to the API's address and `REVALIDATE_SECRET` to a long
+   random value (for example from `openssl rand -hex 32`), then redeploy
+   so the settings take effect. Until then the portal keeps serving its
+   bundled fixtures.
 6. **GitHub.** In this repository, create the environment `production`
-   with the four secrets and two variables in the table above. Do not
+   with the four secrets and three variables in the table above. Do not
    add required reviewers to it: a scheduled run would wait for an
    approval nobody gives. Then set the repository variable
    `LIVE_PIPELINE_ENABLED` to `true`.
@@ -106,9 +108,14 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Generate the dates with the sim | the sim failed or skipped a date | the error names the first missing date; run the same `generate` locally |
 | Load the grocery data | validation, detection or the database failed | the run row's `detail` names the date and the error; fix, then run the workflow with no dates |
 | Build the dbt marts | a model or a data test failed | the log names the test; the data is loaded and the API still answers, from the landing tables |
-| Wake the API | Cloud Run did not answer `/health` | check the service in the Cloud Run console |
-| Ask the portal to revalidate | the route refused or Vercel is down | a 401 or 403 means `REVALIDATE_SECRET` differs between GitHub and Vercel |
-| Check that the API and the portal report the new data | a source, date or run id mismatch | the error says which; source `fixture` means the API cannot reach the database |
+| Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
+| Ask the portal to revalidate | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 409 `upstream_serving_fixtures` or 502: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running` | fix the cause; the cached pages stay as they were until a revalidation succeeds |
+| Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or the home page's `data-source` / `data-through` attributes not `database` and the new date | the error says which; source `fixture` means the API cannot reach the database |
+
+A run that finds another load holding the ETL's run lock (a manual
+command on a laptop, for example) is not a failure: the load step warns
+"another grocery load is running", nothing is loaded, the later steps
+are skipped and the job ends green. The next run picks up the dates.
 
 A macro refresh failure is a warning, not a failure: the run row says
 `macro_status: failed`. Check `FRED_API_KEY` and `BLS_API_KEY` and the
@@ -132,6 +139,25 @@ the workflow once with no dates to prove it.
 - `REVALIDATE_SECRET`: generate a new value, set it in Vercel and
   redeploy the portal, then set it in GitHub. Until both match, the
   revalidation step fails.
+
+## When the portal shows fixtures
+
+Each data page has a freshness line saying where its data came from.
+If the API fails while a page is being rebuilt, the portal builds it
+from its bundled fixtures, says so in that line, and keeps that page for
+five minutes before trying the API again (the home page keeps it until
+the next revalidation). The portal never serves the previous cached copy
+after a revalidation, which is why the revalidate route refuses while
+the API is down, serving fixtures or mid-run. To recover, fix the API,
+then run the workflow with no dates: its revalidation rebuilds every
+page.
+
+## The simulator's calendar
+
+The simulator's calendar ends at 2030-12-31, so the job can generate
+business dates through then and no later; `daily_job.py generate`
+refuses a later date by name. Running past it needs a longer calendar in
+the simulator and a new pin.
 
 ## Re-enable a paused schedule
 

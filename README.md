@@ -60,7 +60,9 @@ the stack, waits for the portal healthcheck, then checks:
   canonical files and the committed ones, row for row and to the bit
   (`scripts/check_db_matches_canonical.py`); the daily rehearsal loaded
   the expected rows for 2026-01-01 to 2026-01-03; re-running 2026-01-03
-  changed no row count; the latest run in `ops.pipeline_runs` succeeded.
+  changed no row count; `gross_margin_band` flagged none of the
+  store-days the sim left clean in those dates, under the thresholds in
+  force from 2026-01-01; the latest run in `ops.pipeline_runs` succeeded.
 - **The API.** `/health` reports mode `database` with data through
   2026-01-03; the 2025 net sales, the flag count and the store-day count
   on the frozen window equal the values above; the detection report has
@@ -71,12 +73,17 @@ the stack, waits for the portal healthcheck, then checks:
   `/api/health`, `/api/dashboard-summary`, `/api/anomalies` or
   `/api/store-metrics` responses carries `X-Data-Source: fallback`, which
   the portal sets when it serves a bundled fixture because the API was
-  unreachable; the home page renders in online mode; `/stores/1`,
-  `/departments`, `/departments/1`, `/exceptions` and
+  unreachable; `POST /api/revalidate` answers 401 without the token and
+  200 with it; the home page then says `data-source="database"` and
+  `data-through="2026-01-03"` in its freshness line, a repeat request is
+  served from the page cache, and the footer says Live Mode;
+  `/stores/1`, `/departments`, `/departments/1`, `/exceptions` and
   `/about/detection-quality` answer 200, and `/stores/99` and
   `/stores/1abc` answer 404.
 - **The warehouse.** `dbt build` on Postgres exited 0 (dbt's pass count
-  is printed) and `marts.department_summary` covers 2026-01-03.
+  is printed), `marts.department_summary` covers 2026-01-03, and
+  `ks_reader`, the stack's stand-in for the API's read-only role, can
+  read it.
 
 It prints `PASS` or the first failing check, followed by container state
 and recent logs, and then removes the stack. `KEEP_UP=1 bash
@@ -151,25 +158,31 @@ graph LR
    always read from there, and the other four are what it serves if the
    database stops answering. Its healthcheck calls `/health`.
 6. **portal** starts once the api is healthy. The image is built with
-   `API_MODE=online`, and compose runs it with `API_MODE=online` and
-   `API_BASE_URL=http://api:8000`. The offline demo on bundled fixtures is
-   the Vercel deployment built from the portal repo, not this image. The
+   `API_MODE=online`, and compose runs it with `API_MODE=online`,
+   `API_BASE_URL=http://api:8000` and a local-only `REVALIDATE_SECRET`.
+   Its data pages are cached and read from the API; no API is reachable
+   while the image builds, so they start as fixture fallbacks until the
+   first revalidation. The offline demo on bundled fixtures is the Vercel
+   deployment built from the portal repo, not this image. The
    healthcheck calls the portal's own `/api/health`, which relays the
    API's `/health`.
-7. **daily** also starts once the api is healthy, and runs
+7. **daily** starts once the portal is healthy, and runs
    `scripts/rehearse_daily_job.sh`: the daily job's own steps
    (`scripts/daily_job.py`) for the business dates after the frozen
    window, through 2026-01-03. It asks the ETL which dates are pending,
    generates them with the sim in a fresh folder (`init`, then
    `run --date`, without `KNOT_SHORE_DB_URL`), loads them with
    `run-daily`, re-runs the last date with `backfill` and prints the row
-   counts before and after. The api, already running, sees the new dates
-   on its next request.
+   counts before and after, counts flags on the store-days the sim left
+   clean, then wakes the api, revalidates the portal and checks that
+   both show 2026-01-03.
 8. **warehouse** starts once daily exited 0 and runs `dbt build` on
-   Postgres: staging views and mart tables over the landing tables, and
-   the data tests. Nothing depends on it, so a failing model or test
-   does not stop the api or the portal; the acceptance script checks its
-   exit code.
+   Postgres with `KS_READ_ROLE=ks_reader`: staging views and mart tables
+   over the landing tables, the data tests, and the grants on the marts.
+   `ks_reader` is a role Postgres creates on first start
+   (`docker/postgres-init/`). Nothing depends on the warehouse, so a
+   failing model or test does not stop the api or the portal; the
+   acceptance script checks its exit code.
 9. **Steady state.** sim-engine, sim-engine-holdout, etl, daily and
    warehouse show `Exited (0)`; postgres, api and portal keep running and
    the last two restart unless you stop them.
@@ -180,7 +193,10 @@ with no retries and no schedule.
 ## The portal
 
 With the stack up, `http://localhost:3000` shows the data the pipeline
-just produced.
+just produced. Each data page has a freshness line naming its source
+(the database, the API's fixtures or the portal's own) and the date the
+data runs through, with a stale badge when that date is more than two
+days old; the stack's data ends at 2026-01-03, so it shows the badge.
 
 The dashboard (`/`) gives platform-wide totals, the top stores and the
 exception counts by severity.
@@ -297,13 +313,13 @@ how the thresholds were derived and what the report does not show.
 
 ## Design decisions
 
-Eleven short records in [`docs/decisions`](docs/decisions/README.md)
+Twelve short records in [`docs/decisions`](docs/decisions/README.md)
 cover the choices behind this platform: the seeded simulator, files as
 the interface from the simulator to the ETL, the fixtures bundled in the
 API, the portal's two modes, how detection thresholds are derived, the
 one-repository-per-service layout, the one-shot compose run, the hosting
 and its costs, the daily pipeline's design, the simulator's economic
-fixture and dbt on Postgres.
+fixture, dbt on Postgres and the 2026 threshold revision.
 
 ## The live pipeline
 
@@ -322,13 +338,20 @@ pages. It does nothing until the repository variable
   manual run can re-load a date range.
 - The macro refresh runs after the grocery load and records its own
   status; its failure does not fail the job.
-- A failed step fails the job and leaves its run row `failed`.
+- After the load and the dbt build, the job revalidates the portal's
+  cached pages and checks the API's `/freshness` and the home page's
+  freshness attributes.
+- A failed step fails the job and leaves its run row `failed`. A run
+  that finds another load in progress loads nothing and does not fail.
+- Detection thresholds are revised from 2026-01-01, because the
+  simulated economy moved out of the range the 2024 and 2025 bands were
+  fitted on ([0012](docs/decisions/0012-dated-threshold-revision.md)).
 
 The job's steps are in `scripts/daily_job.py`, the same code the compose
 `daily` service runs. Setup, re-runs, backfills, failures, secret
 rotation and restores are in the [runbook](docs/runbook.md); the reasons
 are in decisions [0008](docs/decisions/0008-hosting-on-free-tiers.md) to
-[0011](docs/decisions/0011-dbt-on-postgres.md).
+[0012](docs/decisions/0012-dated-threshold-revision.md).
 
 ## Service repositories
 
