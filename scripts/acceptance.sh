@@ -2,15 +2,19 @@
 # Acceptance test for the whole platform. Starts from empty volumes,
 # builds and runs the stack, then checks, in order:
 #   - the database: the frozen window in Postgres equals the canonical
-#     files, the daily rehearsal loaded the expected rows and its re-run
-#     of the last date changed no row count;
+#     files, the daily rehearsal loaded the expected rows, its re-run of
+#     the last date changed no row count, and the thresholds in force for
+#     the rehearsal's dates flag no margin on store-days the sim left
+#     clean;
 #   - the API: database mode with the rehearsal's data-through date, the
 #     canary values on the frozen window, the seed-43 holdout block,
 #     /freshness and every /summary endpoint;
 #   - the portal: the same values through its proxy, no fixture
-#     fallback, and the status of each page;
-#   - the warehouse: dbt build on Postgres exited 0 and built the marts
-#     over the rehearsal's last date.
+#     fallback, its revalidate route (401 without the token, 200 with
+#     it), the home page built from the database through the rehearsal's
+#     last date and then served from cache, and the status of each page;
+#   - the warehouse: dbt build on Postgres exited 0, built the marts over
+#     the rehearsal's last date and granted them to the read role.
 # Then it tears everything down. Prints PASS or the first failing check.
 #
 # Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
@@ -38,9 +42,14 @@ HOLDOUT_FALSE_POSITIVES=0
 # top of the window. Row counts over the whole database afterwards, from
 # a run of scripts/rehearse_daily_job.sh against the pinned sim and ETL:
 # 8 stores x 3 days, 239 department rows (one store-day is missing a
-# department) and 29 flags.
+# department) and 3 flags, all on that store-day, under the thresholds
+# in force from 2026-01-01.
 DATA_THROUGH=2026-01-03
-DAILY_COUNTS="store=5872 department=58660 flags=505"
+DAILY_COUNTS="store=5872 department=58660 flags=479"
+# The local-only token compose.yml gives the portal and the rehearsal.
+REVALIDATE_TOKEN=local-only-revalidate-secret
+# compose.yml's stand-in for the API's read-only role.
+READ_ROLE=ks_reader
 
 fail() {
   echo "FAIL: $1"
@@ -99,9 +108,15 @@ page() {
   echo "  ok  portal page $path answers $got"
 }
 
-# sql <query>: one value from the stack's database.
+# sql <query>: the last value the statements print, from the stack's
+# database.
 sql() {
-  docker compose exec -T postgres psql -U knotshore -d knotshore -tAc "$1"
+  docker compose exec -T postgres psql -U knotshore -d knotshore -tA -v ON_ERROR_STOP=1 -c "$1" | tail -n 1
+}
+
+# py <code> [args]: run Python in the api container, JSON on stdin.
+py() {
+  docker compose exec -T api python -c "$@"
 }
 
 # wait_exited <service>: wait up to 5 minutes for a one-shot service and
@@ -120,8 +135,8 @@ wait_exited() {
 echo "1/7 Removing any earlier stack and its volumes"
 docker compose down -v --remove-orphans >/dev/null 2>&1
 
-echo "2/7 Building images, starting postgres, running both sim runs, etl, the api and the daily rehearsal (first build takes several minutes)"
-docker compose up -d --build || fail "docker compose up: a build failed, postgres never became healthy, sim-engine, sim-engine-holdout, etl or daily exited non-zero, or the api never became healthy"
+echo "2/7 Building images, starting postgres, running both sim runs, etl, the api, the portal and the daily rehearsal (first build takes several minutes)"
+docker compose up -d --build || fail "docker compose up: a build failed, postgres never became healthy, sim-engine, sim-engine-holdout, etl or daily exited non-zero, or the api or the portal never became healthy"
 
 echo "3/7 Waiting for the portal healthcheck"
 portal=$(docker compose ps -q portal)
@@ -147,6 +162,12 @@ after=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal counts after re-run: 
 echo "  ok  incremental load: $before"
 [ "$after" = "$before" ] || fail "daily: re-running $DATA_THROUGH changed the row counts from '$before' to '$after' (a re-load must replace the date's rows)"
 echo "  ok  re-run of $DATA_THROUGH changed no row count"
+clean=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal clean-day flags: //p' | tail -n 1 | tr -d '\r')
+[ -n "$clean" ] || fail "daily: no 'rehearsal clean-day flags' line in its log"
+margin=$(printf '%s' "$clean" | py 'import json, sys; d = json.load(sys.stdin); print(d["flags_on_clean_days"].get("gross_margin_band", 0), d["clean_store_days"])') \
+  || fail "daily: the clean-day line is not JSON: $clean"
+[ "${margin% *}" = 0 ] || fail "daily: gross_margin_band flagged ${margin% *} of ${margin#* } store-days the sim left clean in 2026-01-01..$DATA_THROUGH (are the thresholds in force from 2026-01-01 loaded?)"
+echo "  ok  no gross_margin_band flag on the ${margin#* } clean store-days of the rehearsal"
 last_status=$(sql "SELECT status FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1" | tr -d '\r') || fail "database: could not read ops.pipeline_runs"
 [ "$last_status" = succeeded ] || fail "database: latest pipeline run is '$last_status', expected succeeded"
 echo "  ok  latest pipeline run succeeded"
@@ -184,14 +205,38 @@ not_fallback "portal /api/health" "$PORTAL/api/health"
 not_fallback "portal /api/dashboard-summary" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31"
 not_fallback "portal /api/anomalies" "$PORTAL/api/anomalies?limit=1&end_date=$WINDOW_END"
 not_fallback "portal /api/store-metrics" "$PORTAL/api/store-metrics?limit=1&end_date=$WINDOW_END"
+# The revalidate route clears the cached data pages. The rehearsal has
+# already called it; calling it again must succeed the same way.
+code=$(curl -sS --max-time 60 -o /dev/null -w '%{http_code}' -X POST "$PORTAL/api/revalidate") || fail "portal revalidate: no response"
+[ "$code" = 401 ] || fail "portal revalidate without a token: status $code, expected 401"
+echo "  ok  portal revalidate without a token answers 401"
+reval=$(curl -sS --max-time 60 -X POST -H "Authorization: Bearer $REVALIDATE_TOKEN" -w '\n%{http_code}' "$PORTAL/api/revalidate") || fail "portal revalidate: no response"
+code=${reval##*$'\n'}
+[ "$code" = 200 ] || fail "portal revalidate with the token: status $code (${reval%$'\n'*}); 409 or 502 mean the api is not serving its database or a run is in progress"
+got=$(printf '%s' "${reval%$'\n'*}" | field data_through) || fail "portal revalidate: no data_through in its answer"
+[ "$got" = "$DATA_THROUGH" ] || fail "portal revalidate: data_through $got, expected $DATA_THROUGH"
+echo "  ok  portal revalidate with the token answers 200, data through $got"
 home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did not answer 200"
 echo "  ok  portal / renders"
-# A page prerendered from fixtures says "Demo Mode". In online mode the
-# footer says "Live Data" even when the portal fell back to fixtures, so
-# the footer cannot show a fallback; the header checks above do.
-case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it is serving fixtures, not the api" ;; esac
-case $home in *"Live Data"*) ;; *) fail "portal / does not contain Live Data" ;; esac
-echo "  ok  portal / says Live Data"
+fresh=$(printf '%s' "$home" | grep -o '<[^>]*data-testid="data-freshness"[^>]*>' | head -n 1)
+[ -n "$fresh" ] || fail "portal /: no data-freshness element"
+case $fresh in *'data-source="database"'*) ;; *) fail "portal /: freshness is not from the database: $fresh" ;; esac
+case $fresh in *"data-through=\"$DATA_THROUGH\""*) ;; *) fail "portal /: freshness does not show data through $DATA_THROUGH: $fresh" ;; esac
+echo "  ok  portal / is built from the database through $DATA_THROUGH"
+# next start marks a page served from its cache with x-nextjs-cache: HIT.
+# Right after a revalidation Next can render a page twice, so up to three
+# repeat requests are allowed to reach the cached copy.
+for _ in 1 2 3; do
+  cache=$(curl -fsS --max-time 60 -D - -o /dev/null "$PORTAL/" | tr -d '\r' | sed -n 's/^x-nextjs-cache:[[:space:]]*//Ip' | head -n 1)
+  [ "$cache" = HIT ] && break
+done
+[ "$cache" = HIT ] || fail "portal /: three repeat requests were not served from the page cache (x-nextjs-cache '$cache', expected HIT)"
+echo "  ok  portal / repeat request served from cache"
+# The footer names the configured mode only; "Demo Mode" means the image
+# was built or run offline.
+case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it was built or started in offline mode" ;; esac
+case $home in *"Live Mode"*) ;; *) fail "portal / does not contain Live Mode" ;; esac
+echo "  ok  portal / says Live Mode"
 page /stores/1 200
 page /stores/99 404
 page /stores/1abc 404
@@ -218,6 +263,9 @@ mart_end=$(sql "SELECT max(period_end) FROM marts.department_summary WHERE perio
   || fail "warehouse: marts.department_summary is missing from the database"
 [ "$mart_end" = "$DATA_THROUGH" ] || fail "warehouse: marts.department_summary ends at '$mart_end', expected $DATA_THROUGH (dbt ran before the daily rehearsal finished?)"
 echo "  ok  marts.department_summary covers through $mart_end"
+rows=$(sql "SET ROLE $READ_ROLE; SELECT count(*) FROM marts.department_summary" | tr -d '\r') \
+  || fail "warehouse: $READ_ROLE cannot read marts.department_summary (dbt build without KS_READ_ROLE?)"
+echo "  ok  $READ_ROLE reads marts.department_summary ($rows rows)"
 
 if [ "${KEEP_UP:-0}" = 1 ]; then
   echo "PASS (stack left running: $PORTAL)"
