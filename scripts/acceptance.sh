@@ -23,6 +23,12 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
+# Git Bash rewrites arguments that look like Unix paths into Windows paths
+# before a native program sees them, which breaks the container paths passed
+# to docker below. This switches that off for docker only (curl still needs
+# it for /dev/null); the variables do nothing outside Git Bash.
+docker() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' command docker "$@"; }
+
 API=http://127.0.0.1:8000
 PORTAL=http://127.0.0.1:3000
 
