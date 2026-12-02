@@ -1,8 +1,9 @@
 name: byte-identity
 
 # Static cross-repo checks between the pinned ETL and API: the API's
-# bundled fixtures must equal the ETL's canonical files, and the
-# constants the API copies from the ETL must still match their source.
+# bundled fixtures must equal the ETL's canonical files, the constants
+# the API copies from the ETL must still match their source, and the
+# tables the API reads must match the ETL's migrations and marts.
 on:
   push:
     branches: [dev, main]
@@ -35,3 +36,9 @@ jobs:
       - name: Check the constants the API copies from the ETL
         shell: bash
         run: python3 services/api/scripts/check_etl_contract.py services/etl
+
+      # Reads the migrations, the dbt marts and the API's models as text;
+      # standard library only.
+      - name: Check the API's read models against the ETL's migrations
+        shell: bash
+        run: python3 scripts/check_schema_contract.py

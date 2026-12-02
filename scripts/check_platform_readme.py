@@ -9,13 +9,19 @@ from a number typed into this script:
 2. Canonical counts: the flag total and the store-day row count in the
    ETL's committed ``detection_quality.json`` appear in the README.
 3. Date window: the sim CLI's default backfill window (end date and day
-   count in ``cli.py``) appears in the README, and both the sim
-   Dockerfile and the holdout sim run in ``compose.yml`` generate exactly
-   that window.
+   count in ``cli.py``) appears in the README, both the sim Dockerfile
+   and the holdout sim run in ``compose.yml`` generate exactly that
+   window, and the ETL Dockerfile loads exactly that window into the
+   database.
 4. API paths: every ``*_PATH`` setting the API reads for a grocery file
    is set in ``compose.yml``.
 5. About pages: every ``/about/<page>`` the README links exists as a
    route in the portal.
+6. Sim pins: the numeric library pins in the sim Dockerfile equal
+   ``docker/requirements-sim-engine.txt``, which the daily image and the
+   daily workflow install.
+7. Pages to warm: ``PAGES_TO_WARM`` in ``scripts/daily_job.py`` equals
+   the list the pinned portal exports from ``lib/warm-pages.ts``.
 
 Standard library only. Run from anywhere; exits 0 when every check holds
 and 1, listing each failure, otherwise.
@@ -35,6 +41,10 @@ SERVICES = ROOT / "services"
 README = ROOT / "README.md"
 COMPOSE = ROOT / "compose.yml"
 SIM_DOCKERFILE = ROOT / "docker" / "sim-engine.Dockerfile"
+ETL_DOCKERFILE = ROOT / "docker" / "etl.Dockerfile"
+SIM_PINS = ROOT / "docker" / "requirements-sim-engine.txt"
+DAILY_JOB = ROOT / "scripts" / "daily_job.py"
+PORTAL_WARM_PAGES = SERVICES / "portal" / "lib" / "warm-pages.ts"
 
 ETL_SCHEMAS = SERVICES / "etl" / "src" / "schemas.py"
 ETL_QUALITY = SERVICES / "etl" / "data" / "processed" / "canonical" / "detection_quality.json"
@@ -98,6 +108,9 @@ def check_window(readme: str, failures: list[str]) -> None:
         failures.append(f"[window] sim-engine.Dockerfile does not run backfill {wanted}")
     if wanted not in _read(COMPOSE):
         failures.append(f"[window] the holdout sim run in compose.yml does not run backfill {wanted}")
+    load = f"--start {start_date.isoformat()} --end {end_date.isoformat()}"
+    if load not in _read(ETL_DOCKERFILE):
+        failures.append(f"[window] etl.Dockerfile does not load {load} into the database")
 
 
 def check_api_paths(failures: list[str]) -> None:
@@ -116,6 +129,37 @@ def check_about_pages(readme: str, failures: list[str]) -> None:
             failures.append(f"[about] README links /about/{page}, which the portal does not have")
 
 
+def check_sim_pins(failures: list[str]) -> None:
+    pin = re.compile(r"\b([A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+)")
+    in_file = {
+        line.split("#", 1)[0].strip()
+        for line in _read(SIM_PINS).splitlines()
+        if line.split("#", 1)[0].strip()
+    }
+    in_dockerfile = set(pin.findall(_read(SIM_DOCKERFILE)))
+    if not in_file:
+        failures.append("[pins] docker/requirements-sim-engine.txt lists no pins")
+    if in_file != in_dockerfile:
+        failures.append(
+            "[pins] sim-engine.Dockerfile pins "
+            f"{sorted(in_dockerfile)} differ from requirements-sim-engine.txt {sorted(in_file)}"
+        )
+
+
+def check_warm_pages(failures: list[str]) -> None:
+    source = _read(PORTAL_WARM_PAGES)
+    block = re.search(r"PAGES_TO_WARM\s*=\s*\[(.*?)\]", source, re.S)
+    if not block:
+        failures.append("[pages] PAGES_TO_WARM not found in the portal's lib/warm-pages.ts")
+        return
+    portal = re.findall(r'"([^"]+)"', block.group(1))
+    ours = list(_module_constant(DAILY_JOB, "PAGES_TO_WARM"))
+    if portal != ours:
+        failures.append(
+            f"[pages] daily_job.py PAGES_TO_WARM {ours} differs from the portal's {portal}"
+        )
+
+
 def main() -> int:
     readme = _read(README)
     failures: list[str] = []
@@ -125,6 +169,8 @@ def main() -> int:
         lambda: check_window(readme, failures),
         lambda: check_api_paths(failures),
         lambda: check_about_pages(readme, failures),
+        lambda: check_sim_pins(failures),
+        lambda: check_warm_pages(failures),
     )
     for check in checks:
         try:
@@ -137,7 +183,10 @@ def main() -> int:
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print("Platform README guard passed: rules, canonical counts, sim window, API paths and about pages match the pinned services.")
+    print(
+        "Platform README guard passed: rules, canonical counts, sim window, API paths, "
+        "about pages, sim pins and pages to warm match the pinned services."
+    )
     return 0
 
 

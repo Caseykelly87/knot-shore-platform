@@ -2,18 +2,18 @@
 
 ## Context
 
-The API is useful on its own only if it has data. Requiring the simulator and the ETL to run first would make a fresh clone of the API repository serve nothing, and would make the public site depend on a running pipeline.
+The API is useful on its own only if it has data. Requiring the simulator, the ETL and a database to run first would make a fresh clone of the API repository serve nothing, and would leave the API with nothing to answer from when its database is down.
 
 ## Decision
 
-The API repository carries a copy of the five canonical files in `services/api/app/fixtures/`. Each file resolves on its own: if its `*_PATH` setting points at an existing file the API uses it and reports source `live`, and otherwise it uses the bundled copy and reports `fixture` (`services/api/app/core/config.py`, `grocery_file`). `/health` reports each file's source and an overall mode of `live`, `mixed` or `fixture`.
+The API repository carries a copy of the five canonical files in `services/api/app/fixtures/`. The API serves the Postgres landing tables when `DATABASE_URL` is set and they have rows, and the files otherwise: when no database is configured, or it is unreachable or empty. A database that answers but is busy gets a 503 with `Retry-After`, not the files, so a slow moment never shows the frozen window as if it were current. Each file resolves on its own: if its `*_PATH` setting points at an existing file the API uses it, and otherwise the bundled copy. `/health` and `/freshness` report the source (`database` or `fixture`) and, for a fixture, the reason. The detection report is always a file.
 
-Copying invites drift, so the copy is guarded by SHA-256. `services/api/tests/test_etl_contract.py` pins the hash of each file as computed on the ETL side and checks every bundled fixture against it. `scripts/check_byte_identity.sh` in this repository compares the API's copies with the ETL's committed canonical files byte for byte, and fails on a missing or extra file. The JSON report is compared after line endings are normalised, because Windows checkouts rewrite them; parquet is compared as is. The `byte-identity` workflow runs the script.
+Copying invites drift, so the copy is guarded by SHA-256. `services/api/tests/test_etl_contract.py` pins the hash of each file as computed on the ETL side and checks every bundled fixture against it. `scripts/check_byte_identity.sh` in this repository compares the API's copies with the ETL's committed canonical files byte for byte, and fails on a missing or extra file. The JSON report is compared after line endings are normalised, because Windows checkouts rewrite them; parquet is compared as is. The `byte-identity` workflow runs the script. On the frozen window the API returns identical payloads from either source, which the API's own tests check.
 
 ## Consequences
 
-- The API starts and answers correctly with no pipeline, and the public portal's data traces back to the same files.
+- The API starts and answers correctly with no pipeline and no database, and keeps answering, from the frozen window, when its database is down.
 - A regeneration of the canonical data has to be copied into the API as a deliberate step, and the portal's JSON fixtures regenerated from it. The guard fails until that is done, which is the point.
 - The repository holds binary files that change as a whole, so its history grows with every regeneration.
-- The guard proves the copies are identical. It does not prove the data is right.
-- Mode `mixed` is a real state, and a stack that falls into it still answers requests. The acceptance script therefore asserts mode `live`, not only HTTP 200.
+- The guard proves the copies are identical. It does not prove the data is right; the acceptance run's database check compares the loaded tables with the same files.
+- A fallback still answers 200, so a stack serving fixtures can look healthy. The acceptance script therefore asserts source `database`, not only HTTP 200.

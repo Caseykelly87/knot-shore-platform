@@ -1,3 +1,9 @@
 # Project-private notes and local agent state (never commit; ignored even if added by accident)
 .claude/
 CLAUDE*.md
+
+# Local settings files hold credentials and are never committed; examples are.
+.env
+.env.*
+!.env.example
+!.env.*.example

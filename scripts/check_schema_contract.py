@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Check the API's read models against the ETL's schema at the pins.
+
+The ETL owns the database through its Alembic migrations
+(``services/etl/migrations/versions/*.py``) and builds the marts with dbt
+(``services/etl/warehouse/models/marts/*.sql``). The API declares the
+tables it reads in ``services/api/app/models/grocery.py`` (SQLAlchemy
+Core) and ``services/api/app/models/economic.py`` (ORM classes). This
+script reads all of them as text, so it needs no database and no
+packages, and checks every table the API declares:
+
+* the table exists in the migrations (or, for ``marts.*``, as a dbt
+  model);
+* every column the API declares exists there, and, for migrated tables,
+  has the same type;
+* a column the API declares NOT NULL is NOT NULL in the migrations (the
+  reverse is harmless for reads and is allowed);
+* the API's columns appear in the migration's column order.
+
+Statements in an ``upgrade()`` that this script does not understand
+(``ALTER TABLE``, ``DROP``, ``RENAME``) fail the check instead of being
+skipped, so a later migration cannot slip past it.
+
+Standard library only. Exits 0 when every declared table matches, 1
+otherwise, listing each difference.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ETL = ROOT / "services" / "etl"
+API = ROOT / "services" / "api"
+MIGRATIONS = ETL / "migrations" / "versions"
+MARTS = ETL / "warehouse" / "models" / "marts"
+API_MODELS = (API / "app" / "models" / "grocery.py", API / "app" / "models" / "economic.py")
+
+# Postgres spellings, normalised.
+SQL_TYPES = {
+    "BIGSERIAL": "bigint", "BIGINT": "bigint", "INTEGER": "integer", "INT": "integer",
+    "TEXT": "text", "DATE": "date", "DOUBLE PRECISION": "double precision",
+    "TIMESTAMPTZ": "timestamptz", "TIMESTAMP WITH TIME ZONE": "timestamptz",
+}
+# SQLAlchemy type names, as the Postgres dialect compiles them. String and
+# Text read the same; Float without precision is double precision.
+API_TYPES = {
+    "BigInteger": "bigint", "Integer": "integer", "Text": "text", "String": "text",
+    "Date": "date", "Double": "double precision", "Float": "double precision",
+}
+
+
+@dataclass
+class Column:
+    name: str
+    type: str | None
+    nullable: bool
+
+
+@dataclass
+class Table:
+    name: str
+    columns: list[Column] = field(default_factory=list)
+    source: str = ""
+
+    def column(self, name: str) -> Column | None:
+        return next((c for c in self.columns if c.name == name), None)
+
+
+# ---------------------------------------------------------------------------
+# ETL migrations
+# ---------------------------------------------------------------------------
+
+
+def _string_constants(tree: ast.Module) -> dict[str, list[str]]:
+    """Module-level ``NAME = ("a", "b")`` tuples, for ``for x in NAME`` loops."""
+    found: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            try:
+                value = ast.literal_eval(node.value) if node.value is not None else None
+            except ValueError:
+                continue
+            if isinstance(target, ast.Name) and isinstance(value, tuple) and all(
+                isinstance(v, str) for v in value
+            ):
+                found[target.id] = list(value)
+    return found
+
+
+def _render(node: ast.expr, names: dict[str, str]) -> str | None:
+    """A string or f-string argument with loop variables substituted."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant):
+                parts.append(str(value.value))
+            elif (
+                isinstance(value, ast.FormattedValue)
+                and isinstance(value.value, ast.Name)
+                and value.value.id in names
+            ):
+                parts.append(names[value.value.id])
+            else:
+                return None
+        return "".join(parts)
+    return None
+
+
+def _executed_sql(path: Path) -> list[str]:
+    """Every SQL string ``upgrade()`` passes to ``op.execute``, loops unrolled."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    constants = _string_constants(tree)
+    upgrade = next(
+        (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "upgrade"), None,
+    )
+    if upgrade is None:
+        raise ValueError(f"{path.name}: no upgrade() function")
+    statements: list[str] = []
+
+    def visit(body: list[ast.stmt], names: dict[str, str]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
+                if isinstance(stmt.iter, ast.Name) and stmt.iter.id in constants:
+                    values = constants[stmt.iter.id]
+                else:
+                    try:
+                        values = list(ast.literal_eval(stmt.iter))
+                    except ValueError:
+                        raise ValueError(f"{path.name}: loop over {ast.unparse(stmt.iter)} "
+                                         "is not a literal this check can unroll") from None
+                for value in values:
+                    visit(stmt.body, {**names, stmt.target.id: value})
+                continue
+            for call in ast.walk(stmt):
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "execute"
+                ):
+                    sql = _render(call.args[0], names) if call.args else None
+                    if sql is None:
+                        raise ValueError(f"{path.name}: op.execute argument "
+                                         f"{ast.unparse(call.args[0])} is not a string this check can read")
+                    statements.append(sql)
+                elif (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "op"
+                    and call.func.attr != "execute"
+                ):
+                    raise ValueError(f"{path.name}: op.{call.func.attr}() is not understood by this check")
+
+    visit(upgrade.body, {})
+    return statements
+
+
+def _split_top_level(body: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for ch in body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    parts.append("".join(current))
+    return [" ".join(p.split()) for p in parts if p.strip()]
+
+
+CREATE = re.compile(
+    r"^\s*CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+\.[a-z_]+)\s*\((.*)\)\s*$", re.S | re.I,
+)
+ALLOWED = re.compile(r"^\s*(CREATE (SCHEMA|INDEX|UNIQUE INDEX)|COMMENT ON)\b", re.I)
+TYPE_AT_START = re.compile(
+    r"^(BIGSERIAL|BIGINT|INTEGER|INT|TEXT|DATE|DOUBLE PRECISION|TIMESTAMPTZ|"
+    r"TIMESTAMP WITH TIME ZONE)\b", re.I,
+)
+
+
+def etl_tables() -> dict[str, Table]:
+    tables: dict[str, Table] = {}
+    files = sorted(MIGRATIONS.glob("*.py"))
+    if not files:
+        raise ValueError(f"no migrations in {MIGRATIONS}")
+    for path in files:
+        for sql in _executed_sql(path):
+            match = CREATE.match(sql)
+            if not match:
+                if ALLOWED.match(sql):
+                    continue
+                first = " ".join(sql.split())[:80]
+                raise ValueError(f"{path.name}: statement not understood by this check: {first}")
+            name, body = match.group(1).lower(), match.group(2)
+            table = Table(name, source=path.name)
+            primary: set[str] = set()
+            for part in _split_top_level(body):
+                upper = part.upper()
+                key = re.match(r"PRIMARY KEY \(([^)]*)\)", part, re.I)
+                if key:
+                    primary |= {c.strip().lower() for c in key.group(1).split(",")}
+                    continue
+                if upper.startswith(("CONSTRAINT", "CHECK", "UNIQUE", "FOREIGN KEY")):
+                    continue
+                col_name, _, rest = part.partition(" ")
+                kind = TYPE_AT_START.match(rest)
+                if not kind:
+                    raise ValueError(f"{path.name}: {name}.{col_name}: type not understood: {rest[:40]}")
+                is_pk = "PRIMARY KEY" in rest.upper()
+                if is_pk:
+                    primary.add(col_name.lower())
+                table.columns.append(Column(
+                    col_name.lower(), SQL_TYPES[kind.group(1).upper()],
+                    nullable="NOT NULL" not in rest.upper(),
+                ))
+            for column in table.columns:
+                if column.name in primary:
+                    column.nullable = False
+            tables[name] = table
+    return tables
+
+
+def mart_columns(name: str) -> list[str] | None:
+    """Output column names of a dbt mart: the aliases of its final select."""
+    path = MARTS / f"{name}.sql"
+    if not path.is_file():
+        return None
+    sql = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8"))
+    final = sql[sql.lower().rindex("\nselect") + len("\nselect"):]
+    final = re.split(r"\n\s*from\b", final, maxsplit=1, flags=re.I)[0]
+    names = []
+    for item in _split_top_level(final):
+        alias = re.search(r"\bas\s+([a-z_]+)\s*$", item, re.I)
+        names.append(alias.group(1) if alias else item.split(".")[-1].strip())
+    return [n.lower() for n in names]
+
+
+# ---------------------------------------------------------------------------
+# API read models
+# ---------------------------------------------------------------------------
+
+
+def _kwarg(call: ast.Call, name: str) -> object:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return ast.literal_eval(kw.value)
+    return None
+
+
+def _type_name(node: ast.expr) -> str:
+    if isinstance(node, ast.Call):
+        node = node.func
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    raise ValueError(f"type not understood: {ast.unparse(node)}")
+
+
+def _api_type(type_node: ast.expr) -> str:
+    name = _type_name(type_node)
+    if name == "DateTime":
+        timezone = isinstance(type_node, ast.Call) and _kwarg(type_node, "timezone")
+        return "timestamptz" if timezone else "timestamp"
+    if name not in API_TYPES:
+        raise ValueError(f"API type {name} has no mapping in this check")
+    return API_TYPES[name]
+
+
+def api_tables() -> dict[str, Table]:
+    tables: dict[str, Table] = {}
+    for path in API_MODELS:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            # SQLAlchemy Core: Table("name", metadata, Column(...), ..., schema="s")
+            if isinstance(node, ast.Call) and _type_name(node.func) == "Table" and node.args:
+                schema = _kwarg(node, "schema")
+                name = f"{schema}.{ast.literal_eval(node.args[0])}"
+                table = Table(name, source=path.name)
+                for arg in node.args[2:]:
+                    if isinstance(arg, ast.Call) and _type_name(arg.func) == "Column":
+                        pk = bool(_kwarg(arg, "primary_key"))
+                        nullable = _kwarg(arg, "nullable")
+                        table.columns.append(Column(
+                            ast.literal_eval(arg.args[0]), _api_type(arg.args[1]),
+                            nullable=(not pk) if nullable is None else bool(nullable),
+                        ))
+                tables[name] = table
+            # ORM: class X(Base): __tablename__, __table_args__, mapped_column(...)
+            if isinstance(node, ast.ClassDef):
+                tablename = schema = None
+                columns: list[Column] = []
+                for stmt in node.body:
+                    if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name):
+                        if stmt.targets[0].id == "__tablename__":
+                            tablename = ast.literal_eval(stmt.value)
+                        elif stmt.targets[0].id == "__table_args__":
+                            schema = ast.literal_eval(stmt.value).get("schema")
+                    if (
+                        isinstance(stmt, ast.AnnAssign)
+                        and isinstance(stmt.target, ast.Name)
+                        and isinstance(stmt.value, ast.Call)
+                        and _type_name(stmt.value.func) == "mapped_column"
+                    ):
+                        call = stmt.value
+                        pk = bool(_kwarg(call, "primary_key"))
+                        nullable = _kwarg(call, "nullable")
+                        if nullable is None:
+                            nullable = (not pk) and "None" in ast.unparse(stmt.annotation)
+                        columns.append(Column(
+                            stmt.target.id, _api_type(call.args[0]), bool(nullable),
+                        ))
+                if tablename:
+                    tables[f"{schema or 'public'}.{tablename}"] = Table(
+                        f"{schema or 'public'}.{tablename}", columns, path.name,
+                    )
+    if not tables:
+        raise ValueError("no read models found in the API")
+    return tables
+
+
+# ---------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------
+
+
+def compare(api: Table, etl: dict[str, Table]) -> list[str]:
+    problems: list[str] = []
+    schema, _, bare = api.name.partition(".")
+    if schema == "marts":
+        columns = mart_columns(bare)
+        if columns is None:
+            return [f"{api.name} ({api.source}): no dbt model warehouse/models/marts/{bare}.sql"]
+        for column in api.columns:
+            if column.name not in columns:
+                problems.append(f"{api.name}.{column.name} ({api.source}): not in the dbt model's output")
+        return problems
+    target = etl.get(api.name)
+    if target is None:
+        return [f"{api.name} ({api.source}): no CREATE TABLE in the ETL's migrations"]
+    positions = []
+    for column in api.columns:
+        found = target.column(column.name)
+        if found is None:
+            problems.append(f"{api.name}.{column.name} ({api.source}): not in {target.source}")
+            continue
+        positions.append(target.columns.index(found))
+        if found.type != column.type:
+            problems.append(
+                f"{api.name}.{column.name}: API reads {column.type}, "
+                f"{target.source} creates {found.type}"
+            )
+        if not column.nullable and found.nullable:
+            problems.append(
+                f"{api.name}.{column.name}: API declares NOT NULL, {target.source} allows NULL"
+            )
+    if positions != sorted(positions):
+        problems.append(f"{api.name}: API column order differs from {target.source}")
+    return problems
+
+
+def main() -> int:
+    try:
+        etl = etl_tables()
+        api = api_tables()
+    except OSError as exc:
+        print(f"Schema check FAILED: {exc} (is every submodule checked out?)")
+        return 1
+    except (ValueError, SyntaxError) as exc:
+        print(f"Schema check FAILED: {exc}")
+        return 1
+    failures: list[str] = []
+    for name in sorted(api):
+        problems = compare(api[name], etl)
+        if problems:
+            failures += problems
+        else:
+            kind = "dbt model" if name.startswith("marts.") else etl[name].source
+            print(f"ok     {name}: {len(api[name].columns)} columns match ({kind})")
+    if failures:
+        print("Schema check FAILED:")
+        for failure in failures:
+            print(f"  - {failure}")
+        return 1
+    print(f"The API's {len(api)} read models match the ETL's migrations and marts.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
