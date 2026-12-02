@@ -1,0 +1,20 @@
+# 0011. dbt runs on Postgres only
+
+Supersedes the warehouse parts of [0002](0002-files-as-the-interface-between-services.md) and [0007](0007-one-shot-batch-regeneration.md).
+
+## Context
+
+The ETL's dbt project (`services/etl/warehouse/`) builds staging views and mart tables with their data tests. The live system keeps its data in Postgres, and the API reads one mart, `marts.department_summary`. A second target, DuckDB over the canonical files, would only be worth keeping if the models stayed portable, with dialect differences confined to the sources.
+
+## Decision
+
+dbt targets Postgres only, with the `grocery.*` landing tables as its sources. The models were not portable: the date spine, ISO week functions, integer division and rounding of doubles differ between the two databases, and the ETL's `warehouse/README.md` lists the cases. `warehouse/run_dbt.py` reads the same `DATABASE_URL` as every other command.
+
+In this repository the `warehouse` compose service runs `python run_dbt.py build` against the stack's Postgres after the daily rehearsal, and the daily workflow runs it after each load. The acceptance script requires exit 0 and checks that `marts.department_summary` covers the last loaded date.
+
+## Consequences
+
+- The marts the API reads are built by the same models the tests cover, on the same database engine.
+- A dbt build needs a migrated and loaded Postgres. There is no file-only way to run the warehouse.
+- The API does not depend on the marts: it uses `marts.department_summary` only when its last date equals the landing tables' last date and computes the same figures with SQL otherwise. A failed dbt build therefore fails the daily job but leaves the API correct.
+- dbt's pins conflict with the ETL's, so dbt keeps its own environment: its own image in compose and its own virtual environment in the workflow.

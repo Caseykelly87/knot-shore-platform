@@ -11,3 +11,7 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0005](0005-thresholds-from-clean-store-days.md) | Detection thresholds derived from clean store-days, and what the quality report shows |
 | [0006](0006-one-repository-per-service.md) | One repository per service, joined by submodule pins |
 | [0007](0007-one-shot-batch-regeneration.md) | One-shot batch regeneration in the compose stack (partly superseded by 0009 and 0011) |
+| [0008](0008-hosting-on-free-tiers.md) | Hosting the live system on Vercel, Cloud Run, Neon and GitHub Actions free tiers, and not on GitHub Pages |
+| [0009](0009-daily-pipeline-design.md) | The daily pipeline: one transform path, landing tables that keep duplicates, gap-fill and a non-blocking macro refresh |
+| [0010](0010-sim-on-bundled-economic-fixture.md) | The simulator stays on its bundled economic fixture |
+| [0011](0011-dbt-on-postgres.md) | dbt runs on Postgres only |
