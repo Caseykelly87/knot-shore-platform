@@ -1,0 +1,318 @@
+name: daily-pipeline
+
+# The live system's daily load. Runs the pinned sim and ETL code from this
+# repository's submodules against the production database: migrate,
+# work out which business dates are missing, generate them with the sim,
+# load them (the macro refresh runs after the grocery load and may fail
+# without failing the job), rebuild the dbt marts, then wake the API,
+# ask the portal to clear its cached pages, render each page the portal
+# lists to warm, and check that the API and every one of those pages show
+# the new data-through date. Each step
+# is a command of scripts/daily_job.py, which the compose stack's daily
+# service also runs. docs/runbook.md covers setup and what to do when a
+# run fails.
+#
+# Inert until configured: the job runs only when the repository variable
+# LIVE_PIPELINE_ENABLED is 'true', so a merge before setup produces a
+# skipped run, not a failed one.
+on:
+  schedule:
+    # 11:23 UTC is 05:23 in Chicago in winter and 06:23 in summer, after
+    # the business day ends. GitHub may start a scheduled run late, and
+    # the minute is off the hour because the hour is the busiest.
+    - cron: "23 11 * * *"
+  workflow_dispatch:
+    inputs:
+      start:
+        description: "First business date to load again, YYYY-MM-DD. Leave start and end empty to load every missing date through yesterday."
+        required: false
+        type: string
+      end:
+        description: "Last business date to load again, YYYY-MM-DD, no later than yesterday in America/Chicago."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# One run at a time, and a run in progress is never cancelled: a second
+# trigger waits for the first to finish.
+concurrency:
+  group: daily-pipeline
+  cancel-in-progress: false
+
+jobs:
+  load:
+    if: vars.LIVE_PIPELINE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    env:
+      ETL_DIR: ${{ github.workspace }}/services/etl
+      SIM_PYTHON: ${{ github.workspace }}/.venv-sim/bin/python
+      ETL_PY: ${{ github.workspace }}/.venv-etl/bin/python
+      DBT_PY: ${{ github.workspace }}/.venv-dbt/bin/python
+      LOG_FORMAT: json
+    steps:
+      # Every value that could appear in a log is masked before any step
+      # uses it. GitHub masks each secret as a whole; the parts of the
+      # database URL (user, password, host, database) are masked here so
+      # an error that prints only one of them is masked too.
+      - name: Check the settings and mask the parts of the database URL
+        shell: bash
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          BLS_API_KEY: ${{ secrets.BLS_API_KEY }}
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          PORTAL_URL: ${{ vars.PORTAL_URL }}
+          KS_READ_ROLE: ${{ vars.KS_READ_ROLE }}
+        run: |
+          missing=""
+          for name in DATABASE_URL_DIRECT REVALIDATE_SECRET API_BASE_URL PORTAL_URL; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set in the production environment:$missing (see docs/runbook.md, First-time setup)"
+            exit 1
+          fi
+          for name in FRED_API_KEY BLS_API_KEY; do
+            [ -n "${!name}" ] || echo "::warning::$name is not set; the macro refresh will fail and be recorded as failed, the grocery load is not affected"
+          done
+          [ -n "$KS_READ_ROLE" ] || echo "::warning::KS_READ_ROLE is not set; dbt will not grant the marts to the API's role, and the API will compute department figures from the landing tables"
+          python3 - <<'PY'
+          import os
+          from urllib.parse import unquote, urlsplit
+          parts = urlsplit(os.environ["DATABASE_URL_DIRECT"].strip())
+          values = {parts.username, parts.password, parts.hostname, parts.path.lstrip("/")}
+          values |= {unquote(v) for v in values if v}
+          for value in sorted(v for v in values if v and len(v) > 3):
+              print(f"::add-mask::{value}")
+          PY
+
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Only the two submodules the job runs, at their pinned commits.
+      - name: Check out the pinned sim and ETL
+        shell: bash
+        run: git submodule update --init services/sim-engine services/etl
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            docker/requirements-sim-engine.txt
+            services/etl/requirements.txt
+            services/etl/requirements-warehouse.txt
+
+      # Three environments, as the daily image in compose.yml builds them:
+      # the sim with the pins the canonical data was made with, the ETL's
+      # runtime pins, and dbt, whose pins conflict with the ETL's.
+      - name: Install the sim, the ETL and dbt
+        shell: bash
+        run: |
+          python -m venv .venv-sim
+          .venv-sim/bin/pip install --disable-pip-version-check -q -e services/sim-engine -r docker/requirements-sim-engine.txt
+          python -m venv .venv-etl
+          .venv-etl/bin/pip install --disable-pip-version-check -q -r services/etl/requirements.txt
+          python -m venv .venv-dbt
+          .venv-dbt/bin/pip install --disable-pip-version-check -q -r services/etl/requirements-warehouse.txt
+
+      - name: Migrate the database
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py migrate
+
+      - name: Work out which dates to load
+        id: plan
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          INPUT_START: ${{ inputs.start }}
+          INPUT_END: ${{ inputs.end }}
+        run: |
+          args=()
+          [ -z "$INPUT_START" ] || args+=(--start "$INPUT_START")
+          [ -z "$INPUT_END" ] || args+=(--end "$INPUT_END")
+          "$ETL_PY" scripts/daily_job.py plan "${args[@]}"
+
+      - name: Generate the dates with the sim
+        if: steps.plan.outputs.days != '0'
+        shell: bash
+        env:
+          START: ${{ steps.plan.outputs.start }}
+          END: ${{ steps.plan.outputs.end }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py generate --start "$START" --end "$END" --output "$RUNNER_TEMP/sim-output"
+
+      # Without dates the gap-fill still runs: it records an "up to date"
+      # run row, which is how /freshness shows that the job ran. Exit 3
+      # means another load holds the ETL's run lock (a manual run on a
+      # laptop, for example): nothing was loaded, the other run owns its
+      # row, and the rest of this job is skipped without failing it.
+      - name: Load the grocery data and refresh the macro series
+        id: load
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          BLS_API_KEY: ${{ secrets.BLS_API_KEY }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          START: ${{ steps.plan.outputs.start }}
+          END: ${{ steps.plan.outputs.end }}
+          THROUGH: ${{ steps.plan.outputs.through }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sim-output"
+          set +e
+          if [ "$MODE" = replace ]; then
+            "$ETL_PY" scripts/daily_job.py replace --output "$RUNNER_TEMP/sim-output" --start "$START" --end "$END" --with-macro
+          else
+            "$ETL_PY" scripts/daily_job.py load --output "$RUNNER_TEMP/sim-output" --through "$THROUGH" --with-macro
+          fi
+          rc=$?
+          set -e
+          if [ "$rc" = 3 ]; then
+            echo "busy=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Another grocery load is running, so this run loaded nothing. The next scheduled run will pick up any missing dates."
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Read the run's outcome
+        id: status
+        if: steps.load.outputs.busy != 'true'
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py status
+          macro=$(grep '^macro_status=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2)
+          if [ "$macro" = failed ]; then
+            echo "::warning::The macro refresh failed; the grocery load succeeded. ops.pipeline_runs.macro_status is 'failed'."
+          fi
+
+      # KS_READ_ROLE: dbt grants SELECT on the rebuilt marts to the API's
+      # read-only role on every build.
+      - name: Build the dbt marts
+        if: steps.load.outputs.busy != 'true'
+        shell: bash
+        working-directory: services/etl/warehouse
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          KS_READ_ROLE: ${{ vars.KS_READ_ROLE }}
+          DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+          DBT_USE_COLORS: "false"
+        run: |
+          "$DBT_PY" run_dbt.py build
+
+      # Cloud Run scales to zero, so the first request can take several
+      # seconds; a 503 with Retry-After (database busy) is waited out.
+      - name: Wake the API
+        if: steps.load.outputs.busy != 'true'
+        shell: bash
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py warm --api-url "$API_BASE_URL"
+
+      # The run row is final by now. The portal checks the API's
+      # /freshness before it clears its cache, and renders nothing itself:
+      # 409 run_in_progress is retried with backoff; 409
+      # upstream_serving_fixtures and 502 mean the API is not on its
+      # database and the cached pages are kept; 401 and 503 mean the token
+      # or the portal's settings are wrong. Any of those fails the job.
+      # After a 200 the step requests each page in the portal's
+      # PAGES_TO_WARM (copied in daily_job.py, guarded by the README
+      # guard) and fails unless every one says data-source="database" and
+      # the new date.
+      - name: Revalidate the portal and warm its pages
+        if: steps.load.outputs.busy != 'true'
+        shell: bash
+        env:
+          PORTAL_URL: ${{ vars.PORTAL_URL }}
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+          THROUGH: ${{ steps.status.outputs.data_through }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py revalidate --portal-url "$PORTAL_URL" --through "$THROUGH"
+
+      # The API's /freshness must name this run and the database's last
+      # date, and every warmed page must still say it was built from the
+      # database through that date (now served from the portal's cache).
+      - name: Check that the API and the portal show the new data
+        if: steps.load.outputs.busy != 'true'
+        shell: bash
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          PORTAL_URL: ${{ vars.PORTAL_URL }}
+          THROUGH: ${{ steps.status.outputs.data_through }}
+          JOB_RUN_ID: ${{ steps.status.outputs.run_id }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py verify --api-url "$API_BASE_URL" --portal-url "$PORTAL_URL" \
+            --through "$THROUGH" --run-id "$JOB_RUN_ID"
+
+      # Leaves the run rows this job's load wrote as failed (the ETL
+      # closes a row it was writing itself; this covers a later step
+      # failing after a successful load), or records one failed row if
+      # the job failed before loading, so /freshness and
+      # ops.pipeline_runs show the failure. Skipped if the ETL environment
+      # was never installed (nothing touched the database then).
+      - name: Record the failure in ops.pipeline_runs
+        id: failed
+        if: failure() || cancelled()
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          RUN_IDS: ${{ steps.load.outputs.run_ids }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ ! -x "$ETL_PY" ]; then
+            echo "::warning::The ETL environment was not installed, so no run row was written."
+            exit 0
+          fi
+          "$ETL_PY" scripts/daily_job.py mark-failed --run-ids "$RUN_IDS" --reason "daily job failed: $RUN_URL"
+
+      - name: Write the job summary
+        if: always()
+        shell: bash
+        env:
+          OUTCOME: ${{ job.status }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          START: ${{ steps.plan.outputs.start }}
+          END: ${{ steps.plan.outputs.end }}
+          DAYS: ${{ steps.plan.outputs.days }}
+          THROUGH: ${{ steps.status.outputs.data_through }}
+          RUN_ID: ${{ steps.status.outputs.run_id }}
+          RUN_STATUS: ${{ steps.status.outputs.run_status }}
+          MACRO: ${{ steps.status.outputs.macro_status }}
+          ROWS_STORE: ${{ steps.status.outputs.rows_store }}
+          ROWS_DEPARTMENT: ${{ steps.status.outputs.rows_department }}
+          ROWS_FLAGS: ${{ steps.status.outputs.rows_flags }}
+          FAILED_RUNS: ${{ steps.failed.outputs.failed_run_ids }}
+          BUSY: ${{ steps.load.outputs.busy }}
+        run: |
+          {
+            echo "## Daily pipeline: ${OUTCOME}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Plan | ${MODE:-not reached} ${START:+$START to $END} (${DAYS:-?} dates) |"
+            echo "| Run | ${RUN_ID:-none} ${RUN_STATUS:+($RUN_STATUS)} |"
+            echo "| Rows written | store ${ROWS_STORE:-0}, department ${ROWS_DEPARTMENT:-0}, flags ${ROWS_FLAGS:-0} |"
+            echo "| Macro refresh | ${MACRO:-not reached} |"
+            echo "| Data through | ${THROUGH:-unknown} |"
+            if [ "$BUSY" = true ]; then
+              echo "| Skipped | another grocery load held the run lock; nothing was loaded |"
+            fi
+            if [ -n "$FAILED_RUNS" ]; then
+              echo "| Recorded as failed | run ${FAILED_RUNS} |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
