@@ -17,6 +17,9 @@ from a number typed into this script:
    is set in ``compose.yml``.
 5. About pages: every ``/about/<page>`` the README links exists as a
    route in the portal.
+6. Sim pins: the numeric library pins in the sim Dockerfile equal
+   ``docker/requirements-sim-engine.txt``, which the daily image and the
+   daily workflow install.
 
 Standard library only. Run from anywhere; exits 0 when every check holds
 and 1, listing each failure, otherwise.
@@ -37,6 +40,7 @@ README = ROOT / "README.md"
 COMPOSE = ROOT / "compose.yml"
 SIM_DOCKERFILE = ROOT / "docker" / "sim-engine.Dockerfile"
 ETL_DOCKERFILE = ROOT / "docker" / "etl.Dockerfile"
+SIM_PINS = ROOT / "docker" / "requirements-sim-engine.txt"
 
 ETL_SCHEMAS = SERVICES / "etl" / "src" / "schemas.py"
 ETL_QUALITY = SERVICES / "etl" / "data" / "processed" / "canonical" / "detection_quality.json"
@@ -121,6 +125,23 @@ def check_about_pages(readme: str, failures: list[str]) -> None:
             failures.append(f"[about] README links /about/{page}, which the portal does not have")
 
 
+def check_sim_pins(failures: list[str]) -> None:
+    pin = re.compile(r"\b([A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+)")
+    in_file = {
+        line.split("#", 1)[0].strip()
+        for line in _read(SIM_PINS).splitlines()
+        if line.split("#", 1)[0].strip()
+    }
+    in_dockerfile = set(pin.findall(_read(SIM_DOCKERFILE)))
+    if not in_file:
+        failures.append("[pins] docker/requirements-sim-engine.txt lists no pins")
+    if in_file != in_dockerfile:
+        failures.append(
+            "[pins] sim-engine.Dockerfile pins "
+            f"{sorted(in_dockerfile)} differ from requirements-sim-engine.txt {sorted(in_file)}"
+        )
+
+
 def main() -> int:
     readme = _read(README)
     failures: list[str] = []
@@ -130,6 +151,7 @@ def main() -> int:
         lambda: check_window(readme, failures),
         lambda: check_api_paths(failures),
         lambda: check_about_pages(readme, failures),
+        lambda: check_sim_pins(failures),
     )
     for check in checks:
         try:
@@ -143,8 +165,8 @@ def main() -> int:
             print(f"  - {failure}")
         return 1
     print(
-        "Platform README guard passed: rules, canonical counts, sim window, API paths "
-        "and about pages match the pinned services."
+        "Platform README guard passed: rules, canonical counts, sim window, API paths, "
+        "about pages and sim pins match the pinned services."
     )
     return 0
 

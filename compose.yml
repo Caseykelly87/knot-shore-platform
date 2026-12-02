@@ -16,7 +16,10 @@
 #        v
 #   portal              (service)   renders the dashboards on :3000
 #
-#   warehouse           (one-shot)  after etl, dbt build on the database
+#   daily               (one-shot)  once the api is up, runs the daily
+#        v                          job's steps for 2026-01-01..03 and
+#        v                          re-runs the last date
+#   warehouse           (one-shot)  dbt build on the database
 #
 # Nothing depends on warehouse, so a failed dbt build leaves the api and
 # the portal running; scripts/acceptance.sh checks its exit code.
@@ -90,6 +93,28 @@ services:
       sim-engine-holdout:
         condition: service_completed_successfully
 
+  # The daily job's steps (scripts/daily_job.py, as the scheduled
+  # workflow runs them) for the three business dates after the frozen
+  # window: a fresh sim folder, init, run --date, run-daily, then a
+  # re-run of the last date. It starts after the api is up, so the api
+  # sees the data grow while it runs.
+  daily:
+    build:
+      context: ./services/etl
+      dockerfile: ../../docker/daily.Dockerfile
+      additional_contexts:
+        sim-engine: ./services/sim-engine
+        platform-scripts: ./scripts
+        platform-docker: ./docker
+    environment:
+      DATABASE_URL: *local-database-url
+      REHEARSAL_THROUGH: "2026-01-03"
+    depends_on:
+      etl:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+
   warehouse:
     build:
       context: ./services/etl
@@ -97,7 +122,7 @@ services:
     environment:
       DATABASE_URL: *local-database-url
     depends_on:
-      etl:
+      daily:
         condition: service_completed_successfully
 
   api:

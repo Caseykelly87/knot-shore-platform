@@ -1,0 +1,10 @@
+# The simulation engine's numeric libraries, pinned to the versions the
+# committed canonical files were generated with, so a fresh install
+# writes the same CSVs. The sim's pyproject.toml sets lower bounds only.
+# Used by docker/daily.Dockerfile and the daily-pipeline workflow;
+# docker/sim-engine.Dockerfile installs the same pins, and
+# scripts/check_platform_readme.py checks that the two lists agree.
+numpy==2.5.5
+pandas==3.1.1
+pyarrow==26.0.1
+structlog==26.1.0
