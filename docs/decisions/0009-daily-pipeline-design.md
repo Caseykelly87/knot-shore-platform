@@ -14,10 +14,12 @@ The live portal shows one more simulated business day each day. The two-year win
 - **Where it runs.** `.github/workflows/daily-pipeline.yml` in this repository runs the pinned sim and ETL. Its steps live in `scripts/daily_job.py`, which the compose `daily` service also runs, so the acceptance test exercises the job's own code. A concurrency group stops two runs overlapping.
 - **Non-blocking macro refresh.** After the grocery load the ETL runs the FRED and BLS refresh and records `succeeded` or `failed` in `ops.pipeline_runs.macro_status`. A macro failure does not fail the job.
 - **Failures are recorded.** Any failed step leaves the job's run rows `failed`, or adds one if the job failed before loading, so `/freshness` shows it.
+- **The portal follows the database.** After the run row is final and dbt has rebuilt the marts, the job wakes the API, asks the portal to revalidate its cached pages ([0004](0004-two-portal-modes.md)) and checks that the API's `/freshness` and the home page's freshness attributes show the new date.
 
 ## Consequences
 
 - A missed day is caught up by the next run with no manual step.
 - Re-loading a date inside the loaded window does not re-run detection for later dates; that matters only if the re-loaded values differ.
-- The thresholds were fitted on 2024 and 2025. On 2026-01-01 to 2026-01-03 the rehearsal flags 8 store-days a day on `gross_margin_band`, because the sim's department 7 margin sits just under the band from 2026. Live exception counts will grow by about that much a day until the band or the sim's cost model changes.
+- The ETL takes a session lock for each load, so a second load started meanwhile exits at once; `daily_job.py` reports that as "another run is active" (exit 3) and the job loads nothing without failing. A load that dies closes its own row, or the next load closes it as abandoned.
+- Thresholds fitted on one period drift as the simulated economy moves; [0012](0012-dated-threshold-revision.md) records the revision from 2026-01-01 and how the drift was noticed.
 - The job's success depends on four services; each step names which one failed.

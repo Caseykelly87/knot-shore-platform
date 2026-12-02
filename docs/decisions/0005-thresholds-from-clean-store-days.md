@@ -1,5 +1,7 @@
 # 0005. Detection thresholds derived from clean store-days
 
+Extended by [0012](0012-dated-threshold-revision.md): the band rules use revised thresholds from 2026-01-01. This record covers the 2024 and 2025 bands.
+
 ## Context
 
 Nine rules flag unusual store-days. Each needs a threshold, and a threshold picked by feel cannot be defended. The simulator knows which store-days it altered, so it can tell me what ordinary looks like.

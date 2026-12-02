@@ -14,3 +14,4 @@ The daily job runs the sim on the bundled fixture. `scripts/daily_job.py` remove
 - A failed or late macro refresh cannot change grocery numbers, which is what lets the macro refresh be non-blocking ([0009](0009-daily-pipeline-design.md)).
 - A revision to a published FRED or BLS figure cannot rewrite history in the grocery tables.
 - The grocery data does not react to real economic news. The fixture holds monthly observations to 2026-04 (consumer sentiment to 2026-03), and the sim reuses the last value for every later month, so the economic effect on sales is flat after that. For a portfolio pipeline that is the right trade; for a forecast it would not be.
+- The simulator's calendar ends at 2030-12-31 (`CALENDAR_END` in `services/sim-engine/src/knot_shore/config.py`), so the daily job can generate dates only through then; `daily_job.py generate` refuses a later date by name. Running past it needs a longer calendar in the simulator.

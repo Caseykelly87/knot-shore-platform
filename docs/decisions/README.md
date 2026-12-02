@@ -7,11 +7,12 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0001](0001-seeded-simulator-as-data-source.md) | A seeded simulator as the data source, with random streams keyed on seed, date, stage and store |
 | [0002](0002-files-as-the-interface-between-services.md) | Files as the interface from the simulator to the ETL (partly superseded by 0009 and 0011) |
 | [0003](0003-canonical-files-as-api-fixtures.md) | Canonical files copied into the API as fixtures, its fallback when the database is down, guarded by SHA-256 |
-| [0004](0004-two-portal-modes.md) | Static fixtures on the public site, live proxying in the local stack |
-| [0005](0005-thresholds-from-clean-store-days.md) | Detection thresholds derived from clean store-days, and what the quality report shows |
+| [0004](0004-two-portal-modes.md) | Bundled fixtures offline; cached pages from the API online, revalidated after each load |
+| [0005](0005-thresholds-from-clean-store-days.md) | Detection thresholds derived from clean store-days, and what the quality report shows (extended by 0012) |
 | [0006](0006-one-repository-per-service.md) | One repository per service, joined by submodule pins |
 | [0007](0007-one-shot-batch-regeneration.md) | One-shot batch regeneration in the compose stack (partly superseded by 0009 and 0011) |
 | [0008](0008-hosting-on-free-tiers.md) | Hosting the live system on Vercel, Cloud Run, Neon and GitHub Actions free tiers, and not on GitHub Pages |
 | [0009](0009-daily-pipeline-design.md) | The daily pipeline: one transform path, landing tables that keep duplicates, gap-fill and a non-blocking macro refresh |
 | [0010](0010-sim-on-bundled-economic-fixture.md) | The simulator stays on its bundled economic fixture |
-| [0011](0011-dbt-on-postgres.md) | dbt runs on Postgres only |
+| [0011](0011-dbt-on-postgres.md) | dbt runs on Postgres only, granting the marts to the API's read role |
+| [0012](0012-dated-threshold-revision.md) | Detection thresholds revised from 2026-01-01, and how the drift was noticed |
