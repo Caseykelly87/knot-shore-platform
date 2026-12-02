@@ -3,21 +3,26 @@
 Retail analytics for a fictional chain of 8 grocery stores in the St. Louis
 metro area. Four separately maintained services (a simulation engine, an
 ETL with anomaly detection, a FastAPI service and a Next.js portal) run
-together from one `docker compose up`.
+together with Postgres from one `docker compose up`.
 
 **Live demo:** https://knot-shore-portal.vercel.app. That is the portal
 alone, serving its bundled JSON fixtures. This repository runs the whole
-pipeline locally and serves data produced during the run.
+pipeline locally and serves data produced during the run. It also holds
+the daily job designed to run the live system (see
+[The live pipeline](#the-live-pipeline)).
 
 What one run produces:
 
 - Daily data for 2024-01-01 to 2025-12-31 (731 days), seed 42: 5,848
-  store-days and 58,421 department rows.
+  store-days and 58,421 department rows, as parquet files and in
+  Postgres.
 - 476 anomaly flags from nine detection rules.
 - A second dataset over the same window at seed 43, used only to score
   the detection thresholds on data they were not fitted on.
 - 2025 net sales of $231,189,103.51 across the 8 stores
   ($225,516,853.87 in 2024).
+- Three more business days, 2026-01-01 to 2026-01-03, loaded the way
+  the daily job loads them.
 
 ![Platform dashboard](docs/images/dashboard.png)
 
@@ -49,16 +54,31 @@ bash scripts/acceptance.sh
 
 The script needs bash, curl and Docker, and runs under Git Bash on
 Windows. It removes any earlier stack and its volumes, builds and starts
-the stack, waits for the portal healthcheck, then checks through both the
-API and the portal that `/health` reports mode `live` and that the 2025
-net sales, the flag count and the store-day count equal the values above.
-It checks that the API's detection report has a holdout block for seed
-43 with 313 of 313 injected store-days caught and no false positives,
-and that the warehouse service's `dbt build` exited 0, and prints dbt's
-pass count. It fails if the portal's `/api/health`, `/api/dashboard-summary`,
-`/api/anomalies` or `/api/store-metrics` response carries the header
-`X-Data-Source: fallback`, which the portal sets when it serves a bundled
-fixture because the API was unreachable. It prints `PASS` or the first failing check, followed by container state
+the stack, waits for the portal healthcheck, then checks:
+
+- **The database.** The frozen window in Postgres equals both this run's
+  canonical files and the committed ones, row for row and to the bit
+  (`scripts/check_db_matches_canonical.py`); the daily rehearsal loaded
+  the expected rows for 2026-01-01 to 2026-01-03; re-running 2026-01-03
+  changed no row count; the latest run in `ops.pipeline_runs` succeeded.
+- **The API.** `/health` reports mode `database` with data through
+  2026-01-03; the 2025 net sales, the flag count and the store-day count
+  on the frozen window equal the values above; the detection report has
+  a holdout block for seed 43 with 313 of 313 injected store-days caught
+  and no false positives; `/freshness` and each `/summary/*` endpoint
+  answer from the database.
+- **The portal.** The same values through its proxy; none of its
+  `/api/health`, `/api/dashboard-summary`, `/api/anomalies` or
+  `/api/store-metrics` responses carries `X-Data-Source: fallback`, which
+  the portal sets when it serves a bundled fixture because the API was
+  unreachable; the home page renders in online mode; `/stores/1`,
+  `/departments`, `/departments/1`, `/exceptions` and
+  `/about/detection-quality` answer 200, and `/stores/99` and
+  `/stores/1abc` answer 404.
+- **The warehouse.** `dbt build` on Postgres exited 0 (dbt's pass count
+  is printed) and `marts.department_summary` covers 2026-01-03.
+
+It prints `PASS` or the first failing check, followed by container state
 and recent logs, and then removes the stack. `KEEP_UP=1 bash
 scripts/acceptance.sh` leaves the stack running after a pass. The
 `e2e-smoke` workflow runs the same script in CI.
@@ -70,6 +90,8 @@ graph LR
     sim["sim-engine<br/>(one-shot, seed 42)"]
     hold["sim-engine-holdout<br/>(one-shot, seed 43)"]
     etl["etl<br/>(one-shot)"]
+    pg[("postgres<br/>Postgres 16")]
+    daily["daily<br/>(one-shot rehearsal)"]
     wh["warehouse<br/>(one-shot, dbt)"]
     api["api :8000<br/>FastAPI"]
     portal["portal :3000<br/>Next.js"]
@@ -77,26 +99,33 @@ graph LR
     v1[("sim-output<br/>volume")]
     v1h[("sim-output-seed43<br/>volume")]
     v2[("canonical<br/>volume")]
-    v3[("warehouse<br/>volume")]
     sim --> v1 --> etl
     hold --> v1h --> etl
-    etl --> v2 --> api -->|HTTP| portal
-    v2 --> wh --> v3
+    etl --> v2
+    etl --> pg
+    daily --> pg
+    pg --> wh --> pg
+    pg --> api -->|HTTP| portal
+    v2 -.->|fallback| api
     browser -->|localhost:3000| portal
 ```
 
-1. **Build.** Compose builds an image for each service from five
-   Dockerfiles; the two sim services share one. Each build context is a
-   submodule under `services/`, and each Dockerfile lives in this repo's
-   `docker/` folder. The Python images use Python 3.12 and install pinned
-   library versions; the warehouse image installs only the ETL's
-   `requirements-warehouse.txt`, because dbt's pins conflict with the
-   core ones. The portal image uses Node 22 and
-   `pnpm install --frozen-lockfile`, then `next build` with standalone
-   output. Every container runs as a non-root user.
-2. **Volumes.** Compose creates four named volumes: `sim-output`,
-   `sim-output-seed43`, `canonical` and `warehouse`. Each has one writer;
-   `canonical` has two readers, the api and the warehouse.
+1. **Build.** Compose pulls `postgres:16` and builds an image for each
+   other service from six Dockerfiles; the two sim services share one.
+   Each build context is a submodule under `services/`, and each
+   Dockerfile lives in this repo's `docker/` folder. The Python images
+   use Python 3.12 and install pinned library versions: the ETL image
+   installs the ETL's runtime pins only, the warehouse image only the
+   ETL's `requirements-warehouse.txt` (dbt's pins conflict with the core
+   ones), and the daily image builds the sim and the ETL into two
+   virtual environments, as the daily workflow does on its runner. The
+   portal image uses Node 22 and `pnpm install --frozen-lockfile`, then
+   `next build` with standalone output. Every image built here runs as a
+   non-root user.
+2. **Volumes.** Compose creates four named volumes: `postgres-data`,
+   `sim-output`, `sim-output-seed43` and `canonical`. The database is
+   reachable only on the compose network, with a user and password that
+   exist only for this stack (`compose.yml` says so).
 3. **sim-engine** runs `init --seed 42` (stores, departments, calendar,
    promotion schedule) and then one `backfill` from 2024-01-01 for 731
    days. It writes `daily/YYYY/MM/DD/` folders with `store_summary.csv`,
@@ -104,43 +133,49 @@ graph LR
    exits. **sim-engine-holdout** runs the same image at the same time
    with `init` and `backfill` both at seed 43, over the same window,
    into `sim-output-seed43`.
-4. **etl** starts only if both sim services exited 0. It reads both sim
-   volumes read-only and runs `scripts/build_canonical_fixtures.py` with
-   `--training-seed 42 --holdout-sim-output-root /data/sim-output-seed43
-   --holdout-seed 43`. The script validates the CSVs, builds the
-   parquets, runs the detection rules (with the sim's promotion schedule)
-   and scores them against the anomaly log. It then runs the same rules,
-   with the same thresholds, on the seed-43 tree and scores them against
-   that tree's log, which becomes the `holdout` block of
-   `detection_quality.json`. The four parquets come from seed 42 only.
-   It writes everything to a staging folder and moves the five files into
-   `canonical` only when every step succeeded, then exits.
-5. **warehouse** starts only if etl exited 0. It runs `dbt build` on the
-   ETL's `warehouse/` project: DuckDB reads the five files in `canonical`
-   (read-only) where they sit, dbt builds staging views and mart tables
-   and runs the data tests, and the database file is written to
-   `warehouse` as `knot_shore.duckdb`. Nothing depends on it, so a
-   failing model or test does not stop the api or the portal; the
-   acceptance script checks its exit code.
-6. **api** starts only if etl exited 0. It mounts `canonical` read-only;
-   compose points one `*_PATH` variable at each of the five files. Its
-   healthcheck calls `/health` on 127.0.0.1, which returns 503 if any
-   file cannot be read.
-7. **portal** starts once the api is healthy. The image is built with
+4. **etl** starts once Postgres is healthy and both sim services exited
+   0. It runs `alembic upgrade head`, then
+   `scripts/build_canonical_fixtures.py` with `--training-seed 42
+   --holdout-sim-output-root /data/sim-output-seed43 --holdout-seed 43`,
+   which validates the CSVs, builds the parquets, runs the detection
+   rules (with the sim's promotion schedule), scores them against the
+   anomaly log, scores the seed-43 tree with the same thresholds into
+   the `holdout` block of `detection_quality.json`, and moves the five
+   files into `canonical` only when every step succeeded. Last,
+   `python -m src.grocery_cli backfill` runs the same ingest, validation
+   and detection code over the seed-42 tree and loads 2024-01-01 to
+   2025-12-31 into the `grocery` landing tables in one transaction.
+5. **api** starts once the etl exited 0. Compose sets `DATABASE_URL`, so
+   it serves the landing tables (mode `database`), and points one
+   `*_PATH` variable at each canonical file: the detection report is
+   always read from there, and the other four are what it serves if the
+   database stops answering. Its healthcheck calls `/health`.
+6. **portal** starts once the api is healthy. The image is built with
    `API_MODE=online`, and compose runs it with `API_MODE=online` and
-   `API_BASE_URL=http://api:8000`. Its server renders each data page
-   per request from the API over the compose network, and serves its
-   bundled fallback if the API takes longer than `API_TIMEOUT_MS`
-   (optional, default 10000). The footer reads "Live Data". The offline
-   demo on bundled fixtures is the Vercel deployment built from the
-   portal repo, not this image. The healthcheck calls the portal's own
-   `/api/health`, which relays the API's `/health`.
-8. **Steady state.** sim-engine, sim-engine-holdout, etl and warehouse
-   show `Exited (0)`; api and portal keep running and restart unless you
-   stop them.
+   `API_BASE_URL=http://api:8000`. The offline demo on bundled fixtures is
+   the Vercel deployment built from the portal repo, not this image. The
+   healthcheck calls the portal's own `/api/health`, which relays the
+   API's `/health`.
+7. **daily** also starts once the api is healthy, and runs
+   `scripts/rehearse_daily_job.sh`: the daily job's own steps
+   (`scripts/daily_job.py`) for the business dates after the frozen
+   window, through 2026-01-03. It asks the ETL which dates are pending,
+   generates them with the sim in a fresh folder (`init`, then
+   `run --date`, without `KNOT_SHORE_DB_URL`), loads them with
+   `run-daily`, re-runs the last date with `backfill` and prints the row
+   counts before and after. The api, already running, sees the new dates
+   on its next request.
+8. **warehouse** starts once daily exited 0 and runs `dbt build` on
+   Postgres: staging views and mart tables over the landing tables, and
+   the data tests. Nothing depends on it, so a failing model or test
+   does not stop the api or the portal; the acceptance script checks its
+   exit code.
+9. **Steady state.** sim-engine, sim-engine-holdout, etl, daily and
+   warehouse show `Exited (0)`; postgres, api and portal keep running and
+   the last two restart unless you stop them.
 
-This is start ordering, not scheduling: the pipeline runs once per `up`,
-with no retries, no schedule and no partial reruns.
+This is start ordering, not scheduling: the stack runs once per `up`,
+with no retries and no schedule.
 
 ## The portal
 
@@ -168,7 +203,8 @@ The about pages explain the engineering choices.
 
 ## Data contract
 
-The `canonical` volume holds the five files the API serves:
+The `canonical` volume holds the five files the ETL publishes, which are
+also the API's bundled fixtures:
 
 | File | Grain | Rows |
 |---|---|---|
@@ -186,23 +222,38 @@ the canonical files keep them so detection has something to find.
 API's `/dim-stores` returns `zip` and `county_fips` as 5-character
 zero-padded strings.
 
+In Postgres the ETL's Alembic migrations own the schema. The `grocery`
+landing tables hold the same rows as the first four files, plus
+`load_id` (the run that wrote the row) and `line_no` (its position within
+the date), with no uniqueness on the natural key, so the duplicates stay.
+`ops.pipeline_runs` has one row per load. dbt builds `grocery_staging`
+views and `marts` tables from them. `scripts/check_schema_contract.py`
+checks that the tables the API reads match the migrations and the marts
+at the pinned commits.
+
 ## Health and modes
 
-The API's `/health` lists each of the five files with its source (`live`
-or `fixture`) and whether it can be read, and an overall
-`grocery_pipeline.mode`:
+The API's `/health` reports an overall `grocery_pipeline.mode`, the date
+the data runs through, the last pipeline run and, for each data set, its
+source:
 
-- `live`: every file comes from its configured path. This is what compose
-  should always show.
-- `mixed`: some files fell back to the copies bundled in the API image.
-- `fixture`: no live paths are configured or none exist.
+- `database`: `DATABASE_URL` is set and the landing tables have rows.
+  This is what compose should always show.
+- `live`, `mixed` or `fixture`: no usable database; the grocery data
+  comes from the configured file paths, some of them, or the copies
+  bundled in the API image. `reason` says why the database was not used
+  (`not_configured`, `unreachable` or `empty`).
 
-This platform does not run the macro-economic database, so compose sets
-no `DB_*` variables and `/health` reports
-`macro_pipeline.status: "not_configured"` with overall status `healthy`.
-The portal's `/api/health` relays the same body without filesystem
-paths; when the portal runs on its own in offline mode it reports mode
-`fixture` instead.
+`/freshness` returns the same source, data-through date and last run on
+its own, plus `stale`, which is true in database mode when the data is
+more than two days behind today's date in America/Chicago. The compose
+stack's data ends at 2026-01-03, so it reports `stale: true`; that is
+expected locally.
+
+The macro tables exist in the compose database (the migrations create
+them) but stay empty, because the stack does not call FRED or BLS. The
+portal's `/api/health` relays the API's body; when the portal runs on
+its own in offline mode it reports mode `fixture` instead.
 
 ## Detection
 
@@ -246,11 +297,38 @@ how the thresholds were derived and what the report does not show.
 
 ## Design decisions
 
-Seven short records in [`docs/decisions`](docs/decisions/README.md) cover
-the choices behind this platform: the seeded simulator, files as the
-interface between services, the fixtures bundled in the API, the portal's
-two modes, how detection thresholds are derived, the one-repository-per-
-service layout and the one-shot batch run.
+Eleven short records in [`docs/decisions`](docs/decisions/README.md)
+cover the choices behind this platform: the seeded simulator, files as
+the interface from the simulator to the ETL, the fixtures bundled in the
+API, the portal's two modes, how detection thresholds are derived, the
+one-repository-per-service layout, the one-shot compose run, the hosting
+and its costs, the daily pipeline's design, the simulator's economic
+fixture and dbt on Postgres.
+
+## The live pipeline
+
+The live system is designed to add one simulated business day each day:
+a GitHub Actions schedule in this repository
+(`.github/workflows/daily-pipeline.yml`) runs the pinned sim and ETL
+against a Neon Postgres database, rebuilds the dbt marts, wakes the API
+on Cloud Run and asks the portal on Vercel to revalidate its cached
+pages. It does nothing until the repository variable
+`LIVE_PIPELINE_ENABLED` is set to `true`.
+
+- One transform path: the database load runs the same ingest,
+  validation and detection code that writes the canonical files.
+- Gap-fill: each run loads every date from the day after the last loaded
+  one through yesterday in America/Chicago, one transaction per date. A
+  manual run can re-load a date range.
+- The macro refresh runs after the grocery load and records its own
+  status; its failure does not fail the job.
+- A failed step fails the job and leaves its run row `failed`.
+
+The job's steps are in `scripts/daily_job.py`, the same code the compose
+`daily` service runs. Setup, re-runs, backfills, failures, secret
+rotation and restores are in the [runbook](docs/runbook.md); the reasons
+are in decisions [0008](docs/decisions/0008-hosting-on-free-tiers.md) to
+[0011](docs/decisions/0011-dbt-on-postgres.md).
 
 ## Service repositories
 
@@ -271,28 +349,32 @@ The portal's about pages explain the design in more depth:
 [`/about/lessons`](http://localhost:3000/about/lessons), plus one page per
 service.
 
-Each submodule is pinned to one commit. `branch = main` in `.gitmodules`
-only tells `git submodule update --remote` which branch to move to; the
-pin never moves on its own. To move a service forward after its change
-is merged:
+Each submodule is pinned to one commit: the last commit of the service
+branch that was merged, which stays reachable from the service's `main`
+because service pull requests are merged with a merge commit. The pin
+never moves on its own; `branch = main` in `.gitmodules` only names the
+branch `git submodule update --remote` would follow. To move a service
+forward after its pull request is merged:
 
 ```bash
-git submodule update --remote services/<name>
+git -C services/<name> fetch origin
+git -C services/<name> checkout <last commit of the merged branch>
 git add services/<name>
-git commit -m "chore: bump <name> to <short-sha>"
+git commit -m "chore: pin <name> to <what the change brings>"
 ```
 
-The sim engine and the ETL share the CSV layout, and the ETL and the API
-share the canonical files, so a change to that contract moves those pins
-together.
+The sim engine and the ETL share the CSV layout, the ETL and the API
+share the canonical files and the database schema, so a change to those
+contracts moves the pins together.
 
 ## Checks
 
 | Workflow | What it checks | Local equivalent |
 |---|---|---|
-| `e2e-smoke` | Builds and runs the stack and checks the served values, the holdout block, that the portal is not serving fixtures and the warehouse build | `bash scripts/acceptance.sh` |
-| `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, and the constants the API copies from the ETL still match | `bash scripts/check_byte_identity.sh` and `python3 services/api/scripts/check_etl_contract.py services/etl` |
-| `readme-guard` | This README's rule names, counts, window and about links, and the compose paths, against the pinned services | `python3 scripts/check_platform_readme.py` |
+| `e2e-smoke` | Builds and runs the stack and checks the database, the API, the portal and the warehouse as described under [Acceptance test](#acceptance-test) | `bash scripts/acceptance.sh` |
+| `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and marts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
+| `readme-guard` | This README's rule names, counts, window and about links, the compose and Dockerfile windows, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
+| `daily-pipeline` | Not a check: the live system's daily load, inert until configured | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`.
@@ -305,9 +387,10 @@ Changes to this repository are listed in [CHANGELOG.md](CHANGELOG.md).
 ## Troubleshooting
 
 - **First build is slow.** Expect several minutes: pip installs pandas
-  and pyarrow in three images and dbt in the warehouse image, and the
-  portal runs a full Next.js build.
-  Later builds reuse cached layers.
+  and pyarrow in four images and dbt in the warehouse image, and the
+  portal runs a full Next.js build. Later builds reuse cached layers.
+- **The stack stops at `daily`.** `docker compose logs daily` shows the
+  rehearsal's steps; each prints a `rehearsal` line before it runs.
 - **Old numbers after a pin change.** Run `docker compose down -v` and
   start again (see Quick start).
 - **Ports 3000 or 8000 in use.** Stop whatever holds them, or change the

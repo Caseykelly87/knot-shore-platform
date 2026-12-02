@@ -20,10 +20,12 @@ why when the reason is not obvious. Keep each commit to one logical change.
 
 ## Moving a submodule pin
 
-Merge the change in the service's repository first, with a merge that keeps
-the commit on its `main` branch. Then move the pin here and commit it alone.
-If the change alters the CSV layout between the simulator and the ETL, or the
-canonical files between the ETL and the API, move those pins in one commit.
+Merge the change in the service's repository first, with a merge commit, so
+the branch's last commit stays reachable from its `main`. Then pin that
+commit here (`git -C services/<name> checkout <commit>`) and commit the pin
+alone. If the change alters the CSV layout between the simulator and the ETL,
+or the canonical files or the database schema between the ETL and the API,
+move those pins in one commit.
 
 ## Running the checks
 
@@ -35,12 +37,17 @@ data.
 python3 scripts/check_platform_readme.py
 bash scripts/check_byte_identity.sh
 python3 services/api/scripts/check_etl_contract.py services/etl
+python3 scripts/check_schema_contract.py
 bash scripts/acceptance.sh
 ```
 
 The last command needs Docker with Compose v2 and takes several minutes. It
-removes this project's containers and volumes when it starts and when it
-finishes.
+removes this project's containers and volumes, the database volume included,
+when it starts and when it finishes.
+
+Never commit credentials. `.env` files are ignored; the live system's
+settings are named in [docs/runbook.md](docs/runbook.md) and kept in GitHub
+and the providers' consoles.
 
 ## Pull requests
 

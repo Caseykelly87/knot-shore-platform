@@ -8,6 +8,49 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- A `postgres` service (Postgres 16, named volume, healthcheck) with
+  credentials that exist only on the compose network.
+- The ETL service migrates the database with Alembic and loads the seed-42
+  window into the landing tables after publishing the canonical files.
+- A `daily` one-shot service that runs the daily job's steps for
+  2026-01-01 to 2026-01-03 once the API is up, then re-runs the last date.
+  Its image (`docker/daily.Dockerfile`) builds the sim and the ETL into two
+  virtual environments, as the daily workflow does.
+- `scripts/daily_job.py`, the daily job's steps, shared by the compose
+  rehearsal and the daily workflow, and `scripts/rehearse_daily_job.sh`.
+- The `daily-pipeline` workflow: a daily schedule and a manual run with
+  optional dates, inert until `LIVE_PIPELINE_ENABLED` is `true`.
+- `scripts/check_db_matches_canonical.py`, which compares the frozen window
+  in Postgres with the canonical files.
+- `scripts/check_schema_contract.py`, which checks the API's read models
+  against the ETL's migrations and marts; the `byte-identity` workflow runs
+  it.
+- Acceptance checks for the database, the rehearsal's rows and re-run, the
+  API's database mode, `/freshness` and `/summary/*`, portal page statuses
+  and the marts on Postgres.
+- Decision records 0008 to 0011 and `docs/runbook.md`.
+- `docker/requirements-sim-engine.txt`; the README guard keeps it equal to
+  the sim image's pins and checks the ETL's database window.
+
+### Changed
+
+- The sim, ETL and API pins moved to the commits that add the database
+  load, the daily commands, dbt on Postgres, the API's database mode and
+  page summaries. The default sim output and the five canonical files are
+  unchanged.
+- The API runs in database mode; the canonical files are its fallback.
+- The warehouse runs dbt on Postgres after the daily rehearsal; its volume
+  is gone.
+- The acceptance run's frozen-window canaries filter to 2025-12-31, since
+  the database holds three more days.
+- Decision records 0002, 0003, 0006 and 0007, the README and
+  CONTRIBUTING describe the database, the daily job and how pins are set.
+- `.gitignore` ignores `.env` and `.env.*` except examples.
+
+## [1.1.0] - 2026-11-29
+
+### Added
+
 - Decision records in `docs/decisions`, with an index, covering the seeded
   simulator, files as the interface between services, the fixtures bundled
   in the API, the portal's two modes, how detection thresholds are derived,
