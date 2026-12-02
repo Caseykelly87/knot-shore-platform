@@ -260,7 +260,8 @@ source:
 - `live`, `mixed` or `fixture`: no usable database; the grocery data
   comes from the configured file paths, some of them, or the copies
   bundled in the API image. `reason` says why the database was not used
-  (`not_configured`, `unreachable` or `empty`).
+  (`not_configured`, `unreachable`, `error` or `empty`; `error` is a
+  database that answered with an error, such as a missing grant).
 
 `/freshness` returns the same source, data-through date and last run on
 its own, plus `stale`, which is true in database mode when the data is
