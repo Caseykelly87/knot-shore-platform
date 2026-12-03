@@ -2,6 +2,8 @@
 
 Supersedes the "no scheduler" part of [0007](0007-one-shot-batch-regeneration.md) for the live system. The compose stack still runs once per `up`.
 
+Status: in operation since 2026-12-02.
+
 ## Context
 
 The live portal shows one more simulated business day each day. The two-year window (2024-01-01 to 2025-12-31, seed 42) stays frozen as the reference for tests, fixtures and the holdout. A daily load can fail, run late or run twice, and the macro series come from outside APIs that can be down.

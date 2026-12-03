@@ -160,7 +160,7 @@ state=$(wait_exited daily)
 # files, so the platform's copy of its test comparison runs in the daily
 # image, against this run's files and the committed ones.
 docker compose run --rm --no-deps -T daily /opt/etl/bin/python /app/scripts/check_db_matches_canonical.py /data/canonical /data/committed-canonical \
-  || fail "database: the frozen window in Postgres differs from the canonical files (the etl's backfill and its parquet export disagree, or the load changed rows)"
+  || fail "database: the check did not pass; either the frozen window in Postgres differs from the canonical files (the etl's backfill and its parquet export disagree, or the load changed rows) or the checker could not run (container did not start, or the database was unreachable); read the output above"
 daily_log=$(docker compose logs --no-color daily)
 before=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal counts before re-run: //p' | tail -n 1 | tr -d '\r')
 after=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal counts after re-run: //p' | tail -n 1 | tr -d '\r')

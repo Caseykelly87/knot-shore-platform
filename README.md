@@ -5,11 +5,12 @@ metro area. Four separately maintained services (a simulation engine, an
 ETL with anomaly detection, a FastAPI service and a Next.js portal) run
 together with Postgres from one `docker compose up`.
 
-**Live demo:** https://knot-shore-portal.vercel.app. That is the portal
-alone, serving its bundled JSON fixtures. This repository runs the whole
-pipeline locally and serves data produced during the run. It also holds
-the daily job designed to run the live system (see
-[The live pipeline](#the-live-pipeline)).
+**Live demo:** https://knot-shore-portal.vercel.app. The portal reads
+the API on Cloud Run, which reads a Neon Postgres database that this
+repository's daily job loads (see [The live pipeline](#the-live-pipeline)).
+If the API or the database is unavailable, the portal serves its bundled
+JSON fixtures and says so on the page. This repository also runs the
+whole pipeline locally and serves data produced during the run.
 
 What one run produces:
 
@@ -163,8 +164,8 @@ graph LR
    `API_BASE_URL=http://api:8000` and a local-only `REVALIDATE_SECRET`.
    Its data pages are cached and read from the API; no API is reachable
    while the image builds, so they start as fixture fallbacks until the
-   first revalidation. The offline demo on bundled fixtures is the Vercel
-   deployment built from the portal repo, not this image. The
+   first revalidation. The portal's offline mode, which serves bundled
+   fixtures with no API, is not used by this image. The
    healthcheck calls the portal's own `/api/health`, which relays the
    API's `/health`.
 7. **daily** starts once the portal is healthy, and runs
@@ -326,13 +327,15 @@ fixture, dbt on Postgres and the 2026 threshold revision.
 
 ## The live pipeline
 
-The live system is designed to add one simulated business day each day:
-a GitHub Actions schedule in this repository
+The live system adds one simulated business day each day: a GitHub
+Actions schedule in this repository
 (`.github/workflows/daily-pipeline.yml`) runs the pinned sim and ETL
 against a Neon Postgres database, rebuilds the dbt marts, wakes the API
 on Cloud Run and asks the portal on Vercel to revalidate its cached
-pages. It does nothing until the repository variable
-`LIVE_PIPELINE_ENABLED` is set to `true`.
+pages. It runs only while the repository variable
+`LIVE_PIPELINE_ENABLED` is `true`. It has been in operation since
+2026-12-02; its first run loaded 2026-01-01 through 2026-12-01 (335
+dates) in about five minutes.
 
 - One transform path: the database load runs the same ingest,
   validation and detection code that writes the canonical files.
@@ -401,7 +404,7 @@ contracts moves the pins together.
 | `e2e-smoke` | Builds and runs the stack and checks the database, the API, the portal and the warehouse as described under [Acceptance test](#acceptance-test) | `bash scripts/acceptance.sh` |
 | `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and marts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
 | `readme-guard` | This README's rule names, counts, window and about links, the compose and Dockerfile windows, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
-| `daily-pipeline` | Not a check: the live system's daily load, inert until configured | see the [runbook](docs/runbook.md) |
+| `daily-pipeline` | Not a check: the live system's daily load at 11:23 UTC, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`.

@@ -32,7 +32,11 @@ environment variable is not visible to the job's `if`.
 
 1. **Neon.** Create a project on Postgres 16. Keep the owner role's
    direct (non-pooled) connection string for the job. Create a second
-   role for the API.
+   role for the API with SQL (`CREATE ROLE ... LOGIN PASSWORD ...`), not
+   in the Neon console, so that you control its grants. Build its pooled
+   URL as `postgresql://<role>:<password>@<pooler host>/<db>?sslmode=require`.
+   A URL the API cannot parse shows as `reason: not_configured` on its
+   `/health`.
 2. **Schema and seed.** From an ETL checkout on your machine, with the
    direct URL in `DATABASE_URL` for that shell only (never in a file in
    a repository), run `alembic upgrade head`, then
@@ -46,12 +50,18 @@ environment variable is not visible to the job's `if`.
    names the role (step 6). The API's `docs/deploy.md` lists every role
    and setting the API needs, including the role's `statement_timeout`.
 4. **API.** Follow `docs/deploy.md` in the API repository. Its secret
-   `DATABASE_URL` is the pooled URL of the read-only role.
+   `DATABASE_URL` is the pooled URL of the read-only role. The API
+   repository's default branch must be `main`, or its Deploy workflow is
+   never registered. After you replace the secret, deploy a new Cloud
+   Run revision: a running revision keeps the value it started with.
 5. **Portal.** In the Vercel project set `API_MODE` to `online`,
    `API_BASE_URL` to the API's address and `REVALIDATE_SECRET` to a long
    random value (for example from `openssl rand -hex 32`), then redeploy
    so the settings take effect. Until then the portal keeps serving its
-   bundled fixtures.
+   bundled fixtures. Set each one for the Production environment, and
+   redeploy without the build cache. To check `REVALIDATE_SECRET`, send
+   a POST to `/api/revalidate` with no token: it answers 401 when the
+   secret is set and 503 when it is not.
 6. **GitHub.** In this repository, create the environment `production`
    with the four secrets and three variables in the table above. Do not
    add required reviewers to it: a scheduled run would wait for an
@@ -60,6 +70,9 @@ environment variable is not visible to the job's `if`.
 7. **First run.** Actions, daily-pipeline, Run workflow, with no dates.
    The first run loads every date from 2026-01-01 through yesterday,
    one transaction per date. Check the job summary.
+
+Store every secret without a trailing newline: a newline pasted with
+the value becomes part of it and the comparison or the URL fails.
 
 To stop the job, set `LIVE_PIPELINE_ENABLED` to anything but `true`.
 

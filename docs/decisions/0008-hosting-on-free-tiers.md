@@ -6,7 +6,7 @@ The live system needs four things: a public portal, an API that reads Postgres, 
 
 ## Decision
 
-The live system is designed to run on these services. Nothing in this repository deploys it; the owner sets it up from [docs/runbook.md](../runbook.md).
+The live system runs on these services, set up from [docs/runbook.md](../runbook.md); this design has been in operation since 2026-12-02. Nothing in this repository deploys the API or the portal.
 
 | Part | Service | Free allowance that matters here |
 |---|---|---|
