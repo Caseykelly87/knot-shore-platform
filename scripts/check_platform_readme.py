@@ -32,7 +32,6 @@ from __future__ import annotations
 import ast
 import json
 import re
-import sys
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -71,8 +70,15 @@ def _module_constant(path: Path, name: str) -> object:
     raise LookupError(f"{name} not found in {path}")
 
 
+def _string_list(value: object, name: str) -> list[str]:
+    """A constant that must be a list or tuple of strings."""
+    if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"{name} is not a list of strings")
+    return list(value)
+
+
 def check_rules(readme: str, failures: list[str]) -> None:
-    rule_ids = _module_constant(ETL_SCHEMAS, "RULE_IDS")
+    rule_ids = _string_list(_module_constant(ETL_SCHEMAS, "RULE_IDS"), "RULE_IDS")
     for rule_id in rule_ids:
         if f"`{rule_id}`" not in readme:
             failures.append(f"[rules] README does not name `{rule_id}` (ETL RULE_IDS)")
@@ -107,7 +113,9 @@ def check_window(readme: str, failures: list[str]) -> None:
     if wanted not in dockerfile:
         failures.append(f"[window] sim-engine.Dockerfile does not run backfill {wanted}")
     if wanted not in _read(COMPOSE):
-        failures.append(f"[window] the holdout sim run in compose.yml does not run backfill {wanted}")
+        failures.append(
+            f"[window] the holdout sim run in compose.yml does not run backfill {wanted}"
+        )
     load = f"--start {start_date.isoformat()} --end {end_date.isoformat()}"
     if load not in _read(ETL_DOCKERFILE):
         failures.append(f"[window] etl.Dockerfile does not load {load} into the database")
@@ -153,7 +161,7 @@ def check_warm_pages(failures: list[str]) -> None:
         failures.append("[pages] PAGES_TO_WARM not found in the portal's lib/warm-pages.ts")
         return
     portal = re.findall(r'"([^"]+)"', block.group(1))
-    ours = list(_module_constant(DAILY_JOB, "PAGES_TO_WARM"))
+    ours = _string_list(_module_constant(DAILY_JOB, "PAGES_TO_WARM"), "PAGES_TO_WARM")
     if portal != ours:
         failures.append(
             f"[pages] daily_job.py PAGES_TO_WARM {ours} differs from the portal's {portal}"

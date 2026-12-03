@@ -55,6 +55,7 @@ import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 BUSINESS_TIMEZONE = ZoneInfo("America/Chicago")
@@ -102,7 +103,7 @@ def yesterday() -> date:
     return datetime.now(BUSINESS_TIMEZONE).date() - timedelta(days=1)
 
 
-def _engine():  # type: ignore[no-untyped-def]
+def _engine() -> Any:
     sys.path.insert(0, str(ETL_DIR))
     from sqlalchemy import create_engine  # noqa: PLC0415
     from src.db import database_url_from_env  # noqa: PLC0415
@@ -158,7 +159,9 @@ def _load_command(name: str, result: subprocess.CompletedProcess[str]) -> int:
     """Relay a load's output, record its run ids, and classify its exit."""
     _relay(result)
     events = _events(result)
-    run_ids = sorted({e["run_id"] for e in events if e.get("event") == "run_started" and "run_id" in e})
+    run_ids = sorted(
+        {e["run_id"] for e in events if e.get("event") == "run_started" and "run_id" in e}
+    )
     _github_output({"run_ids": ",".join(map(str, run_ids))})
     if result.returncode == 0:
         return 0
@@ -173,7 +176,8 @@ def _http(method: str, url: str, headers: dict[str, str] | None = None) -> tuple
     request = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            return response.status, dict(response.headers), response.read().decode("utf-8", "replace")
+            body = response.read().decode("utf-8", "replace")
+            return response.status, dict(response.headers), body
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers or {}), exc.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError) as exc:
@@ -402,7 +406,10 @@ def cmd_clean_day_flags(args: argparse.Namespace) -> int:
     for f in flags:
         if (f["date"].isoformat(), f["store_id"]) in clean:
             by_rule[f["rule_id"]] = by_rule.get(f["rule_id"], 0) + 1
-    print(json.dumps({"clean_store_days": len(clean), "flags_on_clean_days": dict(sorted(by_rule.items()))}))
+    print(json.dumps({
+        "clean_store_days": len(clean),
+        "flags_on_clean_days": dict(sorted(by_rule.items())),
+    }))
     return 0
 
 
@@ -452,7 +459,9 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
             raise JobError("the portal kept its cache: the API is serving its bundled fixtures, "
                            "not the database (409)")
         if status == 502:
-            raise JobError("the portal kept its cache: it could not read the API's /freshness (502)")
+            raise JobError(
+                "the portal kept its cache: it could not read the API's /freshness (502)"
+            )
         if not retry or attempt == len(delays):
             raise JobError(f"revalidation answered {status or body} ({reason})")
         wait = _retry_after(headers, delays[attempt]) if status == 503 else delays[attempt]
@@ -547,7 +556,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise JobError(f"the API serves source {fresh.get('source')!r} "
                        f"({fresh.get('reason')}), not the database")
     if fresh.get("data_through") != through:
-        raise JobError(f"the API reports data through {fresh.get('data_through')}, expected {through}")
+        raise JobError(
+            f"the API reports data through {fresh.get('data_through')}, expected {through}"
+        )
     if args.run_id is not None and last_run.get("run_id") != args.run_id:
         raise JobError(f"the API's last run is {last_run.get('run_id')}, expected {args.run_id}")
     if last_run.get("status") != "succeeded":

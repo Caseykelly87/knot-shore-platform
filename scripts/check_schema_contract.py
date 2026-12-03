@@ -147,8 +147,10 @@ def _executed_sql(path: Path) -> list[str]:
                 ):
                     sql = _render(call.args[0], names) if call.args else None
                     if sql is None:
-                        raise ValueError(f"{path.name}: op.execute argument "
-                                         f"{ast.unparse(call.args[0])} is not a string this check can read")
+                        raise ValueError(
+                            f"{path.name}: op.execute argument "
+                            f"{ast.unparse(call.args[0])} is not a string this check can read"
+                        )
                     statements.append(sql)
                 elif (
                     isinstance(call, ast.Call)
@@ -157,7 +159,9 @@ def _executed_sql(path: Path) -> list[str]:
                     and call.func.value.id == "op"
                     and call.func.attr != "execute"
                 ):
-                    raise ValueError(f"{path.name}: op.{call.func.attr}() is not understood by this check")
+                    raise ValueError(
+                        f"{path.name}: op.{call.func.attr}() is not understood by this check"
+                    )
 
     visit(upgrade.body, {})
     return statements
@@ -218,7 +222,9 @@ def etl_tables() -> dict[str, Table]:
                 col_name, _, rest = part.partition(" ")
                 kind = TYPE_AT_START.match(rest)
                 if not kind:
-                    raise ValueError(f"{path.name}: {name}.{col_name}: type not understood: {rest[:40]}")
+                    raise ValueError(
+                        f"{path.name}: {name}.{col_name}: type not understood: {rest[:40]}"
+                    )
                 is_pk = "PRIMARY KEY" in rest.upper()
                 if is_pk:
                     primary.add(col_name.lower())
@@ -346,7 +352,9 @@ def compare(api: Table, etl: dict[str, Table]) -> list[str]:
             return [f"{api.name} ({api.source}): no dbt model warehouse/models/marts/{bare}.sql"]
         for column in api.columns:
             if column.name not in columns:
-                problems.append(f"{api.name}.{column.name} ({api.source}): not in the dbt model's output")
+                problems.append(
+                    f"{api.name}.{column.name} ({api.source}): not in the dbt model's output"
+                )
         return problems
     target = etl.get(api.name)
     if target is None:
