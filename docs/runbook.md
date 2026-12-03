@@ -211,9 +211,17 @@ the simulator and a new pin.
 ## Re-enable a paused schedule
 
 GitHub disables a public repository's scheduled workflows after 60 days
-without repository activity. To turn it back on: Actions, daily-pipeline,
-Enable workflow (or `gh workflow enable daily-pipeline.yml`). Then run
-the workflow once with no dates; it loads every day missed while the
+without repository activity, and the daily job's own runs do not count
+as activity: it commits nothing. Nothing in this repository alerts when
+that happens. The signs are that the Actions tab shows daily-pipeline
+as disabled and no new runs, the API's `/freshness` shows `stale: true`
+once the data is more than two days old, and the portal's freshness
+line says the data is stale.
+
+To keep it running, push a commit or merge a pull request at least
+once every 60 days. To turn it back on: Actions, daily-pipeline, Enable
+workflow (or `gh workflow enable daily-pipeline.yml`). Then run the
+workflow once with no dates; it loads every day missed while the
 schedule was off.
 
 ## Restore from Neon history

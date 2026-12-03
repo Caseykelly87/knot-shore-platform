@@ -19,3 +19,7 @@ In this repository the `warehouse` compose service runs `python run_dbt.py build
 - The API does not depend on the marts: it uses `marts.department_summary` only when its last date equals the landing tables' last date and computes the same figures with SQL otherwise. A failed dbt build therefore fails the daily job but leaves the API correct.
 - dbt's pins conflict with the ETL's, so dbt keeps its own environment: its own image in compose and its own virtual environment in the workflow.
 - dbt drops and recreates the mart tables on every build, so a one-off grant to the API's read-only role would be lost. With `KS_READ_ROLE` set, the build grants that role SELECT on every mart and USAGE on the schema each time. The workflow sets it from a variable; compose sets it to `ks_reader`, a local stand-in, and the acceptance run reads a mart as that role. The landing tables and the run log are granted once at setup, because dbt does not touch them.
+
+## Status notes
+
+- In compose, `ks_reader` is a login role and the api connects as it, with the grants the runbook lists for the production role (`docker/read-role-grants.sql`). The acceptance run reads the mart logged in as that role and checks that `/summary/departments` still answers from the database after the build. The API's answer does not say whether the mart or the landing tables produced it, so the run cannot prove that the mart itself was read.
