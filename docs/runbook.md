@@ -124,15 +124,43 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
 | Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200, or does not say `data-source="database"` and the new date after three tries | fix the cause and run the workflow with no dates; a page that came back from fixtures is rebuilt within 300 seconds, or at once by the next revalidation |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
+| Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it | see "The macro refresh" below; nothing else needs fixing |
 
 A run that finds another load holding the ETL's run lock (a manual
 command on a laptop, for example) is not a failure: the load step warns
 "another grocery load is running", nothing is loaded, the later steps
 are skipped and the job ends green. The next run picks up the dates.
 
-A macro refresh failure is a warning, not a failure: the run row says
-`macro_status: failed`. Check `FRED_API_KEY` and `BLS_API_KEY` and the
-two services' status pages; the next run tries again.
+### The macro refresh
+
+After the grocery load, the load step refreshes the macro series from
+three sources: FRED (`FRED_API_KEY`), BLS (`BLS_API_KEY`) and the USDA
+ERS Food Price Outlook (no key; a CSV the ETL finds on the ERS page).
+A source that fails does not stop the others, and the grocery load is
+not affected. The run row says `macro_status: failed`, the "Read the
+run's outcome" step adds a warning, and the API's `/health` shows the
+refresh under `macro_pipeline.last_refresh`. The load step's log has one
+error line per failing source, `<source> failed for <label>: <error>`:
+`FRED failed for <series>`, `BLS failed for batch` or `ERS failed for
+price outlook`.
+
+- FRED or BLS: an HTTP error or a refused key. Check the key and the
+  service's status page.
+- ERS: the page or the CSV moved (`ERS CSV URL returned 404`), the CSV
+  changed layout (the error lists the columns it found), or it parsed
+  but matched none of the categories the ETL maps (`ERS price outlook
+  parsed to zero rows`). ERS renames its files when it publishes; the
+  fix is in the ETL's `src/extract.py` or its category map, then a new
+  ETL pin here.
+
+One or two failed refreshes in a row stay a warning, since the next run
+tries again. When the last 3 runs that tried the refresh all failed
+(runs that skipped it do not count), the "Check the macro refresh"
+step, which runs after the portal's pages are refreshed, fails the job
+with the run ids. The grocery data stays loaded, the pages stay
+refreshed, and the run rows are not marked failed. The count is
+`MACRO_FAILURES_TO_FAIL` in `scripts/daily_job.py`. After the fix, the
+next run whose refresh succeeds ends the streak.
 
 After fixing the cause, run the workflow with no dates. A new run row
 that succeeds replaces the failed one as the last run.

@@ -29,16 +29,18 @@ Commands::
                                                  render and check each page in PAGES_TO_WARM
     verify --api-url URL --portal-url URL --through D [--run-id N]
                                                  check the API and every page in PAGES_TO_WARM
+    macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
+                                                 refresh failures in a row
     mark-failed --run-ids IDS --reason TEXT      leave this job's runs failed
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
 run lock (nothing was loaded; not a failure of this run).
 
-``plan``, ``load``, ``replace``, ``status``, ``revalidate`` and
-``mark-failed`` also write their results as ``key=value`` lines to
-``$GITHUB_OUTPUT`` when it is set. No command prints the database URL,
-any part of it or the revalidation secret; database errors are reported
-by exception type only.
+``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
+``macro-check`` and ``mark-failed`` also write their results as
+``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
+prints the database URL, any part of it or the revalidation secret;
+database errors are reported by exception type only.
 """
 
 from __future__ import annotations
@@ -600,6 +602,62 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+# The macro refresh (FRED, BLS and USDA ERS) runs after the grocery load
+# and may fail without failing it: the grocery data and the pages do not
+# depend on it. This many failures in a row, counting only runs that
+# tried the refresh, end the job failed so that someone looks.
+MACRO_FAILURES_TO_FAIL = 3
+
+
+def macro_failure(rows: list[dict[str, object]]) -> str | None:
+    """Given run rows (``run_id``, ``macro_status``), most recent first,
+    the error to fail the job with when the last MACRO_FAILURES_TO_FAIL
+    runs that tried the macro refresh all failed; None otherwise. Rows
+    whose refresh was skipped or not recorded are ignored."""
+    tried = [r for r in rows if r.get("macro_status") not in (None, "skipped")]
+    recent = tried[:MACRO_FAILURES_TO_FAIL]
+    if len(recent) < MACRO_FAILURES_TO_FAIL or any(
+        r["macro_status"] != "failed" for r in recent
+    ):
+        return None
+    ids = ", ".join(str(r["run_id"]) for r in recent)
+    return (
+        f"the macro refresh failed in each of the last {MACRO_FAILURES_TO_FAIL} runs that "
+        f"tried it (runs {ids}). The grocery data is loaded and the portal's pages are "
+        "refreshed; the macro series are going stale. The load step's log shows which "
+        "source failed (docs/runbook.md, When a run fails)."
+    )
+
+
+def cmd_macro_check(_: argparse.Namespace) -> int:
+    """Fail when the macro refresh has failed MACRO_FAILURES_TO_FAIL times
+    in a row; report a shorter run of failures and carry on."""
+    rows = _query(
+        "SELECT run_id, macro_status FROM ops.pipeline_runs "
+        "WHERE macro_status IS NOT NULL AND macro_status <> 'skipped' "
+        "ORDER BY run_id DESC LIMIT :n",
+        {"n": MACRO_FAILURES_TO_FAIL},
+    )
+    rows = [dict(r) for r in rows]
+    message = macro_failure(rows)
+    streak = 0
+    for row in rows:
+        if row["macro_status"] != "failed":
+            break
+        streak += 1
+    _github_output({"macro_failures_in_a_row": streak})
+    if message:
+        raise JobError(message)
+    if not rows:
+        print("macro-check: no run has tried the macro refresh yet")
+    elif streak:
+        print(f"macro-check: {streak} failure{'s' if streak > 1 else ''} in a row; "
+              f"the job fails at {MACRO_FAILURES_TO_FAIL}")
+    else:
+        print(f"macro-check: the last macro refresh succeeded (run {rows[0]['run_id']})")
+    return 0
+
+
 def cmd_mark_failed(args: argparse.Namespace) -> int:
     """Leave the runs this job wrote as failed, or record one failed run
     if the job failed before it started any."""
@@ -662,6 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--portal-url", required=True)
     verify.add_argument("--through", type=_iso, required=True)
     verify.add_argument("--run-id", type=int)
+    sub.add_parser("macro-check")
     mark = sub.add_parser("mark-failed")
     mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)
@@ -672,7 +731,7 @@ COMMANDS = {
     "migrate": cmd_migrate, "plan": cmd_plan, "generate": cmd_generate, "load": cmd_load,
     "replace": cmd_replace, "status": cmd_status, "counts": cmd_counts,
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
-    "verify": cmd_verify, "mark-failed": cmd_mark_failed,
+    "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
 }
 
 

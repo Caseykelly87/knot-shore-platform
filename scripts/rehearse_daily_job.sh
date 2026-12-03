@@ -52,3 +52,7 @@ job warm --api-url "$API_BASE_URL"
 job revalidate --portal-url "$PORTAL_URL" --through "$THROUGH"
 job verify --api-url "$API_BASE_URL" --portal-url "$PORTAL_URL" --through "$THROUGH"
 echo "rehearsal status: $(job status)"
+# The rehearsal loads without the macro refresh, so this reads the run
+# log and finds no refresh to judge; it proves the query runs.
+macro=$(job macro-check)
+echo "rehearsal macro check: $macro"
