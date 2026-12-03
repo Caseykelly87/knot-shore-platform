@@ -419,26 +419,66 @@ def cmd_warm(args: argparse.Namespace) -> int:
     return 0
 
 
+# Statuses worth waiting out: no answer (0), and the gateway errors a
+# cold API causes. The portal's revalidate route answers 502 when it
+# cannot read the API's /freshness in time, and a front end can answer
+# 504 while the API is starting.
+TRANSIENT_STATUSES = frozenset({0, 502, 504})
+
+
+def _reason(body: str) -> str:
+    """The ``reason`` (or ``detail``) of a JSON answer, else its first 80
+    characters."""
+    try:
+        payload = json.loads(body) if body.startswith("{") else {}
+    except ValueError:
+        payload = {}
+    return str(payload.get("reason") or payload.get("detail") or body[:80])
+
+
+def revalidate_decision(status: int, reason: str) -> tuple[bool, str]:
+    """For an answer other than 200 from the portal's revalidate route:
+    whether to try again after the next wait, and the error to report if
+    not, or once the waits are used up."""
+    if status in TRANSIENT_STATUSES:
+        if status == 502:
+            return True, "the portal kept its cache: it could not read the API's /freshness (502)"
+        if status == 504:
+            return True, "the portal's revalidate route timed out (504)"
+        return True, f"the portal did not answer ({reason})"
+    if status == 409 and reason == "run_in_progress":
+        return True, "a pipeline run is still in progress (409 run_in_progress)"
+    if status == 503:
+        return False, f"the portal's revalidation is disabled (503: {reason})"
+    if status == 401:
+        return False, ("the portal refused the token (401): REVALIDATE_SECRET differs "
+                       "between the job and the portal")
+    if status == 409 and reason == "upstream_serving_fixtures":
+        return False, ("the portal kept its cache: the API is serving its bundled fixtures, "
+                       "not the database (409)")
+    return False, f"revalidation answered {status} ({reason})"
+
+
 def cmd_revalidate(args: argparse.Namespace) -> int:
     """POST /api/revalidate with the secret as a bearer token, then render
     and check every page in PAGES_TO_WARM. The route only clears the
-    portal's cache; it renders nothing. 409 run_in_progress is retried with
-    backoff; 409 upstream_serving_fixtures and 502 mean the API is not
-    serving its database and the portal kept its cache; 401 and 503 mean
-    the token or the portal's setting is wrong. All of those fail the step."""
+    portal's cache; it renders nothing. revalidate_decision says which
+    answers are waited out with the backoff (no answer, 502, 504, 409
+    run_in_progress) and which fail at once (401 and 503: the token or the
+    portal's setting is wrong; 409 upstream_serving_fixtures: the API is
+    not on its database)."""
     secret = os.environ.get("REVALIDATE_SECRET")
     if not secret:
         raise JobError("REVALIDATE_SECRET is not set")
     url = args.portal_url.rstrip("/") + "/api/revalidate"
     delays = _delays()
     for attempt in range(len(delays) + 1):
-        status, headers, body = _http("POST", url, {"Authorization": f"Bearer {secret}"})
-        try:
-            payload = json.loads(body) if body.startswith("{") else {}
-        except ValueError:
-            payload = {}
-        reason = payload.get("reason") or payload.get("detail") or body[:80]
+        status, _, body = _http("POST", url, {"Authorization": f"Bearer {secret}"})
         if status == 200:
+            try:
+                payload = json.loads(body)
+            except ValueError:
+                raise JobError("the portal's answer is not JSON") from None
             through = payload.get("data_through")
             print(f"revalidate: the portal cleared its cached pages (data through {through})")
             _github_output({"portal_data_through": through})
@@ -449,24 +489,11 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
                 raise JobError("the portal's answer has no data_through")
             check_pages(args.portal_url, through)
             return 0
-        retry = (status == 409 and reason == "run_in_progress") or status == 0
-        if status == 503:
-            raise JobError(f"the portal's revalidation is disabled (503: {reason})")
-        if status == 401:
-            raise JobError("the portal refused the token (401): REVALIDATE_SECRET differs "
-                           "between the job and the portal")
-        if status == 409 and reason == "upstream_serving_fixtures":
-            raise JobError("the portal kept its cache: the API is serving its bundled fixtures, "
-                           "not the database (409)")
-        if status == 502:
-            raise JobError(
-                "the portal kept its cache: it could not read the API's /freshness (502)"
-            )
+        retry, message = revalidate_decision(status, _reason(body))
         if not retry or attempt == len(delays):
-            raise JobError(f"revalidation answered {status or body} ({reason})")
-        wait = _retry_after(headers, delays[attempt]) if status == 503 else delays[attempt]
-        print(f"revalidate: {status or body} {reason}, trying again in {wait:g} s", flush=True)
-        time.sleep(wait)
+            raise JobError(message)
+        print(f"revalidate: {message}, trying again in {delays[attempt]:g} s", flush=True)
+        time.sleep(delays[attempt])
     raise JobError("revalidation did not succeed")
 
 
@@ -519,11 +546,13 @@ def _page_freshness(portal_url: str, path: str) -> tuple[int, dict[str, str]]:
 
 def check_pages(portal_url: str, through: str) -> None:
     """GET every page in PAGES_TO_WARM; each must answer 200 and say it was
-    built from the database through ``through``. A page that does not is
-    requested again after a short wait, then the step fails."""
-    delays = _delays()[:PAGE_ATTEMPTS - 1]
+    built from the database through ``through``. No answer, 502 or 504 is
+    waited out with the job's backoff; any other problem gets
+    PAGE_ATTEMPTS tries in all, then the step fails."""
+    delays = _delays()
     problems: list[str] = []
     for path in PAGES_TO_WARM:
+        tries = 0
         for attempt in range(len(delays) + 1):
             status, attrs = _page_freshness(portal_url, path)
             ok = (status == 200 and attrs.get("data-source") == "database"
@@ -531,6 +560,8 @@ def check_pages(portal_url: str, through: str) -> None:
             if ok:
                 print(f"page {path}: database through {through}")
                 break
+            if status not in TRANSIENT_STATUSES:
+                tries += 1
             if status != 200:
                 found = f"status {status or 'no answer'}"
             elif attrs:
@@ -538,11 +569,11 @@ def check_pages(portal_url: str, through: str) -> None:
                          f"data-through={attrs.get('data-through')!r}")
             else:
                 found = "no element with data-source"
-            if attempt == len(delays):
+            if attempt == len(delays) or tries == PAGE_ATTEMPTS:
                 problems.append(f"{path} ({found})")
-            else:
-                print(f"page {path}: {found}, trying again in {delays[attempt]:g} s", flush=True)
-                time.sleep(delays[attempt])
+                break
+            print(f"page {path}: {found}, trying again in {delays[attempt]:g} s", flush=True)
+            time.sleep(delays[attempt])
     if problems:
         raise JobError(f"portal pages not built from the database through {through}: "
                        + "; ".join(problems))
