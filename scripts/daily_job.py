@@ -467,11 +467,37 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
 FRESHNESS_ATTRS = re.compile(r'<[^>]*\sdata-source="[^"]*"[^>]*>')
 
 # The portal's prerendered data pages, as listed in PAGES_TO_WARM in the
-# portal's lib/warm-pages.ts. The revalidate route only clears the cache;
-# the caller renders these pages and checks what they were built from.
-# scripts/check_platform_readme.py fails if this copy and the pinned
-# portal's list differ.
-PAGES_TO_WARM = ("/", "/stores", "/departments", "/exceptions", "/about/detection-quality")
+# portal's lib/warm-pages.ts: the five index and insight pages, then every
+# store and department drilldown. The revalidate route only clears the
+# cache; the caller renders these pages and checks what they were built
+# from. The scheduled workflow checks out only the sim and the ETL, so the
+# list is copied here, as literal strings; scripts/check_platform_readme.py
+# fails if this copy and the pinned portal's list differ.
+PAGES_TO_WARM = (
+    "/",
+    "/stores",
+    "/departments",
+    "/exceptions",
+    "/about/detection-quality",
+    "/stores/1",
+    "/stores/2",
+    "/stores/3",
+    "/stores/4",
+    "/stores/5",
+    "/stores/6",
+    "/stores/7",
+    "/stores/8",
+    "/departments/1",
+    "/departments/2",
+    "/departments/3",
+    "/departments/4",
+    "/departments/5",
+    "/departments/6",
+    "/departments/7",
+    "/departments/8",
+    "/departments/9",
+    "/departments/10",
+)
 PAGE_ATTEMPTS = 3
 
 
