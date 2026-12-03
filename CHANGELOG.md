@@ -25,7 +25,9 @@ pins are part of this repository, so a pin change is listed as a change.
 - `ks_reader`, a local stand-in for the API's read-only role created on
   Postgres's first start; the warehouse builds with `KS_READ_ROLE` so dbt
   grants it the marts.
-- The `daily-pipeline` workflow: a daily schedule and a manual run with
+- The `daily-pipeline` workflow: a schedule that fires at 11:23 and 15:47
+  UTC (GitHub can drop a scheduled run; the job fills every missing date,
+  so the second firing is safe) and a manual run with
   optional dates, inert until `LIVE_PIPELINE_ENABLED` is `true`.
 - `scripts/check_db_matches_canonical.py`, which compares the frozen window
   in Postgres with the canonical files.

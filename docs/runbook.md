@@ -99,7 +99,8 @@ the last one. Later dates are not re-detected.
 
 - **Missing dates up to yesterday:** run the workflow with no dates. It
   loads every date after the last loaded one; this is also what each
-  scheduled run does, so a missed day is caught up by the next run.
+  scheduled run does (twice a day), so a missed day is caught up by the
+  next run.
 - **A range already loaded:** run the workflow with `start` and `end`.
   It re-loads the range in one transaction, as above.
 
@@ -131,6 +132,23 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200, or does not say `data-source="database"` and the new date after three tries | fix the cause and run the workflow with no dates; a page that came back from fixtures is rebuilt within 300 seconds, or at once by the next revalidation |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
 | Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it | see "The macro refresh" below; nothing else needs fixing |
+
+### No scheduled run appears
+
+The job is scheduled twice a day, at 11:23 and 15:47 UTC (05:23 and
+09:47 in Chicago in winter), because GitHub starts scheduled workflows
+on a best-effort basis and can start one late or drop it. A second run
+after a successful first one finds no dates to load, refreshes the
+pages and ends in under two minutes. If no run appears at the expected
+time:
+
+1. Check the Actions tab for the later firing, and allow for a delay of
+   up to an hour or so.
+2. If it is still missing, run the workflow by hand with no dates
+   (Actions, daily-pipeline, Run workflow). The data is filled from the
+   last loaded date through yesterday, so nothing is lost by waiting.
+3. If no scheduled run has appeared for days, see "Re-enable a paused
+   schedule" below.
 
 A run that finds another load holding the ETL's run lock (a manual
 command on a laptop, for example) is not a failure: the load step warns

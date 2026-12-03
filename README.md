@@ -348,7 +348,11 @@ on Cloud Run and asks the portal on Vercel to revalidate its cached
 pages. It runs only while the repository variable
 `LIVE_PIPELINE_ENABLED` is `true`. It has been in operation since
 2026-12-02; its first run loaded 2026-01-01 through 2026-12-01 (335
-dates) in about five minutes.
+dates) in about five minutes. It is scheduled twice a day, at 11:23 and
+15:47 UTC. GitHub starts scheduled runs on a best-effort basis and can
+drop one; because the job fills every missing date, the second run does
+the day's load if the first did not fire, and otherwise finds nothing to
+load and only refreshes the pages.
 
 - One transform path: the database load runs the same ingest,
   validation and detection code that writes the canonical files.
@@ -422,7 +426,7 @@ contracts moves the pins together.
 | `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and marts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
 | `readme-guard` | This README's rule names, counts, window and about links, the compose and Dockerfile windows, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
 | `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database) | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
-| `daily-pipeline` | Not a check: the live system's daily load at 11:23 UTC, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
+| `daily-pipeline` | Not a check: the live system's daily load, scheduled at 11:23 and 15:47 UTC, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`.
