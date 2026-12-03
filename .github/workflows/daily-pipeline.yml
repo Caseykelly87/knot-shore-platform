@@ -4,13 +4,13 @@ name: daily-pipeline
 # repository's submodules against the production database: migrate,
 # work out which business dates are missing, generate them with the sim,
 # load them (the macro refresh runs after the grocery load and may fail
-# without failing the job), rebuild the dbt marts, then wake the API,
+# without failing the load), rebuild the dbt marts, then wake the API,
 # ask the portal to clear its cached pages, render each page the portal
 # lists to warm, and check that the API and every one of those pages show
-# the new data-through date. Each step
-# is a command of scripts/daily_job.py, which the compose stack's daily
-# service also runs. docs/runbook.md covers setup and what to do when a
-# run fails.
+# the new data-through date. Last, the job fails if the macro refresh has
+# failed in each of the last 3 runs that tried it. Each step is a command
+# of scripts/daily_job.py, which the compose stack's daily service also
+# runs. docs/runbook.md covers setup and what to do when a run fails.
 #
 # Inert until configured: the job runs only when the repository variable
 # LIVE_PIPELINE_ENABLED is 'true', so a merge before setup produces a
@@ -226,14 +226,15 @@ jobs:
 
       # The run row is final by now. The portal checks the API's
       # /freshness before it clears its cache, and renders nothing itself:
-      # 409 run_in_progress is retried with backoff; 409
-      # upstream_serving_fixtures and 502 mean the API is not on its
+      # no answer, 502 (the portal could not read /freshness, as when the
+      # API is cold), 504 and 409 run_in_progress are retried with
+      # backoff; 409 upstream_serving_fixtures means the API is not on its
       # database and the cached pages are kept; 401 and 503 mean the token
-      # or the portal's settings are wrong. Any of those fails the job.
-      # After a 200 the step requests each page in the portal's
+      # or the portal's settings are wrong. Those fail the job at once.
+      # After a 200 the step requests each of the 23 pages in the portal's
       # PAGES_TO_WARM (copied in daily_job.py, guarded by the README
-      # guard) and fails unless every one says data-source="database" and
-      # the new date.
+      # guard), the drilldowns included, and fails unless every one says
+      # data-source="database" and the new date.
       - name: Revalidate the portal and warm its pages
         if: steps.load.outputs.busy != 'true'
         shell: bash
@@ -259,15 +260,30 @@ jobs:
           "$ETL_PY" scripts/daily_job.py verify --api-url "$API_BASE_URL" --portal-url "$PORTAL_URL" \
             --through "$THROUGH" --run-id "$JOB_RUN_ID"
 
+      # Runs after the pages are refreshed, so a failure here leaves the
+      # grocery data loaded and the portal current. One or two macro
+      # refresh failures in a row are the warning above; when the last 3
+      # runs that tried the refresh all failed, this fails the job.
+      - name: Check the macro refresh
+        id: macro
+        if: steps.load.outputs.busy != 'true'
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py macro-check
+
       # Leaves the run rows this job's load wrote as failed (the ETL
       # closes a row it was writing itself; this covers a later step
       # failing after a successful load), or records one failed row if
       # the job failed before loading, so /freshness and
       # ops.pipeline_runs show the failure. Skipped if the ETL environment
-      # was never installed (nothing touched the database then).
+      # was never installed (nothing touched the database then), and when
+      # only the macro check failed: the grocery load succeeded, so its
+      # run rows stay as they are.
       - name: Record the failure in ops.pipeline_runs
         id: failed
-        if: failure() || cancelled()
+        if: (failure() || cancelled()) && steps.macro.outcome != 'failure'
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
@@ -293,6 +309,7 @@ jobs:
           RUN_ID: ${{ steps.status.outputs.run_id }}
           RUN_STATUS: ${{ steps.status.outputs.run_status }}
           MACRO: ${{ steps.status.outputs.macro_status }}
+          MACRO_STREAK: ${{ steps.macro.outputs.macro_failures_in_a_row }}
           ROWS_STORE: ${{ steps.status.outputs.rows_store }}
           ROWS_DEPARTMENT: ${{ steps.status.outputs.rows_department }}
           ROWS_FLAGS: ${{ steps.status.outputs.rows_flags }}
@@ -307,7 +324,7 @@ jobs:
             echo "| Plan | ${MODE:-not reached} ${START:+$START to $END} (${DAYS:-?} dates) |"
             echo "| Run | ${RUN_ID:-none} ${RUN_STATUS:+($RUN_STATUS)} |"
             echo "| Rows written | store ${ROWS_STORE:-0}, department ${ROWS_DEPARTMENT:-0}, flags ${ROWS_FLAGS:-0} |"
-            echo "| Macro refresh | ${MACRO:-not reached} |"
+            echo "| Macro refresh | ${MACRO:-not reached}${MACRO_STREAK:+ (failures in a row: $MACRO_STREAK)} |"
             echo "| Data through | ${THROUGH:-unknown} |"
             if [ "$BUSY" = true ]; then
               echo "| Skipped | another grocery load held the run lock; nothing was loaded |"
