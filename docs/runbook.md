@@ -45,10 +45,16 @@ environment variable is not visible to the job's `if`.
 3. **The API's read-only role.** As the owner, grant it `USAGE` on the
    schemas `grocery`, `ops`, `raw` and `public_analytics` and `SELECT` on
    their tables, once: the migrations create them and nothing recreates
-   them. The marts are different: dbt drops and recreates them on every
-   build, so they are granted by the build itself when `KS_READ_ROLE`
-   names the role (step 6). The API's `docs/deploy.md` lists every role
-   and setting the API needs, including the role's `statement_timeout`.
+   them. Also alter the owner's default privileges in those schemas to
+   grant `SELECT` on tables, so a table a later migration adds is
+   readable too. `docker/read-role-grants.sql` holds these statements;
+   the compose stack runs them for its own read-only role, and its api
+   connects as that role, so the acceptance run fails if a grant is
+   missing. The marts are different: dbt drops and recreates them on
+   every build, so they are granted by the build itself when
+   `KS_READ_ROLE` names the role (step 6). The API's `docs/deploy.md`
+   lists every role and setting the API needs, including the role's
+   `statement_timeout`.
 4. **API.** Follow `docs/deploy.md` in the API repository. Its secret
    `DATABASE_URL` is the pooled URL of the read-only role. The API
    repository's default branch must be `main`, or its Deploy workflow is

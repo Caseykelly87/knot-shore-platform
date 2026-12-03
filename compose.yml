@@ -12,7 +12,10 @@
 #        v                          canonical files (seed-43 holdout
 #        v                          scored) to canonical, and loads
 #        v                          2024-01-01..2025-12-31 into Postgres
-#   api                 (service)   serves the database on :8000
+#   read-role-grants    (one-shot)  grants the API's read-only role what
+#        v                          production grants it
+#   api                 (service)   serves the database on :8000, as
+#        v                          the read-only role
 #        v
 #   portal              (service)   renders the dashboards on :3000
 #
@@ -30,8 +33,11 @@
 # can reach it; the revalidation token exists only so the daily rehearsal
 # and the acceptance script can call the portal's revalidate route. None
 # of them is used anywhere else or is a secret; the deployed system's
-# settings are named in docs/runbook.md.
+# settings are named in docs/runbook.md. knotshore owns the database and
+# runs the migrations, loads and dbt, as the owner role does in
+# production; the api connects as ks_reader, the read-only role.
 x-local-database-url: &local-database-url postgresql://knotshore:local-only-password@postgres:5432/knotshore
+x-local-reader-url: &local-reader-url postgresql://ks_reader:local-only-reader-password@postgres:5432/knotshore
 x-local-revalidate-secret: &local-revalidate-secret local-only-revalidate-secret
 
 name: knot-shore-platform
@@ -46,7 +52,8 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
       # Creates ks_reader, a local stand-in for the API's read-only role,
-      # on the first start of an empty volume.
+      # on the first start of an empty volume. Its grants come later, from
+      # read-role-grants, because the schemas do not exist yet.
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # TCP on 127.0.0.1, not the socket: during first start the image
@@ -100,6 +107,20 @@ services:
       sim-engine-holdout:
         condition: service_completed_successfully
 
+  # The production grants for the API's read-only role (docs/runbook.md,
+  # first-time setup, step 3), run as the owner once the ETL's migrations
+  # have created the schemas. The api starts only after this succeeds.
+  read-role-grants:
+    image: postgres:16
+    environment:
+      PGPASSWORD: local-only-password
+    volumes:
+      - ./docker/read-role-grants.sql:/read-role-grants.sql:ro
+    command: ["psql", "-h", "postgres", "-U", "knotshore", "-d", "knotshore", "-f", "/read-role-grants.sql"]
+    depends_on:
+      etl:
+        condition: service_completed_successfully
+
   # The daily job's steps (scripts/daily_job.py, as the scheduled
   # workflow runs them) for the three business dates after the frozen
   # window: a fresh sim folder, init, run --date, run-daily, a re-run of
@@ -143,21 +164,26 @@ services:
       daily:
         condition: service_completed_successfully
 
+  # Built from the API's own Dockerfile, the image Cloud Run runs. PORT
+  # is the port uvicorn binds (Cloud Run sets 8080; the image's default
+  # is 8000), WORKERS stays at its default of one.
   api:
     build:
       context: ./services/api
-      dockerfile: ../../docker/api.Dockerfile
     restart: unless-stopped
     ports:
       - "8000:8000"
     volumes:
       - canonical:/data/canonical:ro
     environment:
+      PORT: "8000"
       # Database mode: the grocery endpoints read the landing tables
       # because DATABASE_URL is set and they have rows, and /health
       # reports mode "database". The macro tables exist (the ETL's
-      # migrations create them) but stay empty here.
-      DATABASE_URL: *local-database-url
+      # migrations create them) but stay empty here. The URL is the
+      # read-only role's, as in production, so a missing grant fails the
+      # acceptance run instead of the live API.
+      DATABASE_URL: *local-reader-url
       # The detection report is always a file. The other four paths are
       # the fallback the api serves, with the canonical files this run
       # wrote, if the database stops answering.
@@ -169,10 +195,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      etl:
+      read-role-grants:
         condition: service_completed_successfully
     healthcheck:
-      # /health answers 503 only when no source can serve the grocery
+      # The image's own check, run more often so the stack starts
+      # sooner. /health answers 503 only when no source can serve the grocery
       # data, and urlopen raises on any non-2xx status.
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 5s
