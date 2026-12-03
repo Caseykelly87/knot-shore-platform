@@ -21,6 +21,11 @@ on:
     # the business day ends. GitHub may start a scheduled run late, and
     # the minute is off the hour because the hour is the busiest.
     - cron: "23 11 * * *"
+    # Scheduled runs are best effort: GitHub can drop one. The job fills
+    # every missing date, so a second firing is safe. If the first run
+    # loaded the day, this one finds nothing to load and only refreshes
+    # the pages; if the first was dropped, this one loads the day.
+    - cron: "47 15 * * *"
   workflow_dispatch:
     inputs:
       start:
