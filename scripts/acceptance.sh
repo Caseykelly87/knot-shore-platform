@@ -12,9 +12,9 @@
 #     endpoint;
 #   - the portal: the same values through its proxy, no fixture
 #     fallback, its revalidate route (401 without the token, 200 with
-#     it), each page it lists to warm built from the database through the
-#     rehearsal's last date and then served from cache, and the status of
-#     each page;
+#     it), each page it lists to warm (the drilldowns included) built
+#     from the database through the rehearsal's last date and then served
+#     from cache, and the status of the other pages;
 #   - the warehouse: dbt build on Postgres exited 0, built the marts over
 #     the rehearsal's last date and granted them to the read role, which
 #     the API's login can then read, and the API still answers
@@ -231,9 +231,10 @@ not_fallback "portal /api/anomalies" "$PORTAL/api/anomalies?limit=1&end_date=$WI
 not_fallback "portal /api/store-metrics" "$PORTAL/api/store-metrics?limit=1&end_date=$WINDOW_END"
 # The revalidate route clears the cached data pages and renders nothing;
 # the caller then requests each page the pinned portal lists in
-# PAGES_TO_WARM (lib/warm-pages.ts; scripts/daily_job.py keeps a copy that
-# the README guard holds equal). The rehearsal has already done this once; doing it again
-# must give the same result.
+# PAGES_TO_WARM (lib/warm-pages.ts: the index pages and every drilldown;
+# scripts/daily_job.py keeps a copy that the README guard holds equal).
+# The rehearsal has already done this once; doing it again must give the
+# same result.
 code=$(curl -sS --max-time 60 -o /dev/null -w '%{http_code}' -X POST "$PORTAL/api/revalidate") || fail "portal revalidate: no response"
 [ "$code" = 401 ] || fail "portal revalidate without a token: status $code, expected 401"
 echo "  ok  portal revalidate without a token answers 401"
@@ -248,6 +249,12 @@ got=$(printf '%s' "$body" | field data_through) || fail "portal revalidate: no d
 echo "  ok  portal revalidate with the token answers 200, data through $got"
 PAGES=$(sed -n '/PAGES_TO_WARM/,/]/p' services/portal/lib/warm-pages.ts | grep -o '"/[^"]*"' | tr -d '"')
 [ -n "$PAGES" ] || fail "portal: no PAGES_TO_WARM list in services/portal/lib/warm-pages.ts"
+# The drilldowns are prerendered too, so each one must show the database
+# and the rehearsal's date like the index pages, not only answer 200.
+for want in /stores/1 /departments/1; do
+  printf '%s\n' $PAGES | grep -qx "$want" || fail "portal: PAGES_TO_WARM does not list $want, so its freshness would not be checked"
+done
+echo "  ok  portal lists $(printf '%s\n' $PAGES | wc -l | tr -d ' ') pages to warm, the drilldowns included"
 for path in $PAGES; do
   html=$(curl -fsS --max-time 60 "$PORTAL$path") || fail "portal $path did not answer 200 after the revalidation"
   # The data-freshness line on most pages, the evaluation-window note on
@@ -272,11 +279,9 @@ home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did 
 case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it was built or started in offline mode" ;; esac
 case $home in *"Live Mode"*) ;; *) fail "portal / does not contain Live Mode" ;; esac
 echo "  ok  portal / says Live Mode"
-page /stores/1 200
 page /stores/99 404
 page /stores/1abc 404
 page /departments 200
-page /departments/1 200
 page /exceptions 200
 page /about/detection-quality 200
 
