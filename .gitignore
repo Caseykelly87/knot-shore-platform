@@ -7,3 +7,10 @@ CLAUDE*.md
 .env.*
 !.env.example
 !.env.*.example
+
+# Python bytecode and tool caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

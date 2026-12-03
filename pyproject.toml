@@ -1,0 +1,32 @@
+# Tool settings for the platform's Python scripts (scripts/) and their
+# unit tests (tests/). The scripts are not a package: each runs as a file,
+# daily_job.py with the ETL's interpreter and the checks with the standard
+# library, so this file holds settings only. The versions CI installs are
+# pinned in requirements-dev.txt.
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["scripts", "tests"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+no_implicit_optional = true
+
+# Installed only where the scripts that import them run (the ETL's
+# environment); the lint job installs the tools in requirements-dev.txt.
+[[tool.mypy.overrides]]
+module = ["pandas", "pandas.*", "sqlalchemy", "sqlalchemy.*", "src", "src.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+addopts = "-ra"

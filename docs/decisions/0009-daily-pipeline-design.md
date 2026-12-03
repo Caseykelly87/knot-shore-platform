@@ -25,3 +25,10 @@ The live portal shows one more simulated business day each day. The two-year win
 - The ETL takes a session lock for each load, so a second load started meanwhile exits at once; `daily_job.py` reports that as "another run is active" (exit 3) and the job loads nothing without failing. A load that dies closes its own row, or the next load closes it as abandoned.
 - Thresholds fitted on one period drift as the simulated economy moves; [0012](0012-dated-threshold-revision.md) records the revision from 2026-01-01 and how the drift was noticed.
 - The job's success depends on four services; each step names which one failed.
+
+## Status notes
+
+- The macro refresh covers FRED, BLS and the USDA ERS Food Price Outlook. A failure is still recorded and does not stop the load, but when the last 3 runs that tried the refresh all failed (`MACRO_FAILURES_TO_FAIL` in `scripts/daily_job.py`), a last step fails the job after the portal's pages are refreshed, without marking the run rows failed. The runbook covers what each source's failure looks like.
+- The revalidate call and each warmed page wait out no answer, 502 and 504 with the job's backoff, since a cold API makes the portal answer 502. A 503 (revalidation switched off) or 401 (wrong token) still fails at once.
+- The workflow is scheduled twice a day, at 11:23 and 15:47 UTC. GitHub starts scheduled workflows on a best-effort basis and can drop one. Gap-fill and the concurrency group make a second firing safe: after a successful first run it loads nothing and only refreshes the pages, and after a dropped one it loads the day. The macro refresh runs on every run, so the 3-run failure streak now spans a day and a half.
+- The pages the job warms include every store and department drilldown, 23 pages in all.

@@ -45,10 +45,16 @@ environment variable is not visible to the job's `if`.
 3. **The API's read-only role.** As the owner, grant it `USAGE` on the
    schemas `grocery`, `ops`, `raw` and `public_analytics` and `SELECT` on
    their tables, once: the migrations create them and nothing recreates
-   them. The marts are different: dbt drops and recreates them on every
-   build, so they are granted by the build itself when `KS_READ_ROLE`
-   names the role (step 6). The API's `docs/deploy.md` lists every role
-   and setting the API needs, including the role's `statement_timeout`.
+   them. Also alter the owner's default privileges in those schemas to
+   grant `SELECT` on tables, so a table a later migration adds is
+   readable too. `docker/read-role-grants.sql` holds these statements;
+   the compose stack runs them for its own read-only role, and its api
+   connects as that role, so the acceptance run fails if a grant is
+   missing. The marts are different: dbt drops and recreates them on
+   every build, so they are granted by the build itself when
+   `KS_READ_ROLE` names the role (step 6). The API's `docs/deploy.md`
+   lists every role and setting the API needs, including the role's
+   `statement_timeout`.
 4. **API.** Follow `docs/deploy.md` in the API repository. Its secret
    `DATABASE_URL` is the pooled URL of the read-only role. The API
    repository's default branch must be `main`, or its Deploy workflow is
@@ -93,7 +99,8 @@ the last one. Later dates are not re-detected.
 
 - **Missing dates up to yesterday:** run the workflow with no dates. It
   loads every date after the last loaded one; this is also what each
-  scheduled run does, so a missed day is caught up by the next run.
+  scheduled run does (twice a day), so a missed day is caught up by the
+  next run.
 - **A range already loaded:** run the workflow with `start` and `end`.
   It re-loads the range in one transaction, as above.
 
@@ -124,15 +131,60 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
 | Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200, or does not say `data-source="database"` and the new date after three tries | fix the cause and run the workflow with no dates; a page that came back from fixtures is rebuilt within 300 seconds, or at once by the next revalidation |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
+| Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it | see "The macro refresh" below; nothing else needs fixing |
+
+### No scheduled run appears
+
+The job is scheduled twice a day, at 11:23 and 15:47 UTC (05:23 and
+09:47 in Chicago in winter), because GitHub starts scheduled workflows
+on a best-effort basis and can start one late or drop it. A second run
+after a successful first one finds no dates to load, refreshes the
+pages and ends in under two minutes. If no run appears at the expected
+time:
+
+1. Check the Actions tab for the later firing, and allow for a delay of
+   up to an hour or so.
+2. If it is still missing, run the workflow by hand with no dates
+   (Actions, daily-pipeline, Run workflow). The data is filled from the
+   last loaded date through yesterday, so nothing is lost by waiting.
+3. If no scheduled run has appeared for days, see "Re-enable a paused
+   schedule" below.
 
 A run that finds another load holding the ETL's run lock (a manual
 command on a laptop, for example) is not a failure: the load step warns
 "another grocery load is running", nothing is loaded, the later steps
 are skipped and the job ends green. The next run picks up the dates.
 
-A macro refresh failure is a warning, not a failure: the run row says
-`macro_status: failed`. Check `FRED_API_KEY` and `BLS_API_KEY` and the
-two services' status pages; the next run tries again.
+### The macro refresh
+
+After the grocery load, the load step refreshes the macro series from
+three sources: FRED (`FRED_API_KEY`), BLS (`BLS_API_KEY`) and the USDA
+ERS Food Price Outlook (no key; a CSV the ETL finds on the ERS page).
+A source that fails does not stop the others, and the grocery load is
+not affected. The run row says `macro_status: failed`, the "Read the
+run's outcome" step adds a warning, and the API's `/health` shows the
+refresh under `macro_pipeline.last_refresh`. The load step's log has one
+error line per failing source, `<source> failed for <label>: <error>`:
+`FRED failed for <series>`, `BLS failed for batch` or `ERS failed for
+price outlook`.
+
+- FRED or BLS: an HTTP error or a refused key. Check the key and the
+  service's status page.
+- ERS: the page or the CSV moved (`ERS CSV URL returned 404`), the CSV
+  changed layout (the error lists the columns it found), or it parsed
+  but matched none of the categories the ETL maps (`ERS price outlook
+  parsed to zero rows`). ERS renames its files when it publishes; the
+  fix is in the ETL's `src/extract.py` or its category map, then a new
+  ETL pin here.
+
+One or two failed refreshes in a row stay a warning, since the next run
+tries again. When the last 3 runs that tried the refresh all failed
+(runs that skipped it do not count), the "Check the macro refresh"
+step, which runs after the portal's pages are refreshed, fails the job
+with the run ids. The grocery data stays loaded, the pages stay
+refreshed, and the run rows are not marked failed. The count is
+`MACRO_FAILURES_TO_FAIL` in `scripts/daily_job.py`. After the fix, the
+next run whose refresh succeeds ends the streak.
 
 After fixing the cause, run the workflow with no dates. A new run row
 that succeeds replaces the failed one as the last run.
@@ -177,9 +229,17 @@ the simulator and a new pin.
 ## Re-enable a paused schedule
 
 GitHub disables a public repository's scheduled workflows after 60 days
-without repository activity. To turn it back on: Actions, daily-pipeline,
-Enable workflow (or `gh workflow enable daily-pipeline.yml`). Then run
-the workflow once with no dates; it loads every day missed while the
+without repository activity, and the daily job's own runs do not count
+as activity: it commits nothing. Nothing in this repository alerts when
+that happens. The signs are that the Actions tab shows daily-pipeline
+as disabled and no new runs, the API's `/freshness` shows `stale: true`
+once the data is more than two days old, and the portal's freshness
+line says the data is stale.
+
+To keep it running, push a commit or merge a pull request at least
+once every 60 days. To turn it back on: Actions, daily-pipeline, Enable
+workflow (or `gh workflow enable daily-pipeline.yml`). Then run the
+workflow once with no dates; it loads every day missed while the
 schedule was off.
 
 ## Restore from Neon history

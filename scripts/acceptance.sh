@@ -6,16 +6,19 @@
 #     the last date changed no row count, and the thresholds in force for
 #     the rehearsal's dates flag no margin on store-days the sim left
 #     clean;
-#   - the API: database mode with the rehearsal's data-through date, the
-#     canary values on the frozen window, the seed-43 holdout block,
-#     /freshness and every /summary endpoint;
+#   - the API: connected as the read-only role, database mode with the
+#     rehearsal's data-through date, the canary values on the frozen
+#     window, the seed-43 holdout block, /freshness and every /summary
+#     endpoint;
 #   - the portal: the same values through its proxy, no fixture
 #     fallback, its revalidate route (401 without the token, 200 with
-#     it), each page it lists to warm built from the database through the
-#     rehearsal's last date and then served from cache, and the status of
-#     each page;
+#     it), each page it lists to warm (the drilldowns included) built
+#     from the database through the rehearsal's last date and then served
+#     from cache, and the status of the other pages;
 #   - the warehouse: dbt build on Postgres exited 0, built the marts over
-#     the rehearsal's last date and granted them to the read role.
+#     the rehearsal's last date and granted them to the read role, which
+#     the API's login can then read, and the API still answers
+#     /summary/departments from the database.
 # Then it tears everything down. Prints PASS or the first failing check.
 #
 # Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
@@ -55,8 +58,10 @@ DATA_THROUGH=2026-01-03
 DAILY_COUNTS="store=5872 department=58660 flags=479"
 # The local-only token compose.yml gives the portal and the rehearsal.
 REVALIDATE_TOKEN=local-only-revalidate-secret
-# compose.yml's stand-in for the API's read-only role.
+# compose.yml's stand-in for the API's read-only role, which the api
+# service connects as, and its local-only password.
 READ_ROLE=ks_reader
+READ_PASSWORD=local-only-reader-password
 
 fail() {
   echo "FAIL: $1"
@@ -121,6 +126,13 @@ sql() {
   docker compose exec -T postgres psql -U knotshore -d knotshore -tA -v ON_ERROR_STOP=1 -c "$1" | tail -n 1
 }
 
+# sql_as_reader <query>: as sql, but logged in as the read-only role with
+# its password over TCP, the way the api connects.
+sql_as_reader() {
+  docker compose exec -T -e PGPASSWORD="$READ_PASSWORD" postgres \
+    psql -h 127.0.0.1 -U "$READ_ROLE" -d knotshore -tA -v ON_ERROR_STOP=1 -c "$1" | tail -n 1
+}
+
 # py <code> [args]: run Python in the api container, JSON on stdin.
 py() {
   docker compose exec -T api python -c "$@"
@@ -143,7 +155,7 @@ echo "1/7 Removing any earlier stack and its volumes"
 docker compose down -v --remove-orphans >/dev/null 2>&1
 
 echo "2/7 Building images, starting postgres, running both sim runs, etl, the api, the portal and the daily rehearsal (first build takes several minutes)"
-docker compose up -d --build || fail "docker compose up: a build failed, postgres never became healthy, sim-engine, sim-engine-holdout, etl or daily exited non-zero, or the api or the portal never became healthy"
+docker compose up -d --build || fail "docker compose up: a build failed, postgres never became healthy, sim-engine, sim-engine-holdout, etl, read-role-grants or daily exited non-zero, or the api or the portal never became healthy"
 
 echo "3/7 Waiting for the portal healthcheck"
 portal=$(docker compose ps -q portal)
@@ -202,6 +214,11 @@ check "api /freshness last run" "$API/freshness" succeeded last_run status
 for path in /summary/dashboard /summary/stores /summary/stores/1 /summary/departments /summary/departments/1 /summary/exceptions; do
   check "api $path source" "$API$path" database freshness source
 done
+# The api's pool keeps its connections open, so after the requests above
+# its sessions show who it logs in as.
+sessions=$(sql "SELECT count(*) FROM pg_stat_activity WHERE usename = '$READ_ROLE'" | tr -d '\r') || fail "database: could not read pg_stat_activity"
+[ "${sessions:-0}" -gt 0 ] || fail "api: no database session as $READ_ROLE; compose.yml must give the api the read-only role's URL"
+echo "  ok  the api reads the database as $READ_ROLE ($sessions session(s))"
 
 echo "6/7 Checking the portal"
 check "portal /api/health mode" "$PORTAL/api/health" database grocery_pipeline mode
@@ -214,9 +231,10 @@ not_fallback "portal /api/anomalies" "$PORTAL/api/anomalies?limit=1&end_date=$WI
 not_fallback "portal /api/store-metrics" "$PORTAL/api/store-metrics?limit=1&end_date=$WINDOW_END"
 # The revalidate route clears the cached data pages and renders nothing;
 # the caller then requests each page the pinned portal lists in
-# PAGES_TO_WARM (lib/warm-pages.ts; scripts/daily_job.py keeps a copy that
-# the README guard holds equal). The rehearsal has already done this once; doing it again
-# must give the same result.
+# PAGES_TO_WARM (lib/warm-pages.ts: the index pages and every drilldown;
+# scripts/daily_job.py keeps a copy that the README guard holds equal).
+# The rehearsal has already done this once; doing it again must give the
+# same result.
 code=$(curl -sS --max-time 60 -o /dev/null -w '%{http_code}' -X POST "$PORTAL/api/revalidate") || fail "portal revalidate: no response"
 [ "$code" = 401 ] || fail "portal revalidate without a token: status $code, expected 401"
 echo "  ok  portal revalidate without a token answers 401"
@@ -231,6 +249,12 @@ got=$(printf '%s' "$body" | field data_through) || fail "portal revalidate: no d
 echo "  ok  portal revalidate with the token answers 200, data through $got"
 PAGES=$(sed -n '/PAGES_TO_WARM/,/]/p' services/portal/lib/warm-pages.ts | grep -o '"/[^"]*"' | tr -d '"')
 [ -n "$PAGES" ] || fail "portal: no PAGES_TO_WARM list in services/portal/lib/warm-pages.ts"
+# The drilldowns are prerendered too, so each one must show the database
+# and the rehearsal's date like the index pages, not only answer 200.
+for want in /stores/1 /departments/1; do
+  printf '%s\n' $PAGES | grep -qx "$want" || fail "portal: PAGES_TO_WARM does not list $want, so its freshness would not be checked"
+done
+echo "  ok  portal lists $(printf '%s\n' $PAGES | wc -l | tr -d ' ') pages to warm, the drilldowns included"
 for path in $PAGES; do
   html=$(curl -fsS --max-time 60 "$PORTAL$path") || fail "portal $path did not answer 200 after the revalidation"
   # The data-freshness line on most pages, the evaluation-window note on
@@ -255,11 +279,9 @@ home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did 
 case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it was built or started in offline mode" ;; esac
 case $home in *"Live Mode"*) ;; *) fail "portal / does not contain Live Mode" ;; esac
 echo "  ok  portal / says Live Mode"
-page /stores/1 200
 page /stores/99 404
 page /stores/1abc 404
 page /departments 200
-page /departments/1 200
 page /exceptions 200
 page /about/detection-quality 200
 
@@ -281,9 +303,17 @@ mart_end=$(sql "SELECT max(period_end) FROM marts.department_summary WHERE perio
   || fail "warehouse: marts.department_summary is missing from the database"
 [ "$mart_end" = "$DATA_THROUGH" ] || fail "warehouse: marts.department_summary ends at '$mart_end', expected $DATA_THROUGH (dbt ran before the daily rehearsal finished?)"
 echo "  ok  marts.department_summary covers through $mart_end"
-rows=$(sql "SET ROLE $READ_ROLE; SELECT count(*) FROM marts.department_summary" | tr -d '\r') \
-  || fail "warehouse: $READ_ROLE cannot read marts.department_summary (dbt build without KS_READ_ROLE?)"
+rows=$(sql_as_reader "SELECT count(*) FROM marts.department_summary" | tr -d '\r') \
+  || fail "warehouse: $READ_ROLE, logged in as the api logs in, cannot read marts.department_summary (dbt build without KS_READ_ROLE?)"
 echo "  ok  $READ_ROLE reads marts.department_summary ($rows rows)"
+# The api reads the mart when it is current and computes the same figures
+# from the landing tables when it is not or cannot be read; its answer
+# does not say which. So this checks what can be seen: the read role can
+# read the mart (above) and the summary is still served from the
+# database after the build. The api caches the summary per data state,
+# which the build does not change, so this answer may come from the
+# cache.
+check "api /summary/departments source after the warehouse build" "$API/summary/departments" database freshness source
 
 if [ "${KEEP_UP:-0}" = 1 ]; then
   echo "PASS (stack left running: $PORTAL)"

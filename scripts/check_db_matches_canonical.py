@@ -77,13 +77,15 @@ def check_folder(conn, folder: Path) -> list[str]:
             first = " ".join(str(exc).split())[:400]
             failures.append(f"{folder}: grocery.{table} differs from {filename}: {first}")
             continue
-        print(f"  ok  grocery.{table} {start}..{end}: {len(actual):,} rows equal {folder / filename}")
+        print(f"  ok  grocery.{table} {start}..{end}: {len(actual):,} rows equal "
+              f"{folder / filename}")
     return failures
 
 
 def main(argv: list[str]) -> int:
     if not argv:
-        print("usage: check_db_matches_canonical.py CANONICAL_DIR [CANONICAL_DIR ...]", file=sys.stderr)
+        print("usage: check_db_matches_canonical.py CANONICAL_DIR [CANONICAL_DIR ...]",
+              file=sys.stderr)
         return 2
     try:
         engine = create_engine(database_url_from_env())

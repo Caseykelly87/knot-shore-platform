@@ -1,0 +1,65 @@
+name: scripts
+
+# Lint, type check and unit tests for the platform's Python scripts. No
+# Docker, no network and no database: the daily job's HTTP and database
+# calls are replaced in the tests, so this runs in well under a minute.
+on:
+  push:
+    branches: [dev, main]
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "requirements-dev.txt"
+      - ".github/workflows/scripts.yml"
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "requirements-dev.txt"
+      - ".github/workflows/scripts.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-type-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The scripts' tests do not read the submodules.
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install the pinned tools
+        shell: bash
+        run: python -m pip install --disable-pip-version-check -q -r requirements-dev.txt
+
+      - name: Ruff
+        shell: bash
+        run: ruff check .
+
+      - name: Mypy
+        shell: bash
+        run: mypy
+
+      - name: Unit tests
+        shell: bash
+        run: python -m pytest -q

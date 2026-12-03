@@ -27,3 +27,7 @@ The compose stack builds the portal in online mode. Nothing is reachable at buil
 - The pages shown can be up to a day behind the database by design; the freshness line says how far.
 - A fallback page is visible: its freshness line names the fixtures. The footer only names the configured mode.
 - Two data paths mean two places a number can differ. The portal's parity tests compare every page online and offline against a running API.
+
+## Status notes
+
+- The store and department drilldowns are prerendered and cached like the index pages, and `PAGES_TO_WARM` lists all of them (23 pages). The daily job and the acceptance run check each one for `data-source="database"` and the expected date.

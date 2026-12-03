@@ -69,7 +69,8 @@ the stack, waits for the portal healthcheck, then checks:
   on the frozen window equal the values above; the detection report has
   a holdout block for seed 43 with 313 of 313 injected store-days caught
   and no false positives; `/freshness` and each `/summary/*` endpoint
-  answer from the database.
+  answer from the database; the API's database sessions belong to
+  `ks_reader`, the stack's stand-in for its read-only role.
 - **The portal.** The same values through its proxy; none of its
   `/api/health`, `/api/dashboard-summary`, `/api/anomalies` or
   `/api/store-metrics` responses carries `X-Data-Source: fallback`, which
@@ -78,14 +79,18 @@ the stack, waits for the portal healthcheck, then checks:
   200 with it; each page the portal lists in `PAGES_TO_WARM` then says
   `data-source="database"` and `data-through="2026-01-03"` in its
   freshness line and a repeat request is served from the page cache; the
-  footer says Live Mode;
-  `/stores/1`, `/departments`, `/departments/1`, `/exceptions` and
+  footer says Live Mode. That list is the five index pages and every
+  store and department drilldown (`/stores/1` to `/stores/8`,
+  `/departments/1` to `/departments/10`), and the run fails if the
+  drilldowns are missing from it. `/departments`, `/exceptions` and
   `/about/detection-quality` answer 200, and `/stores/99` and
   `/stores/1abc` answer 404.
 - **The warehouse.** `dbt build` on Postgres exited 0 (dbt's pass count
-  is printed), `marts.department_summary` covers 2026-01-03, and
-  `ks_reader`, the stack's stand-in for the API's read-only role, can
-  read it.
+  is printed), `marts.department_summary` covers 2026-01-03, `ks_reader`
+  can read it when logged in with its own password, as the API is, and
+  `/summary/departments` still answers from the database. The API's
+  answer does not say whether the mart or the landing tables produced
+  it.
 
 It prints `PASS` or the first failing check, followed by container state
 and recent logs, and then removes the stack. `KEEP_UP=1 bash
@@ -99,6 +104,7 @@ graph LR
     sim["sim-engine<br/>(one-shot, seed 42)"]
     hold["sim-engine-holdout<br/>(one-shot, seed 43)"]
     etl["etl<br/>(one-shot)"]
+    grants["read-role-grants<br/>(one-shot)"]
     pg[("postgres<br/>Postgres 16")]
     daily["daily<br/>(one-shot rehearsal)"]
     wh["warehouse<br/>(one-shot, dbt)"]
@@ -112,6 +118,7 @@ graph LR
     hold --> v1h --> etl
     etl --> v2
     etl --> pg
+    etl --> grants --> pg
     daily --> pg
     pg --> wh --> pg
     pg --> api -->|HTTP| portal
@@ -119,10 +126,12 @@ graph LR
     browser -->|localhost:3000| portal
 ```
 
-1. **Build.** Compose pulls `postgres:16` and builds an image for each
-   other service from six Dockerfiles; the two sim services share one.
-   Each build context is a submodule under `services/`, and each
-   Dockerfile lives in this repo's `docker/` folder. The Python images
+1. **Build.** Compose pulls `postgres:16`, which the postgres and
+   read-role-grants services use, and builds an image for each other
+   service from six Dockerfiles; the two sim services share one. Each
+   build context is a submodule under `services/`. Five Dockerfiles live
+   in this repo's `docker/` folder; the api is built from the API
+   repository's own `Dockerfile`, the image Cloud Run runs. The Python images
    use Python 3.12 and install pinned library versions: the ETL image
    installs the ETL's runtime pins only, the warehouse image only the
    ETL's `requirements-warehouse.txt` (dbt's pins conflict with the core
@@ -154,8 +163,12 @@ graph LR
    `python -m src.grocery_cli backfill` runs the same ingest, validation
    and detection code over the seed-42 tree and loads 2024-01-01 to
    2025-12-31 into the `grocery` landing tables in one transaction.
-5. **api** starts once the etl exited 0. Compose sets `DATABASE_URL`, so
-   it serves the landing tables (mode `database`), and points one
+5. **read-role-grants** runs once the etl exited 0:
+   `docker/read-role-grants.sql`, as the database owner, gives
+   `ks_reader` the grants the runbook lists for the API's production
+   role. **api** starts once that exited 0. Compose sets `DATABASE_URL`
+   to `ks_reader`'s URL, so it serves the landing tables (mode
+   `database`) with only those grants, and points one
    `*_PATH` variable at each canonical file: the detection report is
    always read from there, and the other four are what it serves if the
    database stops answering. Its healthcheck calls `/health`.
@@ -182,12 +195,12 @@ graph LR
 8. **warehouse** starts once daily exited 0 and runs `dbt build` on
    Postgres with `KS_READ_ROLE=ks_reader`: staging views and mart tables
    over the landing tables, the data tests, and the grants on the marts.
-   `ks_reader` is a role Postgres creates on first start
+   `ks_reader` is a login role Postgres creates on first start
    (`docker/postgres-init/`). Nothing depends on the warehouse, so a
    failing model or test does not stop the api or the portal; the
    acceptance script checks its exit code.
-9. **Steady state.** sim-engine, sim-engine-holdout, etl, daily and
-   warehouse show `Exited (0)`; postgres, api and portal keep running and
+9. **Steady state.** sim-engine, sim-engine-holdout, etl,
+   read-role-grants, daily and warehouse show `Exited (0)`; postgres, api and portal keep running and
    the last two restart unless you stop them.
 
 This is start ordering, not scheduling: the stack runs once per `up`,
@@ -335,19 +348,27 @@ on Cloud Run and asks the portal on Vercel to revalidate its cached
 pages. It runs only while the repository variable
 `LIVE_PIPELINE_ENABLED` is `true`. It has been in operation since
 2026-12-02; its first run loaded 2026-01-01 through 2026-12-01 (335
-dates) in about five minutes.
+dates) in about five minutes. It is scheduled twice a day, at 11:23 and
+15:47 UTC. GitHub starts scheduled runs on a best-effort basis and can
+drop one; because the job fills every missing date, the second run does
+the day's load if the first did not fire, and otherwise finds nothing to
+load and only refreshes the pages.
 
 - One transform path: the database load runs the same ingest,
   validation and detection code that writes the canonical files.
 - Gap-fill: each run loads every date from the day after the last loaded
   one through yesterday in America/Chicago, one transaction per date. A
   manual run can re-load a date range.
-- The macro refresh runs after the grocery load and records its own
-  status; its failure does not fail the job.
+- The macro refresh (FRED, BLS and USDA ERS) runs after the grocery
+  load and records its own status. One or two failures in a row are a
+  warning; when the last 3 runs that tried it all failed, the job fails
+  after the portal's pages are refreshed.
 - After the load and the dbt build, the job clears the portal's cached
-  pages, requests each page the portal lists to warm, and fails unless
-  the API's `/freshness` and every one of those pages show the database
-  and the new date.
+  pages, requests each page the portal lists to warm (23, the
+  drilldowns included), and fails unless the API's `/freshness` and
+  every one of those pages show the database and the new date. No
+  answer, 502 and 504 from the portal are retried with backoff, since a
+  cold API makes the portal answer 502.
 - A failed step fails the job and leaves its run row `failed`. A run
   that finds another load in progress loads nothing and does not fail.
 - Detection thresholds are revised from 2026-01-01, because the
@@ -404,7 +425,8 @@ contracts moves the pins together.
 | `e2e-smoke` | Builds and runs the stack and checks the database, the API, the portal and the warehouse as described under [Acceptance test](#acceptance-test) | `bash scripts/acceptance.sh` |
 | `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and marts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
 | `readme-guard` | This README's rule names, counts, window and about links, the compose and Dockerfile windows, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
-| `daily-pipeline` | Not a check: the live system's daily load at 11:23 UTC, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
+| `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database) | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
+| `daily-pipeline` | Not a check: the live system's daily load, scheduled at 11:23 and 15:47 UTC, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`.
@@ -423,6 +445,12 @@ Changes to this repository are listed in [CHANGELOG.md](CHANGELOG.md).
   rehearsal's steps; each prints a `rehearsal` line before it runs.
 - **Old numbers after a pin change.** Run `docker compose down -v` and
   start again (see Quick start).
+- **The api never becomes healthy.** `docker compose logs
+  read-role-grants api`. A `42501` SQLSTATE in the api's log is a
+  privilege `ks_reader` lacks; the grants are in
+  `docker/read-role-grants.sql`, and an existing volume keeps the role
+  as it was first created, so run `docker compose down -v` after
+  changing `docker/postgres-init/`.
 - **Ports 3000 or 8000 in use.** Stop whatever holds them, or change the
   host side of `ports:` in `compose.yml`.
 

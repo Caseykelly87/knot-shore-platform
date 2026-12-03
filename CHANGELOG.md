@@ -25,7 +25,9 @@ pins are part of this repository, so a pin change is listed as a change.
 - `ks_reader`, a local stand-in for the API's read-only role created on
   Postgres's first start; the warehouse builds with `KS_READ_ROLE` so dbt
   grants it the marts.
-- The `daily-pipeline` workflow: a daily schedule and a manual run with
+- The `daily-pipeline` workflow: a schedule that fires at 11:23 and 15:47
+  UTC (GitHub can drop a scheduled run; the job fills every missing date,
+  so the second firing is safe) and a manual run with
   optional dates, inert until `LIVE_PIPELINE_ENABLED` is `true`.
 - `scripts/check_db_matches_canonical.py`, which compares the frozen window
   in Postgres with the canonical files.
@@ -43,6 +45,19 @@ pins are part of this repository, so a pin change is listed as a change.
   the sim image's pins and checks the ETL's database window.
 - The README guard checks that `PAGES_TO_WARM` in `scripts/daily_job.py`
   equals the pinned portal's list.
+- `daily_job.py macro-check`, the daily workflow's last step: it fails the
+  job when the last 3 runs that tried the macro refresh all failed
+  (`MACRO_FAILURES_TO_FAIL`); one or two failures stay a warning.
+- Unit tests for `scripts/daily_job.py` in `tests/` (argument parsing,
+  page checks, retries, the macro check), with ruff, mypy and pytest
+  settings in `pyproject.toml` and pins in `requirements-dev.txt`, and a
+  `scripts` workflow that runs them.
+- A `read-role-grants` one-shot service that gives `ks_reader` the
+  production read role's grants once the migrations have run.
+- Acceptance checks that the API's sessions belong to `ks_reader`, that
+  `ks_reader` can log in and read `marts.department_summary`, that
+  `/summary/departments` answers from the database after the dbt build,
+  and that the warmed pages include the drilldowns.
 
 ### Changed
 
@@ -62,6 +77,28 @@ pins are part of this repository, so a pin change is listed as a change.
 - Decision records 0002 to 0007, the README and CONTRIBUTING describe the
   database, the daily job, the portal's cached pages and how pins are set.
 - `.gitignore` ignores `.env` and `.env.*` except examples.
+- The sim, ETL, API and portal pins moved to the review-fix commits:
+  credential redaction in the sim's logs, the promotion schedule written
+  only when it changes, `/summary/exceptions` paging and the last macro
+  refresh on `/health`, and prerendered drilldowns in the portal. The
+  default sim output and the five canonical files are unchanged.
+- `PAGES_TO_WARM` in `scripts/daily_job.py` lists the portal's 23
+  prerendered pages, the store and department drilldowns included.
+- The compose api connects as `ks_reader`, now a login role with the
+  production statement timeout, and is built from `services/api/Dockerfile`;
+  `docker/api.Dockerfile` is removed.
+- The runbook names the three macro sources and what an ERS failure
+  looks like, lists the default privileges for the API's role, and says
+  how to notice a schedule GitHub paused.
+
+### Fixed
+
+- The daily job retries no answer, 502 and 504 from the portal's
+  revalidate route and from each warmed page with its backoff, instead
+  of failing on the first 502 from a cold API. 503 and 401 still fail at
+  once.
+- `/stores/1` and `/departments/1` are checked for their freshness in the
+  acceptance run, not only for status 200.
 
 ## [1.1.0] - 2026-11-29
 

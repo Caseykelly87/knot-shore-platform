@@ -34,6 +34,10 @@ to data needs `docker compose down -v` first so old volumes do not serve old
 data.
 
 ```bash
+python3 -m pip install -r requirements-dev.txt   # once, on Python 3.12
+ruff check .
+mypy
+python3 -m pytest
 python3 scripts/check_platform_readme.py
 bash scripts/check_byte_identity.sh
 python3 services/api/scripts/check_etl_contract.py services/etl
@@ -41,6 +45,8 @@ python3 scripts/check_schema_contract.py
 bash scripts/acceptance.sh
 ```
 
+The first three cover `scripts/` and its unit tests in `tests/`, with
+the settings in `pyproject.toml`; the tests need no network or database.
 The last command needs Docker with Compose v2 and takes several minutes. It
 removes this project's containers and volumes, the database volume included,
 when it starts and when it finishes.

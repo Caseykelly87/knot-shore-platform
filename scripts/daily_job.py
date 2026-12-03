@@ -29,16 +29,18 @@ Commands::
                                                  render and check each page in PAGES_TO_WARM
     verify --api-url URL --portal-url URL --through D [--run-id N]
                                                  check the API and every page in PAGES_TO_WARM
+    macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
+                                                 refresh failures in a row
     mark-failed --run-ids IDS --reason TEXT      leave this job's runs failed
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
 run lock (nothing was loaded; not a failure of this run).
 
-``plan``, ``load``, ``replace``, ``status``, ``revalidate`` and
-``mark-failed`` also write their results as ``key=value`` lines to
-``$GITHUB_OUTPUT`` when it is set. No command prints the database URL,
-any part of it or the revalidation secret; database errors are reported
-by exception type only.
+``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
+``macro-check`` and ``mark-failed`` also write their results as
+``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
+prints the database URL, any part of it or the revalidation secret;
+database errors are reported by exception type only.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 BUSINESS_TIMEZONE = ZoneInfo("America/Chicago")
@@ -102,7 +105,7 @@ def yesterday() -> date:
     return datetime.now(BUSINESS_TIMEZONE).date() - timedelta(days=1)
 
 
-def _engine():  # type: ignore[no-untyped-def]
+def _engine() -> Any:
     sys.path.insert(0, str(ETL_DIR))
     from sqlalchemy import create_engine  # noqa: PLC0415
     from src.db import database_url_from_env  # noqa: PLC0415
@@ -158,7 +161,9 @@ def _load_command(name: str, result: subprocess.CompletedProcess[str]) -> int:
     """Relay a load's output, record its run ids, and classify its exit."""
     _relay(result)
     events = _events(result)
-    run_ids = sorted({e["run_id"] for e in events if e.get("event") == "run_started" and "run_id" in e})
+    run_ids = sorted(
+        {e["run_id"] for e in events if e.get("event") == "run_started" and "run_id" in e}
+    )
     _github_output({"run_ids": ",".join(map(str, run_ids))})
     if result.returncode == 0:
         return 0
@@ -173,7 +178,8 @@ def _http(method: str, url: str, headers: dict[str, str] | None = None) -> tuple
     request = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            return response.status, dict(response.headers), response.read().decode("utf-8", "replace")
+            body = response.read().decode("utf-8", "replace")
+            return response.status, dict(response.headers), body
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers or {}), exc.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError) as exc:
@@ -402,7 +408,10 @@ def cmd_clean_day_flags(args: argparse.Namespace) -> int:
     for f in flags:
         if (f["date"].isoformat(), f["store_id"]) in clean:
             by_rule[f["rule_id"]] = by_rule.get(f["rule_id"], 0) + 1
-    print(json.dumps({"clean_store_days": len(clean), "flags_on_clean_days": dict(sorted(by_rule.items()))}))
+    print(json.dumps({
+        "clean_store_days": len(clean),
+        "flags_on_clean_days": dict(sorted(by_rule.items())),
+    }))
     return 0
 
 
@@ -412,26 +421,66 @@ def cmd_warm(args: argparse.Namespace) -> int:
     return 0
 
 
+# Statuses worth waiting out: no answer (0), and the gateway errors a
+# cold API causes. The portal's revalidate route answers 502 when it
+# cannot read the API's /freshness in time, and a front end can answer
+# 504 while the API is starting.
+TRANSIENT_STATUSES = frozenset({0, 502, 504})
+
+
+def _reason(body: str) -> str:
+    """The ``reason`` (or ``detail``) of a JSON answer, else its first 80
+    characters."""
+    try:
+        payload = json.loads(body) if body.startswith("{") else {}
+    except ValueError:
+        payload = {}
+    return str(payload.get("reason") or payload.get("detail") or body[:80])
+
+
+def revalidate_decision(status: int, reason: str) -> tuple[bool, str]:
+    """For an answer other than 200 from the portal's revalidate route:
+    whether to try again after the next wait, and the error to report if
+    not, or once the waits are used up."""
+    if status in TRANSIENT_STATUSES:
+        if status == 502:
+            return True, "the portal kept its cache: it could not read the API's /freshness (502)"
+        if status == 504:
+            return True, "the portal's revalidate route timed out (504)"
+        return True, f"the portal did not answer ({reason})"
+    if status == 409 and reason == "run_in_progress":
+        return True, "a pipeline run is still in progress (409 run_in_progress)"
+    if status == 503:
+        return False, f"the portal's revalidation is disabled (503: {reason})"
+    if status == 401:
+        return False, ("the portal refused the token (401): REVALIDATE_SECRET differs "
+                       "between the job and the portal")
+    if status == 409 and reason == "upstream_serving_fixtures":
+        return False, ("the portal kept its cache: the API is serving its bundled fixtures, "
+                       "not the database (409)")
+    return False, f"revalidation answered {status} ({reason})"
+
+
 def cmd_revalidate(args: argparse.Namespace) -> int:
     """POST /api/revalidate with the secret as a bearer token, then render
     and check every page in PAGES_TO_WARM. The route only clears the
-    portal's cache; it renders nothing. 409 run_in_progress is retried with
-    backoff; 409 upstream_serving_fixtures and 502 mean the API is not
-    serving its database and the portal kept its cache; 401 and 503 mean
-    the token or the portal's setting is wrong. All of those fail the step."""
+    portal's cache; it renders nothing. revalidate_decision says which
+    answers are waited out with the backoff (no answer, 502, 504, 409
+    run_in_progress) and which fail at once (401 and 503: the token or the
+    portal's setting is wrong; 409 upstream_serving_fixtures: the API is
+    not on its database)."""
     secret = os.environ.get("REVALIDATE_SECRET")
     if not secret:
         raise JobError("REVALIDATE_SECRET is not set")
     url = args.portal_url.rstrip("/") + "/api/revalidate"
     delays = _delays()
     for attempt in range(len(delays) + 1):
-        status, headers, body = _http("POST", url, {"Authorization": f"Bearer {secret}"})
-        try:
-            payload = json.loads(body) if body.startswith("{") else {}
-        except ValueError:
-            payload = {}
-        reason = payload.get("reason") or payload.get("detail") or body[:80]
+        status, _, body = _http("POST", url, {"Authorization": f"Bearer {secret}"})
         if status == 200:
+            try:
+                payload = json.loads(body)
+            except ValueError:
+                raise JobError("the portal's answer is not JSON") from None
             through = payload.get("data_through")
             print(f"revalidate: the portal cleared its cached pages (data through {through})")
             _github_output({"portal_data_through": through})
@@ -442,22 +491,11 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
                 raise JobError("the portal's answer has no data_through")
             check_pages(args.portal_url, through)
             return 0
-        retry = (status == 409 and reason == "run_in_progress") or status == 0
-        if status == 503:
-            raise JobError(f"the portal's revalidation is disabled (503: {reason})")
-        if status == 401:
-            raise JobError("the portal refused the token (401): REVALIDATE_SECRET differs "
-                           "between the job and the portal")
-        if status == 409 and reason == "upstream_serving_fixtures":
-            raise JobError("the portal kept its cache: the API is serving its bundled fixtures, "
-                           "not the database (409)")
-        if status == 502:
-            raise JobError("the portal kept its cache: it could not read the API's /freshness (502)")
+        retry, message = revalidate_decision(status, _reason(body))
         if not retry or attempt == len(delays):
-            raise JobError(f"revalidation answered {status or body} ({reason})")
-        wait = _retry_after(headers, delays[attempt]) if status == 503 else delays[attempt]
-        print(f"revalidate: {status or body} {reason}, trying again in {wait:g} s", flush=True)
-        time.sleep(wait)
+            raise JobError(message)
+        print(f"revalidate: {message}, trying again in {delays[attempt]:g} s", flush=True)
+        time.sleep(delays[attempt])
     raise JobError("revalidation did not succeed")
 
 
@@ -467,11 +505,37 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
 FRESHNESS_ATTRS = re.compile(r'<[^>]*\sdata-source="[^"]*"[^>]*>')
 
 # The portal's prerendered data pages, as listed in PAGES_TO_WARM in the
-# portal's lib/warm-pages.ts. The revalidate route only clears the cache;
-# the caller renders these pages and checks what they were built from.
-# scripts/check_platform_readme.py fails if this copy and the pinned
-# portal's list differ.
-PAGES_TO_WARM = ("/", "/stores", "/departments", "/exceptions", "/about/detection-quality")
+# portal's lib/warm-pages.ts: the five index and insight pages, then every
+# store and department drilldown. The revalidate route only clears the
+# cache; the caller renders these pages and checks what they were built
+# from. The scheduled workflow checks out only the sim and the ETL, so the
+# list is copied here, as literal strings; scripts/check_platform_readme.py
+# fails if this copy and the pinned portal's list differ.
+PAGES_TO_WARM = (
+    "/",
+    "/stores",
+    "/departments",
+    "/exceptions",
+    "/about/detection-quality",
+    "/stores/1",
+    "/stores/2",
+    "/stores/3",
+    "/stores/4",
+    "/stores/5",
+    "/stores/6",
+    "/stores/7",
+    "/stores/8",
+    "/departments/1",
+    "/departments/2",
+    "/departments/3",
+    "/departments/4",
+    "/departments/5",
+    "/departments/6",
+    "/departments/7",
+    "/departments/8",
+    "/departments/9",
+    "/departments/10",
+)
 PAGE_ATTEMPTS = 3
 
 
@@ -484,11 +548,13 @@ def _page_freshness(portal_url: str, path: str) -> tuple[int, dict[str, str]]:
 
 def check_pages(portal_url: str, through: str) -> None:
     """GET every page in PAGES_TO_WARM; each must answer 200 and say it was
-    built from the database through ``through``. A page that does not is
-    requested again after a short wait, then the step fails."""
-    delays = _delays()[:PAGE_ATTEMPTS - 1]
+    built from the database through ``through``. No answer, 502 or 504 is
+    waited out with the job's backoff; any other problem gets
+    PAGE_ATTEMPTS tries in all, then the step fails."""
+    delays = _delays()
     problems: list[str] = []
     for path in PAGES_TO_WARM:
+        tries = 0
         for attempt in range(len(delays) + 1):
             status, attrs = _page_freshness(portal_url, path)
             ok = (status == 200 and attrs.get("data-source") == "database"
@@ -496,6 +562,8 @@ def check_pages(portal_url: str, through: str) -> None:
             if ok:
                 print(f"page {path}: database through {through}")
                 break
+            if status not in TRANSIENT_STATUSES:
+                tries += 1
             if status != 200:
                 found = f"status {status or 'no answer'}"
             elif attrs:
@@ -503,11 +571,11 @@ def check_pages(portal_url: str, through: str) -> None:
                          f"data-through={attrs.get('data-through')!r}")
             else:
                 found = "no element with data-source"
-            if attempt == len(delays):
+            if attempt == len(delays) or tries == PAGE_ATTEMPTS:
                 problems.append(f"{path} ({found})")
-            else:
-                print(f"page {path}: {found}, trying again in {delays[attempt]:g} s", flush=True)
-                time.sleep(delays[attempt])
+                break
+            print(f"page {path}: {found}, trying again in {delays[attempt]:g} s", flush=True)
+            time.sleep(delays[attempt])
     if problems:
         raise JobError(f"portal pages not built from the database through {through}: "
                        + "; ".join(problems))
@@ -521,7 +589,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise JobError(f"the API serves source {fresh.get('source')!r} "
                        f"({fresh.get('reason')}), not the database")
     if fresh.get("data_through") != through:
-        raise JobError(f"the API reports data through {fresh.get('data_through')}, expected {through}")
+        raise JobError(
+            f"the API reports data through {fresh.get('data_through')}, expected {through}"
+        )
     if args.run_id is not None and last_run.get("run_id") != args.run_id:
         raise JobError(f"the API's last run is {last_run.get('run_id')}, expected {args.run_id}")
     if last_run.get("status") != "succeeded":
@@ -529,6 +599,62 @@ def cmd_verify(args: argparse.Namespace) -> int:
     print(f"verify: the API serves the database through {through} (run {last_run.get('run_id')})")
     check_pages(args.portal_url, through)
     print(f"verify: every warmed portal page shows the database through {through}")
+    return 0
+
+
+# The macro refresh (FRED, BLS and USDA ERS) runs after the grocery load
+# and may fail without failing it: the grocery data and the pages do not
+# depend on it. This many failures in a row, counting only runs that
+# tried the refresh, end the job failed so that someone looks.
+MACRO_FAILURES_TO_FAIL = 3
+
+
+def macro_failure(rows: list[dict[str, object]]) -> str | None:
+    """Given run rows (``run_id``, ``macro_status``), most recent first,
+    the error to fail the job with when the last MACRO_FAILURES_TO_FAIL
+    runs that tried the macro refresh all failed; None otherwise. Rows
+    whose refresh was skipped or not recorded are ignored."""
+    tried = [r for r in rows if r.get("macro_status") not in (None, "skipped")]
+    recent = tried[:MACRO_FAILURES_TO_FAIL]
+    if len(recent) < MACRO_FAILURES_TO_FAIL or any(
+        r["macro_status"] != "failed" for r in recent
+    ):
+        return None
+    ids = ", ".join(str(r["run_id"]) for r in recent)
+    return (
+        f"the macro refresh failed in each of the last {MACRO_FAILURES_TO_FAIL} runs that "
+        f"tried it (runs {ids}). The grocery data is loaded and the portal's pages are "
+        "refreshed; the macro series are going stale. The load step's log shows which "
+        "source failed (docs/runbook.md, When a run fails)."
+    )
+
+
+def cmd_macro_check(_: argparse.Namespace) -> int:
+    """Fail when the macro refresh has failed MACRO_FAILURES_TO_FAIL times
+    in a row; report a shorter run of failures and carry on."""
+    rows = _query(
+        "SELECT run_id, macro_status FROM ops.pipeline_runs "
+        "WHERE macro_status IS NOT NULL AND macro_status <> 'skipped' "
+        "ORDER BY run_id DESC LIMIT :n",
+        {"n": MACRO_FAILURES_TO_FAIL},
+    )
+    rows = [dict(r) for r in rows]
+    message = macro_failure(rows)
+    streak = 0
+    for row in rows:
+        if row["macro_status"] != "failed":
+            break
+        streak += 1
+    _github_output({"macro_failures_in_a_row": streak})
+    if message:
+        raise JobError(message)
+    if not rows:
+        print("macro-check: no run has tried the macro refresh yet")
+    elif streak:
+        print(f"macro-check: {streak} failure{'s' if streak > 1 else ''} in a row; "
+              f"the job fails at {MACRO_FAILURES_TO_FAIL}")
+    else:
+        print(f"macro-check: the last macro refresh succeeded (run {rows[0]['run_id']})")
     return 0
 
 
@@ -594,6 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--portal-url", required=True)
     verify.add_argument("--through", type=_iso, required=True)
     verify.add_argument("--run-id", type=int)
+    sub.add_parser("macro-check")
     mark = sub.add_parser("mark-failed")
     mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)
@@ -604,7 +731,7 @@ COMMANDS = {
     "migrate": cmd_migrate, "plan": cmd_plan, "generate": cmd_generate, "load": cmd_load,
     "replace": cmd_replace, "status": cmd_status, "counts": cmd_counts,
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
-    "verify": cmd_verify, "mark-failed": cmd_mark_failed,
+    "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
 }
 
 
