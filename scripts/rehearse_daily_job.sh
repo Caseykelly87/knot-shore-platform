@@ -40,11 +40,19 @@ build_marts() {
 
 # mart_check <label> <mart|landing>: the same summary requests to the api
 # and to api-landing, which must agree and must say where they read from.
+# The optional third argument is how many seconds to keep trying while the
+# api still answers from landing: it keeps a landing answer for a minute,
+# so right after a build it can lag behind the marts.
 mart_check() {
   "$ETL_PYTHON" "$(dirname "$0")/check_mart_matches_landing.py" \
     --mart-url "$API_BASE_URL" --landing-url "$LANDING_API_URL" \
-    --through "$THROUGH" --expect-source "$2" --label "$1"
+    --through "$THROUGH" --expect-source "$2" --label "$1" --wait "${3:-0}"
 }
+
+figures() { "$ETL_PYTHON" "$(dirname "$0")/rehearsal_figures.py" "$@"; }
+
+# Longer than the api's one-minute cache of landing answers.
+CACHE_WAIT=90
 
 echo "rehearsal step: migrate"
 job migrate
@@ -64,7 +72,7 @@ echo "rehearsal step: load through $THROUGH"
 job load --output "$out" --through "$THROUGH"
 mart_check "after the load, before the build" landing
 build_marts "after the load"
-mart_check "after the load and the build" mart
+mart_check "after the load and the build" mart "$CACHE_WAIT"
 
 echo "rehearsal counts before re-run: $(job counts)"
 echo "rehearsal step: re-run $end"
@@ -72,7 +80,7 @@ job replace --output "$out" --start "$end" --end "$end"
 echo "rehearsal counts after re-run: $(job counts)"
 mart_check "after the re-run, before the build" landing
 build_marts "after the re-run"
-mart_check "after the re-run and the build" mart
+mart_check "after the re-run and the build" mart "$CACHE_WAIT"
 
 echo "rehearsal plan after: $(job plan --through "$THROUGH")"
 echo "rehearsal step: load again (nothing to do)"
@@ -81,6 +89,35 @@ job load --output "$out" --through "$THROUGH"
 # The thresholds in force from 2026-01-01 were fitted so that clean
 # store-days stay inside the bands; this counts any that do not.
 echo "rehearsal clean-day flags: $(job clean-day-flags --output "$out" --start "$start" --end "$end")"
+
+# A date loaded again with a different figure, before the marts are
+# rebuilt: a mart built from the earlier load must not be served as
+# current. The first rehearsal date is loaded again with its lowest-id
+# store's sales raised by 1000; the dashboard must answer from the landing
+# tables with the new total, then from the marts after a build, and after
+# the original date is loaded and built again it must show the first
+# total once more.
+bump=1000.00
+base=$(figures total --api-url "$API_BASE_URL")
+expected=$(awk -v a="$base" -v b="$bump" 'BEGIN { printf "%.2f", a + b }')
+changed=$(mktemp -d)/sim-output
+cp -r "$out" "$changed"
+figures bump --output "$changed" --date "$start" --amount "$bump" >/dev/null
+echo "rehearsal step: load $start again with a store's sales raised by $bump"
+job replace --output "$changed" --start "$start" --end "$start"
+mart_check "after the late re-load, before the build" landing
+figures require --api-url "$API_BASE_URL" --total "$expected" --source landing
+echo "rehearsal late re-load before the build: dashboard total $base became $expected, from landing"
+build_marts "after the late re-load"
+figures require --api-url "$API_BASE_URL" --total "$expected" --source mart --wait "$CACHE_WAIT"
+mart_check "after the late re-load and the build" mart "$CACHE_WAIT"
+echo "rehearsal late re-load after the build: dashboard total $expected, from mart"
+echo "rehearsal step: load $start again as the sim wrote it"
+job replace --output "$out" --start "$start" --end "$start"
+build_marts "after the original date is loaded again"
+figures require --api-url "$API_BASE_URL" --total "$base" --source mart --wait "$CACHE_WAIT"
+mart_check "after the original date is loaded again and the build" mart "$CACHE_WAIT"
+echo "rehearsal late re-load undone: dashboard total $base, from mart"
 
 echo "rehearsal step: wake the API, revalidate the portal and warm its pages, check both"
 job warm --api-url "$API_BASE_URL"

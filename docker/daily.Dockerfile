@@ -43,7 +43,7 @@ RUN python -m venv /opt/dbt \
  && /opt/dbt/bin/pip install -r /app/etl/requirements-warehouse.txt
 COPY warehouse /app/etl/warehouse
 
-COPY --from=platform-scripts daily_job.py rehearse_daily_job.sh check_db_matches_canonical.py check_mart_matches_landing.py /app/scripts/
+COPY --from=platform-scripts daily_job.py rehearse_daily_job.sh check_db_matches_canonical.py check_mart_matches_landing.py rehearsal_figures.py /app/scripts/
 
 RUN useradd --create-home --uid 1000 appuser \
  && chown -R appuser:appuser /app
