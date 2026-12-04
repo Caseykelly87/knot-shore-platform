@@ -39,6 +39,31 @@
 x-local-database-url: &local-database-url postgresql://knotshore:local-only-password@postgres:5432/knotshore
 x-local-reader-url: &local-reader-url postgresql://ks_reader:local-only-reader-password@postgres:5432/knotshore
 x-local-revalidate-secret: &local-revalidate-secret local-only-revalidate-secret
+# The role api-landing connects as: the same grants as ks_reader on the
+# landing tables, none on the marts (docker/postgres-init/01-read-role.sql).
+x-local-landing-reader-url: &local-landing-reader-url postgresql://ks_landing_reader:local-only-landing-password@postgres:5432/knotshore
+
+# What both API instances share: the port, and the canonical files the
+# API falls back to if the database stops answering. The detection report
+# is always a file; the other four paths are the fallback the api serves,
+# with the canonical files this run wrote.
+x-api-environment: &api-environment
+  PORT: "8000"
+  STORE_METRICS_PATH: /data/canonical/store_daily_metrics.parquet
+  DEPARTMENT_METRICS_PATH: /data/canonical/department_daily_metrics.parquet
+  ANOMALY_FLAGS_PATH: /data/canonical/anomaly_flags.parquet
+  DIM_STORES_PATH: /data/canonical/dim_stores.parquet
+  DETECTION_QUALITY_PATH: /data/canonical/detection_quality.json
+
+x-api-healthcheck: &api-healthcheck
+  # The image's own check, run more often so the stack starts sooner.
+  # /health answers 503 only when no source can serve the grocery data,
+  # and urlopen raises on any non-2xx status.
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+  interval: 5s
+  timeout: 5s
+  retries: 5
+  start_period: 20s
 
 name: knot-shore-platform
 
@@ -176,7 +201,7 @@ services:
     volumes:
       - canonical:/data/canonical:ro
     environment:
-      PORT: "8000"
+      <<: *api-environment
       # Database mode: the grocery endpoints read the landing tables
       # because DATABASE_URL is set and they have rows, and /health
       # reports mode "database". The macro tables exist (the ETL's
@@ -184,28 +209,32 @@ services:
       # read-only role's, as in production, so a missing grant fails the
       # acceptance run instead of the live API.
       DATABASE_URL: *local-reader-url
-      # The detection report is always a file. The other four paths are
-      # the fallback the api serves, with the canonical files this run
-      # wrote, if the database stops answering.
-      STORE_METRICS_PATH: /data/canonical/store_daily_metrics.parquet
-      DEPARTMENT_METRICS_PATH: /data/canonical/department_daily_metrics.parquet
-      ANOMALY_FLAGS_PATH: /data/canonical/anomaly_flags.parquet
-      DIM_STORES_PATH: /data/canonical/dim_stores.parquet
-      DETECTION_QUALITY_PATH: /data/canonical/detection_quality.json
     depends_on:
       postgres:
         condition: service_healthy
       read-role-grants:
         condition: service_completed_successfully
-    healthcheck:
-      # The image's own check, run more often so the stack starts
-      # sooner. /health answers 503 only when no source can serve the grocery
-      # data, and urlopen raises on any non-2xx status.
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
+    healthcheck: *api-healthcheck
+
+  # The same image on a role that cannot read the marts, so every
+  # /summary answer comes from the landing tables. Nothing reads it but
+  # scripts/check_mart_matches_landing.py, which compares its answers with
+  # the api's. No published port.
+  api-landing:
+    build:
+      context: ./services/api
+    restart: unless-stopped
+    volumes:
+      - canonical:/data/canonical:ro
+    environment:
+      <<: *api-environment
+      DATABASE_URL: *local-landing-reader-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+      read-role-grants:
+        condition: service_completed_successfully
+    healthcheck: *api-healthcheck
 
   portal:
     build:
