@@ -7,8 +7,9 @@ the landing tables, with the new total, until the marts are built again.
 This file does the two small things that needs, standard library only:
 
     rehearsal_figures.py bump --output DIR --date D --store N --amount 1000
-        raise store N's gross and net sales for date D in the sim output
-        folder DIR (daily/YYYY/MM/DD/store_summary.csv) by AMOUNT dollars
+        raise store N's (default: the lowest id) gross and net sales for
+        date D in the sim output folder DIR
+        (daily/YYYY/MM/DD/store_summary.csv) by AMOUNT dollars
     rehearsal_figures.py total --api-url URL
         print the dashboard's total sales and the source that answered
     rehearsal_figures.py require --api-url URL --total T --source S [--wait N]
@@ -30,9 +31,10 @@ from pathlib import Path
 from check_mart_matches_landing import Fetch, _get, _http_get
 
 
-def bump_store_net_sales(output: Path, day: str, store_id: int, amount: str) -> str:
-    """Add ``amount`` to one store's gross and net sales on ``day``; return
-    the new net sales as text."""
+def bump_store_net_sales(output: Path, day: str, store_id: int | None, amount: str) -> str:
+    """Add ``amount`` to one store's gross and net sales on ``day`` (the
+    lowest store id in the file when ``store_id`` is None); return the new
+    net sales as text."""
     path = output / "daily" / day[:4] / day[5:7] / day[8:10] / "store_summary.csv"
     if not path.is_file():
         raise SystemExit(f"rehearsal_figures: no store_summary.csv for {day} under {output}")
@@ -41,6 +43,8 @@ def bump_store_net_sales(output: Path, day: str, store_id: int, amount: str) -> 
     store_at, gross_at, net_at = (
         header.index(name) for name in ("store_id", "gross_sales_total", "net_sales_total")
     )
+    if store_id is None:
+        store_id = min(int(line.split(",")[store_at]) for line in lines[1:])
     new_net = ""
     for index, line in enumerate(lines[1:], start=1):
         cells = line.split(",")
@@ -90,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     bump = sub.add_parser("bump")
     bump.add_argument("--output", type=Path, required=True)
     bump.add_argument("--date", required=True)
-    bump.add_argument("--store", type=int, required=True)
+    bump.add_argument("--store", type=int, help="default: the lowest store id in the file")
     bump.add_argument("--amount", required=True)
     total = sub.add_parser("total")
     total.add_argument("--api-url", required=True)

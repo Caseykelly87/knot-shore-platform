@@ -114,3 +114,12 @@ def test_require_waits_for_the_source_but_never_for_the_total(
     monkeypatch.setattr(figures.time, "sleep", clock2.sleep)
     assert figures.require(wrong, "http://api", "10.50", "mart", wait=60, interval=5)
     assert clock2.sleeps == 0
+
+
+def test_bump_without_a_store_takes_the_lowest_store_id_in_the_file(tmp_path: Path) -> None:
+    """The rehearsal names no store, so no store id is written into it."""
+    path = write_day(tmp_path)
+    figures.bump_store_net_sales(tmp_path, "2026-01-02", None, "1.00")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[1] == "2026-01-02,1,112240.59,111016.28,2779,12305.0,0.1108"
+    assert lines[2] == ROWS[1]
