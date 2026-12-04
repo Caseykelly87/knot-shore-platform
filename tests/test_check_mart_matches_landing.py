@@ -238,3 +238,87 @@ def test_no_success_line_is_printed_when_a_figure_differs(stack: Stack) -> None:
     problems, lines = checker.check(landing_off, MART, LANDING, through=THROUGH)
     assert problems
     assert not any("equals landing" in line for line in lines)
+
+
+class Clock:
+    """A clock that only moves when the check sleeps."""
+
+    def __init__(self, on_sleep: Any = None) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+        self.on_sleep = on_sleep
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep(len(self.sleeps))
+
+
+def test_a_mart_answer_hidden_by_a_cached_landing_answer_is_polled_for(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The API keeps a landing answer for a minute, so right after a build the
+    mart instance may still answer from landing. The check waits for the
+    switch, up to the time it is given, and then passes."""
+    stack.mart_source = "landing"
+
+    def cache_expires(sleeps: int) -> None:
+        if sleeps == 3:
+            stack.mart_source = "mart"
+
+    clock = Clock(cache_expires)
+    monkeypatch.setattr(checker.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(checker.time, "sleep", clock.sleep)
+    problems, lines = checker.check(stack, MART, LANDING, through=THROUGH, wait=90, interval=5)
+    assert problems == []
+    assert "mart equals landing" in lines[-1]
+    assert len(clock.sleeps) == 3
+
+
+def test_without_a_wait_a_landing_answer_fails_at_once(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack.mart_source = "landing"
+    clock = Clock()
+    monkeypatch.setattr(checker.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(checker.time, "sleep", clock.sleep)
+    problems, _ = checker.check(stack, MART, LANDING, through=THROUGH)
+    assert problems
+    assert clock.sleeps == []
+
+
+def test_the_wait_is_bounded_and_the_last_problems_are_reported(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack.mart_source = "landing"
+    clock = Clock()
+    monkeypatch.setattr(checker.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(checker.time, "sleep", clock.sleep)
+    problems, _ = checker.check(stack, MART, LANDING, through=THROUGH, wait=20, interval=5)
+    assert any("served_from" in p for p in problems)
+    assert sum(clock.sleeps) <= 20
+
+
+def test_a_figure_that_differs_is_not_waited_for(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a mart that has not taken over yet is worth waiting for; two
+    instances that both answer but disagree will not agree later."""
+    original = stack.__call__
+
+    def landing_off(url: str) -> tuple[int, Any]:
+        status, body = original(url)
+        if url == LANDING + "/summary/dashboard":
+            body["totals"]["s"] = 9.0
+        return status, body
+
+    clock = Clock()
+    monkeypatch.setattr(checker.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(checker.time, "sleep", clock.sleep)
+    problems, _ = checker.check(landing_off, MART, LANDING, through=THROUGH, wait=60, interval=5)
+    assert problems
+    assert clock.sleeps == []
