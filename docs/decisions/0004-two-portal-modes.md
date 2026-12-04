@@ -1,5 +1,7 @@
 # 0004. Two modes for the portal: bundled fixtures and cached pages from the API
 
+The offline half is superseded by [0014](0014-offline-mode-replays-captured-api-responses.md): offline pages replay the API's captured responses.
+
 ## Context
 
 I wanted a public site that costs nothing to host and cannot break because a backend is down, and the same code to show what the pipeline produces. Once the data changes daily, the site also has to show new data without rendering every request against an API that scales to zero.
@@ -8,7 +10,7 @@ I wanted a public site that costs nothing to host and cannot break because a bac
 
 The portal reads `API_MODE` and has two behaviours (`services/portal/lib/api-mode.ts`).
 
-- **Offline, the default.** Pages are built from JSON files bundled in `services/portal/fixtures/`. No network and no API. The public site on Vercel runs this way today.
+- **Offline, the default.** Pages are built from the API's captured `/summary/*` responses bundled in `services/portal/fixtures/api-snapshots/` ([0014](0014-offline-mode-replays-captured-api-responses.md)). No network and no API. The public site on Vercel runs this way today.
 - **Online.** Server loaders call the API at `API_BASE_URL` directly; each API result is checked for shape and cached under one tag (`services/portal/lib/upstream.ts`). The five static data pages are rendered once and served from the cache; they re-render every hour from the cached results, which costs no API call and keeps the stale badge true, and in full when the tag is cleared. `POST /api/revalidate`, protected by `REVALIDATE_SECRET` as a bearer token, clears the tag and returns; it renders nothing. The caller then requests each page the portal lists in `PAGES_TO_WARM` (`services/portal/lib/warm-pages.ts`), which renders it while the API is awake, and checks what it was built from. The daily job does both after a load ([0009](0009-daily-pipeline-design.md)). Each data page carries a freshness line whose element has `data-source`, `data-through` and `data-stale` attributes; the portal works out staleness itself at render time (data more than two days behind today's date in America/Chicago).
 
 How online mode fails, as the portal's own report describes and tests it:
@@ -26,7 +28,7 @@ The compose stack builds the portal in online mode. Nothing is reachable at buil
 - In online mode a visitor gets a cached page, so a cold API delays only the first render after a load, which the job triggers itself.
 - The pages shown can be up to a day behind the database by design; the freshness line says how far.
 - A fallback page is visible: its freshness line names the fixtures. The footer only names the configured mode.
-- Two data paths mean two places a number can differ. The portal's parity tests compare every page online and offline against a running API.
+- Offline pages replay the API's own answers, so a number is computed once, in the marts ([0013](0013-dbt-marts-are-the-serving-layer.md)). The portal's schema check compares the deployed API with its pinned OpenAPI copy, and the platform compares the committed snapshots with a fresh export.
 
 ## Status notes
 

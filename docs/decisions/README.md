@@ -16,3 +16,6 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0010](0010-sim-on-bundled-economic-fixture.md) | The simulator stays on its bundled economic fixture |
 | [0011](0011-dbt-on-postgres.md) | dbt runs on Postgres only, granting the marts to the API's read role |
 | [0012](0012-dated-threshold-revision.md) | Detection thresholds revised from 2026-01-01, and how the drift was noticed |
+| [0013](0013-dbt-marts-are-the-serving-layer.md) | Every `/summary/*` endpoint reads a dbt mart, and says which source answered (partly supersedes 0011) |
+| [0014](0014-offline-mode-replays-captured-api-responses.md) | The portal's offline mode replays the API's captured responses (supersedes the offline half of 0004) |
+| [0015](0015-the-chain-is-data-not-code.md) | The chain is data, not code (accepted; implementation planned for a later release) |
