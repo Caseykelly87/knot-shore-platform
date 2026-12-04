@@ -73,7 +73,13 @@ pins are part of this repository, so a pin change is listed as a change.
 - The daily image carries dbt, and the rehearsal builds the marts
   incrementally after the load and after the re-run of the last date,
   printing each build's duration and checking the API's source before and
-  after it.
+  after it. The checks after a build poll for up to 90 seconds, because
+  the API keeps a landing answer for 60 seconds.
+- A late re-load step in the rehearsal: a date already in the marts is
+  loaded again with one store's sales raised by 1000.00, the dashboard
+  must show the new total from the landing tables until the next build
+  and from the marts after it, and the original total must return once
+  the date is restored. `scripts/rehearsal_figures.py` holds the helpers.
 - Acceptance checks that every `/summary/*` endpoint, `/health` and every
   warmed summary page report `served_from` `mart`, that the read role can
   select from every mart and the landing-only role from none, that the
@@ -127,7 +133,9 @@ pins are part of this repository, so a pin change is listed as a change.
   summaries are served from dbt marts and say which source answered, the
   portal replays the API's captured responses offline and generates its
   types from the API's OpenAPI document. The sim pin and the five
-  canonical files are unchanged.
+  canonical files are unchanged. The serving marts carry `source_load_id`
+  and the API judges each mart's freshness by its own column, so
+  `store_day` is no longer part of the API's contract or `/health`.
 - The `warehouse` service runs before the API is asked for anything (once,
   over the frozen window) instead of after the rehearsal, and the
   rehearsal waits for `frozen-window-checks`. The api and `api-landing`

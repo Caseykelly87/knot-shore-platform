@@ -207,15 +207,18 @@ that succeeds replaces the failed one as the last run.
   portal shows fixtures".
 
 `grocery_pipeline.marts` lists `dashboard_summary`, `store_summary`,
-`department_summary`, `exception_list`, `store_day` and `dim_store`, each
+`department_summary`, `exception_list` and `dim_store`, each
 with `readable`, `current` and `data_through`. Every summary response
-also carries its own `served_from`. A mart is current when its last date
-and the newest load id in `marts.store_day` equal the landing tables', so
-a date loaded again after the last build makes every mart not current.
+also carries its own `served_from`. A mart is current when its smallest and
+largest `source_load_id` equal the newest load id in
+`grocery.store_daily_metrics`, so a date loaded again after the last build
+makes the marts not current, and the API answers that date from the
+landing tables until the next build.
 
-`landing` is expected for a minute or two between a load and the dbt
-build that follows it in the daily job, and on the first day after a
-release that adds a mart, until the first build creates it. When it
+`landing` is expected between a load and the dbt build that follows it,
+and for up to 60 seconds after the build (the API keeps a landing answer
+that long). It is also expected on the first day after a release that
+adds a mart, until the first build creates it. When it
 persists after a daily run finished:
 
 1. **Run the daily job.** Actions, daily-pipeline, Run workflow, with no

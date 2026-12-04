@@ -310,7 +310,8 @@ landing tables hold the same rows as the first four files, plus
 the date), with no uniqueness on the natural key, so the duplicates stay.
 `ops.pipeline_runs` has one row per load. dbt builds `grocery_staging`
 views and `marts` tables from them: three incremental daily-grain marts
-(`store_day`, `department_day`, `exception_list`) and the serving marts
+(`store_day`, `department_day`, `exception_list`) and the serving marts,
+each with the `source_load_id` the API checks for freshness,
 the `/summary/*` endpoints read, each under an enforced dbt contract
 ([0013](docs/decisions/0013-dbt-marts-are-the-serving-layer.md)).
 `scripts/check_schema_contract.py` checks that the tables the API reads

@@ -3,8 +3,10 @@
 # scheduled workflow runs (scripts/daily_job.py), for business dates
 # after the frozen window instead of "yesterday", with the incremental
 # dbt build after each load, then a re-run of the last date and its
-# build, a count of flags on the store-days the sim left clean, and the
-# API wake-up, portal revalidation and check the workflow ends with.
+# build, a count of flags on the store-days the sim left clean, a load of
+# an existing date again with a raised figure (served from landing with
+# the new total until the build, then from the marts) and its restore,
+# and the API wake-up, portal revalidation and check the workflow ends with.
 # The compose daily service runs it once the dbt marts exist for the
 # frozen window and the portal is up; scripts/acceptance.sh reads the
 # lines that start with "rehearsal" and "mart check".
