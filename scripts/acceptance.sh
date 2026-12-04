@@ -261,6 +261,8 @@ for want in \
   "late re-load after the build: dashboard total *, from mart" \
   "late re-load undone: dashboard total *, from mart"; do
   line=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*rehearsal \(late re-load[^:]*:.*\)/\1/p" | grep -F -- "${want%%:*}:" | tail -n 1)
+  # the expected lines carry * wildcards for the figures, so $want is a glob on purpose
+  # shellcheck disable=SC2254
   case $line in
     $want) echo "  ok  rehearsal, $line" ;;
     *) fail "daily: no '$want' line in its log (got '$line'): the api did not notice a date loaded again with a new figure, or did not serve it from the marts after the build" ;;
