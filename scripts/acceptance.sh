@@ -1,24 +1,33 @@
 #!/usr/bin/env bash
 # Acceptance test for the whole platform. Starts from empty volumes,
 # builds and runs the stack, then checks, in order:
+#   - the copies one service keeps of another's files (the canonical
+#     fixtures, the portal's copy of the API's OpenAPI document);
 #   - the database: the frozen window in Postgres equals the canonical
 #     files, the daily rehearsal loaded the expected rows, its re-run of
 #     the last date changed no row count, and the thresholds in force for
 #     the rehearsal's dates flag no margin on store-days the sim left
 #     clean;
+#   - the dbt marts: the first build (frozen window) exited 0, and before
+#     the rehearsal started the marts gave the landing tables' figures
+#     and the portal's committed snapshots equalled a fresh export from
+#     the API; the rehearsal's two incremental builds exited 0, and
+#     around each of them the API answered from the landing tables
+#     before the build and from the marts after it, with equal figures;
 #   - the API: connected as the read-only role, database mode with the
 #     rehearsal's data-through date, the canary values on the frozen
-#     window, the seed-43 holdout block, /freshness and every /summary
-#     endpoint;
+#     window, the seed-43 holdout block, /freshness, and every /summary
+#     endpoint reporting served_from "mart", with the same figures as the
+#     second API instance that can read only the landing tables;
 #   - the portal: the same values through its proxy, no fixture
-#     fallback, its revalidate route (401 without the token, 200 with
-#     it), each page it lists to warm (the drilldowns included) built
-#     from the database through the rehearsal's last date and then served
-#     from cache, and the status of the other pages;
-#   - the warehouse: dbt build on Postgres exited 0, built the marts over
-#     the rehearsal's last date and granted them to the read role, which
-#     the API's login can then read, and the API still answers
-#     /summary/departments from the database.
+#     fallback, served_from "mart" on /api/health and on every summary
+#     page, its revalidate route (401 without the token, 200 with it),
+#     each page it lists to warm (the drilldowns included) built from the
+#     database through the rehearsal's last date and then served from
+#     cache, and the status of the other pages;
+#   - the marts' access and content: the read role reads every mart and
+#     the landing-only role none, and a dbt build --full-refresh gives
+#     the rows the incremental builds left, table by table.
 # Then it tears everything down. Prints PASS or the first failing check.
 #
 # Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
@@ -62,6 +71,9 @@ REVALIDATE_TOKEN=local-only-revalidate-secret
 # service connects as, and its local-only password.
 READ_ROLE=ks_reader
 READ_PASSWORD=local-only-reader-password
+# The role of the second API instance, which can read the landing tables
+# and no mart (docker/postgres-init/01-read-role.sql).
+LANDING_ROLE=ks_landing_reader
 
 fail() {
   echo "FAIL: $1"
@@ -126,6 +138,12 @@ sql() {
   docker compose exec -T postgres psql -U knotshore -d knotshore -tA -v ON_ERROR_STOP=1 -c "$1" | tail -n 1
 }
 
+# sql_all <query>: every line the statement prints, from the stack's
+# database.
+sql_all() {
+  docker compose exec -T postgres psql -U knotshore -d knotshore -tA -v ON_ERROR_STOP=1 -c "$1"
+}
+
 # sql_as_reader <query>: as sql, but logged in as the read-only role with
 # its password over TCP, the way the api connects.
 sql_as_reader() {
@@ -151,11 +169,13 @@ wait_exited() {
   docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$id" 2>/dev/null
 }
 
-echo "1/7 Removing any earlier stack and its volumes"
+echo "1/7 Checking the copies the services keep of each other's files, and removing any earlier stack and its volumes"
+copies=$(bash scripts/check_byte_identity.sh 2>&1) || { printf '%s\n' "$copies"; fail "a service's copy of another's file differs (the canonical fixtures, or the portal's copy of the API's openapi.json; see MISMATCH above)"; }
+echo "  ok  the canonical fixtures and the OpenAPI copy are identical across services"
 docker compose down -v --remove-orphans >/dev/null 2>&1
 
-echo "2/7 Building images, starting postgres, running both sim runs, etl, the api, the portal and the daily rehearsal (first build takes several minutes)"
-docker compose up -d --build || fail "docker compose up: a build failed, postgres never became healthy, sim-engine, sim-engine-holdout, etl, read-role-grants or daily exited non-zero, or the api or the portal never became healthy"
+echo "2/7 Building images, starting postgres, running both sim runs, etl, the first dbt build, both api instances, the frozen-window checks, the portal and the daily rehearsal (first build takes several minutes)"
+docker compose up -d --build || fail "docker compose up: a build failed, postgres never became healthy, sim-engine, sim-engine-holdout, etl, read-role-grants, warehouse, frozen-window-checks or daily exited non-zero, or an api or the portal never became healthy"
 
 echo "3/7 Waiting for the portal healthcheck"
 portal=$(docker compose ps -q portal)
@@ -191,6 +211,48 @@ last_status=$(sql "SELECT status FROM ops.pipeline_runs ORDER BY run_id DESC LIM
 [ "$last_status" = succeeded ] || fail "database: latest pipeline run is '$last_status', expected succeeded"
 echo "  ok  latest pipeline run succeeded"
 
+# The marts: one build over the frozen window, the checks that ran before
+# the rehearsal, then the rehearsal's own builds and comparisons.
+state=$(wait_exited warehouse)
+[ "$state" = "exited 0" ] || fail "warehouse: the first dbt build state is '$state', expected 'exited 0': a model or a data test failed on Postgres (see the warehouse-1 lines below)"
+summary=$(docker compose logs --no-color warehouse | grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' | tail -n 1 | tr -d '\r')
+case $summary in *"ERROR=0"*) ;; *) fail "warehouse: no dbt summary with ERROR=0 in the log: '$summary'" ;; esac
+echo "  ok  warehouse: first dbt build over the frozen window exited 0: $summary"
+state=$(wait_exited frozen-window-checks)
+[ "$state" = "exited 0" ] || fail "frozen-window-checks: state '$state', expected 'exited 0': a /summary answer from the marts differed from the landing tables, or the portal's committed snapshots differ from what the api serves (see the frozen-window-checks-1 lines below)"
+gate=$(docker compose logs --no-color frozen-window-checks | tr -d '\r')
+line=$(printf '%s\n' "$gate" | sed -n 's/.*mart check \[frozen window\]: //p' | tail -n 1)
+case $line in
+  "mart equals landing for "*" requests through $WINDOW_END") ;;
+  *) fail "frozen-window-checks: no passing 'mart check [frozen window]' line through $WINDOW_END (got '$line')" ;;
+esac
+echo "  ok  frozen window, before the rehearsal: $line"
+printf '%s\n' "$gate" | grep -q 'matches a fresh export' \
+  || fail "frozen-window-checks: no 'matches a fresh export' line: the portal's snapshot manifest was not compared with the api"
+echo "  ok  the portal's committed snapshot manifest equals a fresh export from the api"
+# After each load and after each re-run, the api must have answered from
+# the landing tables until the build, and from the marts after it.
+for pair in \
+  "after the load, before the build|both paths answer from landing and agree for " \
+  "after the load and the build|mart equals landing for " \
+  "after the re-run, before the build|both paths answer from landing and agree for " \
+  "after the re-run and the build|mart equals landing for "; do
+  label=${pair%%|*}
+  want=${pair#*|}
+  line=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*mart check \\[$label\\]: //p" | tail -n 1)
+  case $line in
+    "$want"*" requests through $DATA_THROUGH") echo "  ok  rehearsal, $label: $line" ;;
+    *) fail "daily: no passing 'mart check [$label]' line through $DATA_THROUGH in its log (got '$line')" ;;
+  esac
+done
+for label in "after the load" "after the re-run"; do
+  line=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*rehearsal dbt build $label: //p" | tail -n 1)
+  case $line in
+    *" s, PASS="*"ERROR=0"*) echo "  ok  rehearsal: incremental dbt build $label took $line" ;;
+    *) fail "daily: no passing 'rehearsal dbt build $label' line in its log (got '$line')" ;;
+  esac
+done
+
 echo "5/7 Checking the API"
 check "api /health mode" "$API/health" database grocery_pipeline mode
 check "api /health data through" "$API/health" "$DATA_THROUGH" grocery_pipeline data_through
@@ -211,9 +273,24 @@ check "api holdout false positives" "$DQ" "$HOLDOUT_FALSE_POSITIVES" holdout fal
 check "api /freshness source" "$API/freshness" database source
 check "api /freshness data through" "$API/freshness" "$DATA_THROUGH" data_through
 check "api /freshness last run" "$API/freshness" succeeded last_run status
+# The database has been built into marts and the rehearsal's last date has
+# a build after it, so every summary must come from a mart.
 for path in /summary/dashboard /summary/stores /summary/stores/1 /summary/departments /summary/departments/1 /summary/exceptions; do
   check "api $path source" "$API$path" database freshness source
+  check "api $path served_from" "$API$path" mart served_from
 done
+check "api /health served_from" "$API/health" mart grocery_pipeline served_from
+behind=$(curl -fsS --max-time 30 "$API/health" | py 'import json, sys; marts = json.load(sys.stdin)["grocery_pipeline"]["marts"]; print(" ".join(sorted(k for k, v in marts.items() if not (v["readable"] and v["current"]))))' | tr -d '\r') \
+  || fail "api /health: no grocery_pipeline.marts in the answer"
+[ -z "$behind" ] || fail "api /health: marts not readable and current: $behind (the read role lacks a grant, or the build did not reach them)"
+echo "  ok  every mart is readable and current on /health"
+# The same requests to the instance that cannot read the marts: the
+# figures must be equal. The rehearsal did this after each build; this
+# is the state the portal and the checks above saw.
+out=$(docker compose run --rm --no-deps -T daily /opt/etl/bin/python /app/scripts/check_mart_matches_landing.py \
+  --mart-url http://api:8000 --landing-url http://api-landing:8000 --through "$DATA_THROUGH" --label "end of the run" 2>&1) \
+  || { printf '%s\n' "$out"; fail "the marts and the landing tables give different figures at the end of the run (see the FAIL lines above)"; }
+echo "  ok  $(printf '%s\n' "$out" | tr -d '\r' | tail -n 1)"
 # The api's pool keeps its connections open, so after the requests above
 # its sessions show who it logs in as.
 sessions=$(sql "SELECT count(*) FROM pg_stat_activity WHERE usename = '$READ_ROLE'" | tr -d '\r') || fail "database: could not read pg_stat_activity"
@@ -222,6 +299,7 @@ echo "  ok  the api reads the database as $READ_ROLE ($sessions session(s))"
 
 echo "6/7 Checking the portal"
 check "portal /api/health mode" "$PORTAL/api/health" database grocery_pipeline mode
+check "portal /api/health served_from" "$PORTAL/api/health" mart grocery_pipeline served_from
 check "portal 2025 net sales" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
 check "portal anomaly flags through $WINDOW_END" "$PORTAL/api/anomalies?limit=1&end_date=$WINDOW_END" "$FLAGS" total
 check "portal store-days through $WINDOW_END" "$PORTAL/api/store-metrics?limit=1&end_date=$WINDOW_END" "$STORE_DAYS" total
@@ -263,6 +341,13 @@ for path in $PAGES; do
   [ -n "$fresh" ] || fail "portal $path: no element with data-source"
   case $fresh in *'data-source="database"'*) ;; *) fail "portal $path: freshness is not from the database: $fresh" ;; esac
   case $fresh in *"data-through=\"$DATA_THROUGH\""*) ;; *) fail "portal $path: freshness does not show data through $DATA_THROUGH: $fresh" ;; esac
+  # Every page but the detection-quality page is built from a /summary
+  # answer, and the portal puts the API's served_from on its freshness
+  # element (never displayed).
+  case $path in
+    /about/*) ;;
+    *) case $fresh in *'data-served-from="mart"'*) ;; *) fail "portal $path: freshness does not say the summary came from a mart: $fresh" ;; esac ;;
+  esac
   # next start marks a page served from its cache with x-nextjs-cache:
   # HIT. Right after a revalidation Next can render a page twice, so up to
   # three repeat requests may reach the cached copy.
@@ -285,35 +370,46 @@ page /departments 200
 page /exceptions 200
 page /about/detection-quality 200
 
-# Nothing waits for the warehouse service, so wait for it here. It
-# starts when the daily rehearsal exits and usually finishes before the
-# portal is up.
-echo "7/7 Checking the warehouse dbt build on Postgres"
-state=$(wait_exited warehouse)
-case $state in
-  "exited 0") ;;
-  missing) fail "warehouse: compose created no container (did daily exit 0?)" ;;
-  exited*) fail "warehouse: dbt build exited ${state#exited }: a model or a data test failed on Postgres (see the warehouse-1 lines below)" ;;
-  *) fail "warehouse: container state '${state% *}' after 5 minutes, not exited" ;;
-esac
-summary=$(docker compose logs --no-color warehouse | grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' | tail -n 1)
-[ -n "$summary" ] || fail "warehouse: exited 0 but printed no dbt summary line"
-echo "  ok  warehouse dbt build exited 0: $summary"
+# The first dbt build and its comparison with the landing tables were
+# checked in step 4, before the rehearsal. What is left is the end state.
+echo "7/7 Checking the marts' access and that the incremental builds equal a full refresh"
 mart_end=$(sql "SELECT max(period_end) FROM marts.department_summary WHERE period_grain = 'window'" | tr -d '\r') \
-  || fail "warehouse: marts.department_summary is missing from the database"
-[ "$mart_end" = "$DATA_THROUGH" ] || fail "warehouse: marts.department_summary ends at '$mart_end', expected $DATA_THROUGH (dbt ran before the daily rehearsal finished?)"
+  || fail "marts.department_summary is missing from the database"
+[ "$mart_end" = "$DATA_THROUGH" ] || fail "marts.department_summary ends at '$mart_end', expected $DATA_THROUGH (the rehearsal's last build did not reach it)"
 echo "  ok  marts.department_summary covers through $mart_end"
 rows=$(sql_as_reader "SELECT count(*) FROM marts.department_summary" | tr -d '\r') \
-  || fail "warehouse: $READ_ROLE, logged in as the api logs in, cannot read marts.department_summary (dbt build without KS_READ_ROLE?)"
+  || fail "$READ_ROLE, logged in as the api logs in, cannot read marts.department_summary (dbt build without KS_READ_ROLE?)"
 echo "  ok  $READ_ROLE reads marts.department_summary ($rows rows)"
-# The api reads the mart when it is current and computes the same figures
-# from the landing tables when it is not or cannot be read; its answer
-# does not say which. So this checks what can be seen: the read role can
-# read the mart (above) and the summary is still served from the
-# database after the build. The api caches the summary per data state,
-# which the build does not change, so this answer may come from the
-# cache.
-check "api /summary/departments source after the warehouse build" "$API/summary/departments" database freshness source
+mart_filter="table_schema = 'marts' AND table_type = 'BASE TABLE'"
+mart_count=$(sql "SELECT count(*) FROM information_schema.tables WHERE $mart_filter" | tr -d '\r')
+[ "${mart_count:-0}" -gt 0 ] || fail "database: no tables in the marts schema"
+unreadable=$(sql "SELECT count(*) FROM information_schema.tables WHERE $mart_filter AND NOT has_table_privilege('$READ_ROLE', format('%I.%I', table_schema, table_name), 'SELECT')" | tr -d '\r')
+[ "$unreadable" = 0 ] || fail "$READ_ROLE cannot select from $unreadable of the $mart_count mart tables (default privileges in docker/read-role-grants.sql, or KS_READ_ROLE on the build)"
+echo "  ok  $READ_ROLE can select from all $mart_count mart tables"
+open_marts=$(sql "SELECT count(*) FROM information_schema.tables WHERE $mart_filter AND has_table_privilege('$LANDING_ROLE', format('%I.%I', table_schema, table_name), 'SELECT')" | tr -d '\r')
+schema_use=$(sql "SELECT has_schema_privilege('$LANDING_ROLE', 'marts', 'USAGE')" | tr -d '\r')
+{ [ "$open_marts" = 0 ] && [ "$schema_use" = f ]; } || fail "$LANDING_ROLE can reach the marts (usage on the schema: $schema_use, $open_marts tables selectable); the landing comparison would read the marts too"
+echo "  ok  $LANDING_ROLE can reach none of the marts, so api-landing answers from the landing tables"
+
+# Incremental equals full refresh: copy every mart as the rehearsal left
+# it, rebuild all of them from scratch, and compare table by table, in
+# both directions and counting duplicates (EXCEPT ALL).
+scratch=scratch_incremental
+tables=$(sql_all "SELECT table_name FROM information_schema.tables WHERE $mart_filter ORDER BY 1" | tr -d '\r') || fail "database: could not list the marts"
+sql "CREATE SCHEMA $scratch" >/dev/null || fail "database: could not create the scratch schema"
+for t in $tables; do
+  sql "CREATE TABLE $scratch.$t AS SELECT * FROM marts.$t" >/dev/null || fail "database: could not copy marts.$t"
+done
+full=$(docker compose run --rm --no-deps -T warehouse python run_dbt.py build --full-refresh 2>&1) \
+  || { printf '%s\n' "$full" | tail -n 40; fail "warehouse: dbt build --full-refresh failed on the rehearsed database (see the dbt output above)"; }
+echo "  ok  dbt build --full-refresh: $(printf '%s\n' "$full" | grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' | tail -n 1 | tr -d '\r')"
+for t in $tables; do
+  differing=$(sql "SELECT count(*) FROM ((SELECT * FROM marts.$t EXCEPT ALL SELECT * FROM $scratch.$t) UNION ALL (SELECT * FROM $scratch.$t EXCEPT ALL SELECT * FROM marts.$t)) d" | tr -d '\r')
+  [ "$differing" = 0 ] || fail "marts.$t: $differing rows differ between the incremental builds and --full-refresh (the incremental model drifted from its full definition)"
+  count=$(sql "SELECT count(*) FROM marts.$t" | tr -d '\r')
+  echo "  ok  marts.$t: incremental equals full refresh ($count rows)"
+done
+sql "DROP SCHEMA $scratch CASCADE" >/dev/null 2>&1 || fail "database: could not drop the scratch schema"
 
 if [ "${KEEP_UP:-0}" = 1 ]; then
   echo "PASS (stack left running: $PORTAL)"
