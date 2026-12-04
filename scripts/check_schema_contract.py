@@ -2,20 +2,25 @@
 """Check the API's read models against the ETL's schema at the pins.
 
 The ETL owns the database through its Alembic migrations
-(``services/etl/migrations/versions/*.py``) and builds the marts with dbt
-(``services/etl/warehouse/models/marts/*.sql``). The API declares the
+(``services/etl/migrations/versions/*.py``) and builds the marts with dbt;
+every mart has an enforced contract (``services/etl/warehouse/models/
+marts/*.yml``) that fixes its columns and types. The API declares the
 tables it reads in ``services/api/app/models/grocery.py`` (SQLAlchemy
 Core) and ``services/api/app/models/economic.py`` (ORM classes). This
 script reads all of them as text, so it needs no database and no
 packages, and checks every table the API declares:
 
-* the table exists in the migrations (or, for ``marts.*``, as a dbt
-  model);
-* every column the API declares exists there, and, for migrated tables,
-  has the same type;
+* the table exists in the migrations (or, for ``marts.*``, as a dbt model
+  with an enforced contract);
+* every column the API declares exists there with the same type (for a
+  mart, the contract's ``data_type``, numeric precision included);
 * a column the API declares NOT NULL is NOT NULL in the migrations (the
   reverse is harmless for reads and is allowed);
 * the API's columns appear in the migration's column order.
+
+The contracts are read with a small line parser, not a YAML library, so
+the check stays standard library only; it relies on the files' two-space
+indentation and fails on a mart it cannot find rather than skipping it.
 
 Statements in an ``upgrade()`` that this script does not understand
 (``ALTER TABLE``, ``DROP``, ``RENAME``) fail the check instead of being
@@ -37,7 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ETL = ROOT / "services" / "etl"
 API = ROOT / "services" / "api"
 MIGRATIONS = ETL / "migrations" / "versions"
-MARTS = ETL / "warehouse" / "models" / "marts"
+MART_CONTRACTS = ETL / "warehouse" / "models" / "marts"
 API_MODELS = (API / "app" / "models" / "grocery.py", API / "app" / "models" / "economic.py")
 
 # Postgres spellings, normalised.
@@ -51,6 +56,7 @@ SQL_TYPES = {
 API_TYPES = {
     "BigInteger": "bigint", "Integer": "integer", "Text": "text", "String": "text",
     "Date": "date", "Double": "double precision", "Float": "double precision",
+    "Boolean": "boolean",
 }
 
 
@@ -239,19 +245,57 @@ def etl_tables() -> dict[str, Table]:
     return tables
 
 
-def mart_columns(name: str) -> list[str] | None:
-    """Output column names of a dbt mart: the aliases of its final select."""
-    path = MARTS / f"{name}.sql"
-    if not path.is_file():
-        return None
-    sql = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8"))
-    final = sql[sql.lower().rindex("\nselect") + len("\nselect"):]
-    final = re.split(r"\n\s*from\b", final, maxsplit=1, flags=re.I)[0]
-    names = []
-    for item in _split_top_level(final):
-        alias = re.search(r"\bas\s+([a-z_]+)\s*$", item, re.I)
-        names.append(alias.group(1) if alias else item.split(".")[-1].strip())
-    return [n.lower() for n in names]
+@dataclass
+class MartContract:
+    enforced: bool = False
+    columns: dict[str, str] = field(default_factory=dict)
+
+
+_MODEL = re.compile(r"^  - name: (\w+)\s*$")
+_COLUMNS = re.compile(r"^    columns:\s*$")
+_COLUMN = re.compile(r"^      - name: (\w+)\s*$")
+_DATA_TYPE = re.compile(r"^        data_type: (.+?)\s*$")
+_ENFORCED = re.compile(r"^        enforced: (true|false)\s*$")
+
+
+def parse_mart_contracts(text: str) -> dict[str, MartContract]:
+    """Models in a dbt schema file: whether the contract is enforced and
+    each column's ``data_type``, lower-cased. Reads the layout the ETL's
+    files use: a model at two spaces of indent, ``config: contract:
+    enforced:`` under it, ``columns:`` at four, each column at six with its
+    ``data_type`` at eight."""
+    models: dict[str, MartContract] = {}
+    model: MartContract | None = None
+    column: str | None = None
+    in_contract = False
+    for line in text.splitlines():
+        if match := _MODEL.match(line):
+            model = models.setdefault(match.group(1), MartContract())
+            column, in_contract = None, False
+        elif model is None:
+            continue
+        elif line.strip() == "contract:":
+            in_contract = True
+        elif in_contract and (match := _ENFORCED.match(line)):
+            model.enforced = match.group(1) == "true"
+            in_contract = False
+        elif _COLUMNS.match(line):
+            column = None
+        elif match := _COLUMN.match(line):
+            column = match.group(1)
+        elif column and (match := _DATA_TYPE.match(line)):
+            model.columns[column] = match.group(1).lower()
+    return models
+
+
+def mart_contracts() -> dict[str, MartContract]:
+    files = sorted(MART_CONTRACTS.glob("*.yml"))
+    if not files:
+        raise ValueError(f"no dbt schema files in {MART_CONTRACTS}")
+    contracts: dict[str, MartContract] = {}
+    for path in files:
+        contracts.update(parse_mart_contracts(path.read_text(encoding="utf-8")))
+    return contracts
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +322,11 @@ def _type_name(node: ast.expr) -> str:
 
 def _api_type(type_node: ast.expr) -> str:
     name = _type_name(type_node)
+    if name == "Numeric":
+        if not (isinstance(type_node, ast.Call) and len(type_node.args) == 2):
+            raise ValueError("Numeric needs a precision and a scale: Numeric(14, 2)")
+        precision, scale = (ast.literal_eval(arg) for arg in type_node.args)
+        return f"numeric({precision}, {scale})"
     if name == "DateTime":
         timezone = isinstance(type_node, ast.Call) and _kwarg(type_node, "timezone")
         return "timestamptz" if timezone else "timestamp"
@@ -343,19 +392,35 @@ def api_tables() -> dict[str, Table]:
 # ---------------------------------------------------------------------------
 
 
-def compare(api: Table, etl: dict[str, Table]) -> list[str]:
+def compare_mart(api: Table, contracts: dict[str, MartContract]) -> list[str]:
+    """The API's declared mart columns against the mart's dbt contract."""
+    bare = api.name.partition(".")[2]
+    mart = contracts.get(bare)
+    if mart is None:
+        return [f"{api.name} ({api.source}): no dbt model {bare} in the marts' schema files"]
     problems: list[str] = []
-    schema, _, bare = api.name.partition(".")
-    if schema == "marts":
-        columns = mart_columns(bare)
-        if columns is None:
-            return [f"{api.name} ({api.source}): no dbt model warehouse/models/marts/{bare}.sql"]
-        for column in api.columns:
-            if column.name not in columns:
-                problems.append(
-                    f"{api.name}.{column.name} ({api.source}): not in the dbt model's output"
-                )
-        return problems
+    if not mart.enforced:
+        problems.append(f"{api.name}: the dbt model has no enforced contract")
+    for column in api.columns:
+        declared = mart.columns.get(column.name)
+        if declared is None:
+            problems.append(
+                f"{api.name}.{column.name} ({api.source}): not a column of the dbt contract"
+            )
+        elif declared != column.type:
+            problems.append(
+                f"{api.name}.{column.name}: API reads {column.type}, "
+                f"the dbt contract says {declared}"
+            )
+    return problems
+
+
+def compare(
+    api: Table, etl: dict[str, Table], contracts: dict[str, MartContract] | None = None,
+) -> list[str]:
+    if api.name.partition(".")[0] == "marts":
+        return compare_mart(api, contracts if contracts is not None else mart_contracts())
+    problems: list[str] = []
     target = etl.get(api.name)
     if target is None:
         return [f"{api.name} ({api.source}): no CREATE TABLE in the ETL's migrations"]
@@ -384,6 +449,7 @@ def main() -> int:
     try:
         etl = etl_tables()
         api = api_tables()
+        contracts = mart_contracts()
     except OSError as exc:
         print(f"Schema check FAILED: {exc} (is every submodule checked out?)")
         return 1
@@ -392,18 +458,18 @@ def main() -> int:
         return 1
     failures: list[str] = []
     for name in sorted(api):
-        problems = compare(api[name], etl)
+        problems = compare(api[name], etl, contracts)
         if problems:
             failures += problems
         else:
-            kind = "dbt model" if name.startswith("marts.") else etl[name].source
+            kind = "dbt contract" if name.startswith("marts.") else etl[name].source
             print(f"ok     {name}: {len(api[name].columns)} columns match ({kind})")
     if failures:
         print("Schema check FAILED:")
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print(f"The API's {len(api)} read models match the ETL's migrations and marts.")
+    print(f"The API's {len(api)} read models match the ETL's migrations and dbt contracts.")
     return 0
 
 
