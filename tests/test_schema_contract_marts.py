@@ -96,3 +96,45 @@ def test_the_api_types_numeric_and_boolean_as_the_contract_spells_them() -> None
     assert kind("Numeric(9, 4)") == "numeric(9, 4)"
     assert kind("Boolean") == "boolean"
     assert kind("Double") == "double precision"
+
+
+MACRO_BUILT = """\
+models:
+  - name: store_summary
+    description: >
+      Built from a macro, so its SQL file has no column list to read.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [section, store_id]
+    columns:
+      - name: section
+        data_type: text
+        constraints: [{type: not_null}]
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [store, day]
+      - name: year_total_sales
+        data_type: double precision
+"""
+
+
+def test_a_macro_built_model_is_read_from_its_contract_alone() -> None:
+    marts = contract.parse_mart_contracts(MACRO_BUILT)
+    assert marts["store_summary"].enforced is True
+    assert marts["store_summary"].columns == {
+        "section": "text", "year_total_sales": "double precision",
+    }
+    api = api_table("marts.store_summary", section="text", year_total_sales="double precision")
+    assert contract.compare_mart(api, marts) == []
+
+
+def test_numeric_without_precision_is_refused_not_guessed() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="precision"):
+        contract._api_type(ast.parse("Numeric", mode="eval").body)
