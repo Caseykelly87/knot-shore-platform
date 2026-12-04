@@ -14,6 +14,9 @@
 #     the API; the rehearsal's two incremental builds exited 0, and
 #     around each of them the API answered from the landing tables
 #     before the build and from the marts after it, with equal figures;
+#     and a date loaded again with a raised figure was served from the
+#     landing tables with the new total until the next build, then from
+#     the marts, and its original total came back when it was restored;
 #   - the API: connected as the read-only role, database mode with the
 #     rehearsal's data-through date, the canary values on the frozen
 #     window, the seed-43 holdout block, /freshness, and every /summary
@@ -231,12 +234,20 @@ printf '%s\n' "$gate" | grep -q 'matches a fresh export' \
   || fail "frozen-window-checks: no 'matches a fresh export' line: the portal's snapshot manifest was not compared with the api"
 echo "  ok  the portal's committed snapshot manifest equals a fresh export from the api"
 # After each load and after each re-run, the api must have answered from
-# the landing tables until the build, and from the marts after it.
+# the landing tables until the build, and from the marts after it. The
+# late re-load is the case where a date already in the marts is loaded
+# again with a different figure: the dashboard must show the new total
+# from the landing tables until the marts are rebuilt, and from the marts
+# (same total) after, and the original total again once the date is
+# restored.
 for pair in \
   "after the load, before the build|both paths answer from landing and agree for " \
   "after the load and the build|mart equals landing for " \
   "after the re-run, before the build|both paths answer from landing and agree for " \
-  "after the re-run and the build|mart equals landing for "; do
+  "after the re-run and the build|mart equals landing for " \
+  "after the late re-load, before the build|both paths answer from landing and agree for " \
+  "after the late re-load and the build|mart equals landing for " \
+  "after the original date is loaded again and the build|mart equals landing for "; do
   label=${pair%%|*}
   want=${pair#*|}
   line=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*mart check \\[$label\\]: //p" | tail -n 1)
@@ -245,7 +256,17 @@ for pair in \
     *) fail "daily: no passing 'mart check [$label]' line through $DATA_THROUGH in its log (got '$line')" ;;
   esac
 done
-for label in "after the load" "after the re-run"; do
+for want in \
+  "late re-load before the build: dashboard total * became *, from landing" \
+  "late re-load after the build: dashboard total *, from mart" \
+  "late re-load undone: dashboard total *, from mart"; do
+  line=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*rehearsal \(late re-load[^:]*:.*\)/\1/p" | grep -F -- "${want%%:*}:" | tail -n 1)
+  case $line in
+    $want) echo "  ok  rehearsal, $line" ;;
+    *) fail "daily: no '$want' line in its log (got '$line'): the api did not notice a date loaded again with a new figure, or did not serve it from the marts after the build" ;;
+  esac
+done
+for label in "after the load" "after the re-run" "after the late re-load" "after the original date is loaded again"; do
   line=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*rehearsal dbt build $label: //p" | tail -n 1)
   case $line in
     *" s, PASS="*"ERROR=0"*) echo "  ok  rehearsal: incremental dbt build $label took $line" ;;
