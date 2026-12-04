@@ -231,6 +231,8 @@ def check(
     for request in _exception_requests((exceptions or {}).get("window"))[1:]:
         compare(request)
 
+    if problems:
+        return problems, lines
     prefix = f"mart check [{label}]" if label else "mart check"
     if expect_source == "mart":
         result = f"mart equals landing for {compared} requests"

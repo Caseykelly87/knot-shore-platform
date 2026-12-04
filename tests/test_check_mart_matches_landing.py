@@ -18,7 +18,7 @@ THROUGH = "2026-01-03"
 
 def stamped(body: dict[str, Any], source: str) -> dict[str, Any]:
     return {
-        **body,
+        **copy.deepcopy(body),
         "served_from": source,
         "freshness": {
             "source": "database", "data_through": THROUGH, "stale": False,
@@ -224,3 +224,17 @@ def test_main_prints_the_summary_with_its_label(
     ])
     assert code == 0
     assert "mart check [after the build]: mart equals landing" in capsys.readouterr().out
+
+
+def test_no_success_line_is_printed_when_a_figure_differs(stack: Stack) -> None:
+    original = stack.__call__
+
+    def landing_off(url: str) -> tuple[int, Any]:
+        status, body = original(url)
+        if url == LANDING + "/summary/dashboard":
+            body["totals"]["s"] = 9.0
+        return status, body
+
+    problems, lines = checker.check(landing_off, MART, LANDING, through=THROUGH)
+    assert problems
+    assert not any("equals landing" in line for line in lines)
