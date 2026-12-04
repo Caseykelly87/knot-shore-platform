@@ -165,15 +165,20 @@ services:
     environment:
       DATABASE_URL: *local-database-url
       API_BASE_URL: http://api:8000
+      LANDING_API_URL: http://api-landing:8000
       PORTAL_URL: http://portal:3000
       REVALIDATE_SECRET: *local-revalidate-secret
       REHEARSAL_THROUGH: "2026-01-03"
+      # dbt grants SELECT on the marts to this role on every build.
+      KS_READ_ROLE: ks_reader
     volumes:
       - canonical:/data/canonical:ro
       - ./services/etl/data/processed/canonical:/data/committed-canonical:ro
     depends_on:
       etl:
         condition: service_completed_successfully
+      api-landing:
+        condition: service_healthy
       portal:
         condition: service_healthy
 
