@@ -10,7 +10,10 @@ from typing import Any
 import pytest
 import rehearsal_figures as figures
 
-HEADER = "date_key,store_id,gross_sales_total,net_sales_total,transactions_total,labor_cost,labor_cost_pct"
+HEADER = (
+    "date_key,store_id,gross_sales_total,net_sales_total,transactions_total,"
+    "labor_cost,labor_cost_pct"
+)
 ROWS = [
     "2026-01-02,1,112239.59,111015.28,2779,12305.0,0.1108",
     "2026-01-02,2,127602.98,126418.99,3104,14269.51,0.1129",
