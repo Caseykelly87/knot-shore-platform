@@ -140,6 +140,16 @@ from Git Bash in this repository:
 bash scripts/setup_cloud_scheduler.sh            # or --project <project>, --location <region>
 ```
 
+Without `--project` it uses gcloud's default project; if gcloud has
+none, or cannot read its configuration, the script prints gcloud's
+error and stops, and `--project knot-shore` (or `gcloud config set
+project knot-shore`) is the fix. Under Git Bash it gives curl and gcloud
+their file paths in Windows form (`cygpath -m`), since both are native
+Windows programs there. If a check fails with "could not reach
+api.github.com", the message carries curl's exit code and error line
+(for example 6, the name did not resolve, or 7, no connection: check
+the network or a proxy).
+
 Run it only once the release that adds the workflow's `trigger` input
 is on `main`: GitHub refuses a dispatch with an input the workflow does
 not declare (422), every day. The script reads the workflow on `main`
