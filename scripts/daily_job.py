@@ -338,7 +338,9 @@ def _macro(args: argparse.Namespace) -> list[str]:
 TRIGGER_ENV = "KS_RUN_TRIGGER"
 SCHEDULE_TRIGGER = "github-schedule"
 DISPATCH_TRIGGERS = ("manual", "cloud-scheduler")
-TRIGGER_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+# The ETL's rule for ops.pipeline_runs.trigger (its migration 0004 and its
+# CLI's --trigger), so a name the job accepts is never refused by the load.
+TRIGGER_NAME = re.compile(r"[a-z0-9_-]{1,32}")
 
 
 def run_trigger(event: str, requested: str) -> str:
