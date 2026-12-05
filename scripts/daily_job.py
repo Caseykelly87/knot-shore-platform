@@ -461,18 +461,56 @@ def revalidate_decision(status: int, reason: str) -> tuple[bool, str]:
     return False, f"revalidation answered {status} ({reason})"
 
 
-def cmd_revalidate(args: argparse.Namespace) -> int:
-    """POST /api/revalidate with the secret as a bearer token, then render
-    and check every page in PAGES_TO_WARM. The route only clears the
-    portal's cache; it renders nothing. revalidate_decision says which
-    answers are waited out with the backoff (no answer, 502, 504, 409
-    run_in_progress) and which fail at once (401 and 503: the token or the
-    portal's setting is wrong; 409 upstream_serving_fixtures: the API is
-    not on its database)."""
-    secret = os.environ.get("REVALIDATE_SECRET")
-    if not secret:
-        raise JobError("REVALIDATE_SECRET is not set")
-    url = args.portal_url.rstrip("/") + "/api/revalidate"
+# A page rendered while the API is slow is built from the portal's
+# fixtures, and the portal keeps that render for its FALLBACK_RETRY_SECONDS
+# (300 s, lib/api-mode.ts) under the same data tag as every other page
+# (lib/upstream.ts). Reading the page again only returns the cached
+# render; clearing the tag again drops it, and the next request renders
+# it anew. So when a warmed page is not from the database through the
+# expected date, the job waits for the API, clears the portal again (a
+# re-clear) and warms every page again, because a clear drops all of
+# them. The waits before each re-clear double from
+# RECLEAR_FIRST_WAIT_SECONDS and together never exceed this budget, so a
+# real outage still fails the step within a few minutes.
+RECLEAR_WAIT_BUDGET_SECONDS = 210
+RECLEAR_FIRST_WAIT_SECONDS = 30
+
+
+def reclear_waits(budget: float = RECLEAR_WAIT_BUDGET_SECONDS) -> list[float]:
+    """The waits before each re-clear: doubling, the last one cut to what
+    is left of ``budget``."""
+    waits: list[float] = []
+    wait: float = RECLEAR_FIRST_WAIT_SECONDS
+    while sum(waits) < budget:
+        waits.append(min(wait, budget - sum(waits)))
+        wait *= 2
+    return waits
+
+
+class RevalidationLog:
+    """What the revalidate step had to do, for the job summary: how often
+    it cleared the portal again, how many requests it repeated after a
+    wait, and which pages came back built from something other than the
+    database through the expected date."""
+
+    def __init__(self) -> None:
+        self.reclears = 0
+        self.retries = 0
+        self.fallback_pages: list[str] = []
+
+    def write(self) -> None:
+        _github_output({
+            "revalidate_reclears": self.reclears,
+            "revalidate_retries": self.retries,
+            "revalidate_fallback_pages": " ".join(self.fallback_pages),
+        })
+
+
+def _clear_portal(portal_url: str, secret: str, expected: date | None,
+                  log: RevalidationLog) -> str:
+    """POST /api/revalidate until it answers 200 or revalidate_decision
+    says to stop; returns the data_through the portal read from the API."""
+    url = portal_url.rstrip("/") + "/api/revalidate"
     delays = _delays()
     for attempt in range(len(delays) + 1):
         status, _, body = _http("POST", url, {"Authorization": f"Bearer {secret}"})
@@ -484,19 +522,64 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
             through = payload.get("data_through")
             print(f"revalidate: the portal cleared its cached pages (data through {through})")
             _github_output({"portal_data_through": through})
-            if args.through is not None and through != args.through.isoformat():
+            if expected is not None and through != expected.isoformat():
                 raise JobError(f"the portal read data through {through} from the API, "
-                               f"expected {args.through}")
+                               f"expected {expected}")
             if not through:
                 raise JobError("the portal's answer has no data_through")
-            check_pages(args.portal_url, through)
-            return 0
+            return str(through)
         retry, message = revalidate_decision(status, _reason(body))
         if not retry or attempt == len(delays):
             raise JobError(message)
         print(f"revalidate: {message}, trying again in {delays[attempt]:g} s", flush=True)
+        log.retries += 1
         time.sleep(delays[attempt])
     raise JobError("revalidation did not succeed")
+
+
+def cmd_revalidate(args: argparse.Namespace) -> int:
+    """POST /api/revalidate with the secret as a bearer token, then render
+    and check every page in PAGES_TO_WARM. The route only clears the
+    portal's cache; it renders nothing. revalidate_decision says which
+    answers are waited out with the backoff (no answer, 502, 504, 409
+    run_in_progress) and which fail at once (401 and 503: the token or the
+    portal's setting is wrong; 409 upstream_serving_fixtures: the API is
+    not on its database). A page that renders from the portal's fixtures
+    or with another date is cached that way, so it leads to a re-clear and
+    a second pass over every page (RECLEAR_WAIT_BUDGET_SECONDS)."""
+    secret = os.environ.get("REVALIDATE_SECRET")
+    if not secret:
+        raise JobError("REVALIDATE_SECRET is not set")
+    log = RevalidationLog()
+    try:
+        through = _clear_portal(args.portal_url, secret, args.through, log)
+        waits = reclear_waits()
+        while True:
+            wrong = warm_pages(args.portal_url, through, log)
+            if not wrong:
+                break
+            for page in wrong:
+                path = page.split(" ", 1)[0]
+                if path not in log.fallback_pages:
+                    log.fallback_pages.append(path)
+            if log.reclears == len(waits):
+                raise JobError(
+                    f"portal pages not built from the database through {through} after "
+                    f"{log.reclears} re-clear(s): " + "; ".join(wrong))
+            wait = waits[log.reclears]
+            log.reclears += 1
+            print(f"revalidate: {len(wrong)} page(s) cached a render that is not from the "
+                  f"database through {through}: {'; '.join(wrong)}. Re-clear {log.reclears} "
+                  f"of at most {len(waits)} in {wait:g} s, then every page is warmed again",
+                  flush=True)
+            time.sleep(wait)
+            through = _clear_portal(args.portal_url, secret, args.through, log)
+        if log.reclears:
+            print(f"revalidate: every page is from the database through {through} after "
+                  f"{log.reclears} re-clear(s)")
+        return 0
+    finally:
+        log.write()
 
 
 # The element that states what a page was built from: the data-freshness
@@ -546,6 +629,55 @@ def _page_freshness(portal_url: str, path: str) -> tuple[int, dict[str, str]]:
     return status, attrs
 
 
+def _describe(status: int, attrs: dict[str, str]) -> str:
+    if status != 200:
+        return f"status {status or 'no answer'}"
+    if attrs:
+        return (f"data-source={attrs.get('data-source')!r} "
+                f"data-through={attrs.get('data-through')!r}")
+    return "no element with data-source"
+
+
+def warm_pages(portal_url: str, through: str, log: RevalidationLog) -> list[str]:
+    """Render every page in PAGES_TO_WARM once, right after a clear, and
+    return the pages that answered 200 but were not built from the
+    database through ``through`` (each as "path (what it showed)"): the
+    portal now caches that render, so trying the page again cannot help;
+    the caller clears again. No answer, 502 or 504 is waited out with the
+    job's backoff, and any other status gets PAGE_ATTEMPTS tries; a page
+    that still answers an error, or has no element saying what it was
+    built from, fails the step."""
+    delays = _delays()
+    wrong: list[str] = []
+    broken: list[str] = []
+    for path in PAGES_TO_WARM:
+        tries = 0
+        for attempt in range(len(delays) + 1):
+            status, attrs = _page_freshness(portal_url, path)
+            if status == 200:
+                break
+            if status not in TRANSIENT_STATUSES:
+                tries += 1
+            if attempt == len(delays) or tries == PAGE_ATTEMPTS:
+                break
+            print(f"page {path}: {_describe(status, attrs)}, trying again in "
+                  f"{delays[attempt]:g} s", flush=True)
+            log.retries += 1
+            time.sleep(delays[attempt])
+        found = _describe(status, attrs)
+        if status != 200 or not attrs:
+            broken.append(f"{path} ({found})")
+        elif attrs.get("data-source") == "database" and attrs.get("data-through") == through:
+            print(f"page {path}: database through {through}")
+        else:
+            print(f"page {path}: {found}, cached by the portal until the next clear", flush=True)
+            wrong.append(f"{path} ({found})")
+    if broken:
+        raise JobError(f"portal pages not built from the database through {through}: "
+                       + "; ".join(broken + wrong))
+    return wrong
+
+
 def check_pages(portal_url: str, through: str) -> None:
     """GET every page in PAGES_TO_WARM; each must answer 200 and say it was
     built from the database through ``through``. No answer, 502 or 504 is
@@ -564,13 +696,7 @@ def check_pages(portal_url: str, through: str) -> None:
                 break
             if status not in TRANSIENT_STATUSES:
                 tries += 1
-            if status != 200:
-                found = f"status {status or 'no answer'}"
-            elif attrs:
-                found = (f"data-source={attrs.get('data-source')!r} "
-                         f"data-through={attrs.get('data-through')!r}")
-            else:
-                found = "no element with data-source"
+            found = _describe(status, attrs)
             if attempt == len(delays) or tries == PAGE_ATTEMPTS:
                 problems.append(f"{path} ({found})")
                 break
