@@ -66,8 +66,26 @@ case "$*" in
   "scheduler jobs describe"*"value(schedule)"*) echo "7 10 * * *" ;;
   "scheduler jobs describe"*"value(timeZone)"*) echo Etc/UTC ;;
   "scheduler jobs describe"*"value(scheduleTime)"*) echo 2026-12-05T10:07:00Z ;;
-  "scheduler jobs describe"*"value(lastAttemptTime)"*) echo 2026-12-04T12:00:00Z ;;
-  "scheduler jobs describe"*"value(status.code)"*) echo "${STUB_STATUS_CODE:-}" ;;
+  "scheduler jobs describe"*"value(lastAttemptTime)"*)
+    # Successive reads walk STUB_ATTEMPT_TIMES ("-" is no attempt yet),
+    # repeating the last; by default an earlier attempt, then the new one.
+    read -r -a times <<< "${STUB_ATTEMPT_TIMES:-2026-12-04T12:00:00Z 2026-12-05T21:58:44Z}"
+    n=$(cat "$STUB_LOG/attempt-reads" 2>/dev/null || echo 0)
+    echo $((n + 1)) > "$STUB_LOG/attempt-reads"
+    i=$(( n < ${#times[@]} ? n : ${#times[@]} - 1 ))
+    t=${times[$i]}; [ "$t" = - ] && t=
+    printf '%s\n' "$t" > "$STUB_LOG/attempt-shown"
+    echo "$t" ;;
+  "scheduler jobs describe"*"value(status.code)"*)
+    # Until the new attempt has been seen, the job reports -1, as the
+    # owner's run did when the status was read too early.
+    read -r -a times <<< "${STUB_ATTEMPT_TIMES:-2026-12-04T12:00:00Z 2026-12-05T21:58:44Z}"
+    last=${times[${#times[@]}-1]}
+    if [ "$(cat "$STUB_LOG/attempt-shown" 2>/dev/null)" = "$last" ] && [ "$last" != - ]; then
+      echo "${STUB_STATUS_CODE:-}"
+    else
+      echo -1
+    fi ;;
   "scheduler jobs describe"*) echo "" ;;
 esac
 exit 0
@@ -115,6 +133,9 @@ printf '%s' "${STUB_HTTP_STATUS:-200}"
 '''
 
 
+SLEEP = '#!/bin/sh\necho "$*" >> "$STUB_LOG/sleep"\n'
+
+
 @pytest.fixture
 def stubs(tmp_path: Path) -> dict[str, str]:
     if shutil.which("bash") is None:
@@ -123,7 +144,7 @@ def stubs(tmp_path: Path) -> dict[str, str]:
     log = tmp_path / "log"
     bin_dir.mkdir()
     log.mkdir()
-    for name, text in (("gcloud", GCLOUD), ("curl", CURL), ("sleep", "#!/bin/sh\nexit 0\n")):
+    for name, text in (("gcloud", GCLOUD), ("curl", CURL), ("sleep", SLEEP)):
         path = bin_dir / name
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
@@ -307,7 +328,38 @@ def test_an_unreadable_workflow_on_main_is_a_warning(stubs: dict[str, str]) -> N
 def test_run_now_fails_when_the_attempt_failed(stubs: dict[str, str]) -> None:
     done = run(stubs, "--run-now", STUB_STATUS_CODE="3")
     assert done.returncode == 1
-    assert "the attempt failed" in done.stderr
+    assert "the attempt failed (code 3)" in done.stderr
+
+
+def sleeps(env: dict[str, str]) -> list[int]:
+    return [int(x) for x in log(env, "sleep").split()]
+
+
+def test_run_now_waits_for_the_attempt_before_judging_it(stubs: dict[str, str]) -> None:
+    """The owner's run: the status was read before Cloud Scheduler made
+    the attempt and showed -1, although GitHub accepted the dispatch."""
+    done = run(stubs, "--run-now",
+               STUB_ATTEMPT_TIMES="- - - 2026-12-05T21:58:44Z")
+    assert done.returncode == 0, done.stderr
+    assert "Last attempt: 2026-12-05T21:58:44Z, accepted" in done.stdout
+    assert "-1" not in done.stdout + done.stderr
+    assert sleeps(stubs) == [5, 5]
+
+
+def test_an_earlier_attempt_is_not_taken_for_the_new_one(stubs: dict[str, str]) -> None:
+    done = run(stubs, "--run-now", STUB_ATTEMPT_TIMES=(
+        "2026-12-04T12:00:00Z 2026-12-04T12:00:00Z 2026-12-04T12:00:00Z "
+        "2026-12-05T21:58:44Z"))
+    assert done.returncode == 0, done.stderr
+    assert "Last attempt: 2026-12-05T21:58:44Z, accepted" in done.stdout
+
+
+def test_no_attempt_within_the_wait_is_not_called_a_failure(stubs: dict[str, str]) -> None:
+    done = run(stubs, "--run-now", STUB_ATTEMPT_TIMES="2026-12-04T12:00:00Z")
+    assert done.returncode == 3
+    assert "no attempt recorded within 90 s" in done.stderr
+    assert "failed" not in done.stdout + done.stderr
+    assert sum(sleeps(stubs)) == 90
 
 
 CYGPATH = r'''#!/usr/bin/env bash
