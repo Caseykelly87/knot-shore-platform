@@ -178,7 +178,24 @@ names fields: the full output includes the `Authorization` header.
    A morning with a `cloud-scheduler` row followed by `github-schedule`
    rows that loaded nothing is the normal pattern. A morning with only
    `github-schedule` rows means the dispatch did not arrive: start with
-   step 1.
+   step 1. Rows written before the ETL recorded triggers, and runs
+   started without one (`load-canonical`), have no trigger.
+
+The same history is public on the API, without a database login:
+`<API_BASE_URL>/health` has `grocery_pipeline.recent_runs`, the last seven
+runs newest first, each with its `run_id`, `status`, `macro_status`,
+`trigger`, start and finish times, duration and row counts, and
+`grocery_pipeline.on_target`, which is `true` once `data_through` has
+reached `target_data_through` (yesterday in America/Chicago after 09:00
+there, the day before until then). For example:
+
+```bash
+curl -s "$API_BASE_URL/health" | python -c "import json, sys; g = json.load(sys.stdin)['grocery_pipeline']; print('on_target', g['on_target'], 'target', g['target_data_through']); [print(r['run_id'], r['status'], r['trigger'], r['started_at']) for r in g['recent_runs']]"
+```
+
+`on_target: false` after 09:00 Chicago time means no run has loaded
+yesterday yet: look at the newest rows' triggers to see which paths ran,
+then follow "No run appears" below.
 
 ### Rotate the token
 
