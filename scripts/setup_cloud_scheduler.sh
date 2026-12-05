@@ -37,8 +37,10 @@ set +x
 set -euo pipefail
 
 # Git Bash rewrites arguments that look like Unix paths before it starts
-# a Windows program such as gcloud. Nothing here should be rewritten; the
-# two files gcloud reads are passed as Windows paths (native_path).
+# a Windows program such as gcloud or Git for Windows' curl. That
+# rewriting is off here, so no argument is changed behind the script's
+# back, and every file path handed to curl or gcloud goes through
+# native_path instead.
 export MSYS_NO_PATHCONV=1
 
 # gcloud logs each command's arguments, the headers read from the flags
@@ -100,16 +102,14 @@ fail() { echo "setup_cloud_scheduler: $*" >&2; exit 1; }
 command -v gcloud >/dev/null || fail "gcloud is not on PATH"
 command -v curl >/dev/null || fail "curl is not on PATH"
 
-# A path gcloud (a Windows program under Git Bash) can open.
+# A path a native Windows program (gcloud, Git for Windows' curl) can
+# open: under Git Bash, cygpath -m gives the drive-letter form with
+# forward slashes (C:/Users/.../Temp/...), which both accept; elsewhere
+# the path is used as it is. Every file path passed to curl or gcloud
+# goes through this; bash itself keeps using the plain path.
 native_path() {
-  if command -v cygpath >/dev/null; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
+  if command -v cygpath >/dev/null; then cygpath -m "$1"; else printf '%s\n' "$1"; fi
 }
-
-if [ -z "$PROJECT" ]; then
-  PROJECT=$(gcloud config get-value project 2>/dev/null | tr -d '\r')
-fi
-[ -n "$PROJECT" ] || fail "no project: pass --project ID or run gcloud config set project ID"
-echo "Project $PROJECT, location $LOCATION, job $JOB"
 
 umask 077
 TMP=$(mktemp -d)
@@ -117,10 +117,22 @@ chmod 700 "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 130' INT TERM HUP
 
+if [ -z "$PROJECT" ]; then
+  if PROJECT=$(gcloud config get-value project 2>"$TMP/gcloud.err"); then
+    PROJECT=${PROJECT//$'\r'/}
+  else
+    rc=$?
+    cat "$TMP/gcloud.err" >&2
+    fail "gcloud could not read the default project (exit $rc); pass --project ID (for example --project knot-shore), or run gcloud config set project ID"
+  fi
+fi
+[ -n "$PROJECT" ] || fail "no project: gcloud's configuration has no default project; pass --project ID, or run gcloud config set project ID"
+echo "Project $PROJECT, location $LOCATION, job $JOB"
+
 # The dispatch sends the input trigger=cloud-scheduler; a workflow on
 # main that does not declare it makes GitHub answer 422 every day.
 echo "Checking that the workflow on main takes the trigger input"
-if curl -fsS --max-time 30 -o "$TMP/workflow.yml" "$WORKFLOW_FILE_URL"; then
+if curl -fsS --max-time 30 -o "$(native_path "$TMP/workflow.yml")" "$WORKFLOW_FILE_URL"; then
   grep -Eq '^      trigger:[[:space:]]*$' "$TMP/workflow.yml" \
     || fail "the workflow on main has no trigger input yet, so GitHub would refuse every dispatch (422). Merge the platform release that adds it to main first (docs/runbook.md, The daily trigger)."
   echo "  it does"
@@ -145,11 +157,20 @@ esac
 printf 'Authorization: Bearer %s\n' "$TOKEN" > "$TMP/auth-header"
 
 echo "Checking that the token can read the daily-pipeline workflow"
-status=$(curl -sS -o /dev/null -w '%{http_code}' \
-  -H @"$TMP/auth-header" \
-  -H "Accept: application/vnd.github+json" \
-  -H "X-GitHub-Api-Version: $API_VERSION" \
-  "$WORKFLOW_URL") || fail "could not reach api.github.com"
+# curl's own error goes to a file so the message below can include it;
+# with -sS it holds curl's error line only, never the request's headers.
+# The response body goes to a file in the private folder rather than
+# /dev/null, a name a native Windows curl is not sure to understand.
+if status=$(curl -sS -o "$(native_path "$TMP/discard")" -w '%{http_code}' \
+    -H @"$(native_path "$TMP/auth-header")" \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: $API_VERSION" \
+    "$WORKFLOW_URL" 2>"$TMP/curl.err"); then
+  :
+else
+  rc=$?
+  fail "could not reach api.github.com (curl exit $rc): $(tr -d '\r' < "$TMP/curl.err")"
+fi
 case $status in
   200) echo "  the token can see $WORKFLOW" ;;
   401) fail "GitHub refused the token (401): mistyped, expired or revoked" ;;
