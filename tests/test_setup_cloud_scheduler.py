@@ -19,6 +19,17 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "setup_cloud_sched
 TOKEN = "github_pat_11TESTONLY0000_abcdefghijklmnopqrstuvwxyz0123456789"
 
 GCLOUD = r'''#!/usr/bin/env bash
+# Under Git Bash (STUB_NATIVE=1) gcloud is the SDK's bash wrapper, which
+# passes its own /c/Users/... path to a native python; with Git Bash's
+# path conversion turned off that path stays unconverted and python
+# cannot open it.
+if [ "${STUB_NATIVE:-0}" = 1 ] \
+    && { [ -n "${MSYS_NO_PATHCONV:-}" ] || [ "${MSYS2_ARG_CONV_EXCL:-}" = "*" ]; }; then
+  sdk='C:\\c\\Users\\Casey\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk'
+  echo "c:\\python312\\python.exe: can't open file '$sdk\\lib\\gcloud.py':" \
+    "[Errno 2] No such file or directory" >&2
+  exit 2
+fi
 # A native Windows program (STUB_NATIVE=1) can open only the mixed paths
 # the stand-in cygpath makes (W:/...), not Git Bash's /tmp/... paths.
 native_open() {
@@ -354,3 +365,18 @@ def test_an_unreachable_github_names_curls_exit_code_and_error(stubs: dict[str, 
     assert "could not reach api.github.com" in done.stderr
     assert "exit 7" in done.stderr and "Failed to connect" in done.stderr
     assert TOKEN not in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("inherited", [{}, {"MSYS_NO_PATHCONV": "1"},
+                                       {"MSYS2_ARG_CONV_EXCL": "*"}])
+def test_the_gcloud_wrapper_runs_with_git_bash_path_conversion_on(
+    windows: dict[str, str], inherited: dict[str, str]
+) -> None:
+    """gcloud's bash wrapper needs Git Bash to convert the /c/... path it
+    hands to python, so the script must not turn conversion off for it,
+    even when the owner's shell already does. The paths the script passes
+    itself are converted with cygpath -m, so nothing relies on it."""
+    done = run({**windows, **inherited}, "--run-now")
+    assert done.returncode == 0, done.stderr
+    assert "can't open file" not in done.stderr
+    assert "scheduler jobs create http" in log(windows, "gcloud")
