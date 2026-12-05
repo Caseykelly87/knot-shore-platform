@@ -7,6 +7,8 @@
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# services/ holds the submodules; each repository lints its own code.
+extend-exclude = ["services"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]
