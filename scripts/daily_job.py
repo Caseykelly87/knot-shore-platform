@@ -365,6 +365,20 @@ def _trigger_name(value: str) -> str:
     return value
 
 
+def _given_trigger(args: argparse.Namespace) -> str | None:
+    """The run's trigger: ``--trigger`` (already checked by the parser),
+    else KS_RUN_TRIGGER stripped, held to the same rule; empty means none."""
+    if args.trigger:
+        return str(args.trigger)
+    value = os.environ.get(TRIGGER_ENV, "").strip()
+    if not value:
+        return None
+    if not TRIGGER_NAME.fullmatch(value):
+        raise JobError(f"{TRIGGER_ENV}={value!r} is not a trigger name: 1 to 32 lower-case "
+                       "letters, digits, hyphens or underscores")
+    return value
+
+
 def cmd_trigger(args: argparse.Namespace) -> int:
     trigger = run_trigger(args.event, args.requested)
     print(f"trigger: {trigger}")
@@ -382,7 +396,7 @@ def _load_with_trigger(command: str, args: argparse.Namespace, *cli: str) -> int
     """Run an ETL load. With a trigger (``--trigger`` or KS_RUN_TRIGGER),
     the ETL gets it in KS_RUN_TRIGGER, and as ``--trigger`` too when the
     pinned ETL's command accepts that option."""
-    trigger = args.trigger or os.environ.get(TRIGGER_ENV) or None
+    trigger = _given_trigger(args)
     env = None
     extra: list[str] = []
     if trigger:
@@ -979,7 +993,13 @@ def cmd_mark_failed(args: argparse.Namespace) -> int:
         print(f"mark-failed: run(s) {', '.join(map(str, ids))} are failed"
               f"{' (changed ' + ', '.join(map(str, changed)) + ')' if changed else ''}")
     else:
-        trigger = args.trigger or os.environ.get(TRIGGER_ENV) or None
+        # The failure must be recorded even with a bad trigger name.
+        try:
+            trigger = _given_trigger(args)
+        except JobError as exc:
+            print(f"mark-failed: {exc}; recording the failure without a trigger",
+                  file=sys.stderr)
+            trigger = None
         if trigger and _has_trigger_column():
             sql = ('INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail, '
                    '"trigger") VALUES (now(), now(), \'failed\', left(:reason, 500), '

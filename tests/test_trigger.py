@@ -212,21 +212,28 @@ def test_a_trigger_name_follows_the_etls_rule(name: str, accepted: bool) -> None
             daily_job.build_parser().parse_args(argv)
 
 
-@pytest.mark.parametrize("command", ["load", "mark-failed"])
-def test_a_malformed_trigger_in_the_environment_is_refused_before_the_etl(
-    command: str, monkeypatch: pytest.MonkeyPatch, no_outputs: None,
-    capsys: pytest.CaptureFixture[str],
+def test_a_malformed_trigger_in_the_environment_stops_the_load_before_the_etl(
+    monkeypatch: pytest.MonkeyPatch, no_outputs: None, capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv(daily_job.TRIGGER_ENV, "Cloud Scheduler")
     etl = FakeEtl(accepts_trigger=True)
-    sqls: list[str] = []
     monkeypatch.setattr(daily_job, "_etl", etl)
-    monkeypatch.setattr(daily_job, "_query", recording_query(True, sqls))
-    argv = (["load", "--output", "/tmp/x", "--through", "2026-01-03"] if command == "load"
-            else ["mark-failed", "--reason", "daily job failed"])
+    argv = ["load", "--output", "/tmp/x", "--through", "2026-01-03"]
     assert daily_job.main(argv) == daily_job.EXIT_FAILED
     assert "KS_RUN_TRIGGER" in capsys.readouterr().err
-    assert etl.runs == [] and not [s for s in sqls if s.startswith("INSERT")]
+    assert etl.runs == []
+
+
+def test_a_malformed_trigger_in_the_environment_still_lets_the_failure_be_recorded(
+    monkeypatch: pytest.MonkeyPatch, no_outputs: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(daily_job.TRIGGER_ENV, "Cloud Scheduler")
+    sqls: list[str] = []
+    monkeypatch.setattr(daily_job, "_query", recording_query(True, sqls))
+    assert daily_job.main(["mark-failed", "--reason", "daily job failed"]) == 0
+    [insert] = [s for s in sqls if s.startswith("INSERT")]
+    assert "trigger" not in insert
+    assert "without a trigger" in capsys.readouterr().err
 
 
 def test_an_empty_trigger_in_the_environment_means_none(
