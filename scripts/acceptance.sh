@@ -210,6 +210,9 @@ margin=$(printf '%s' "$clean" | py 'import json, sys; d = json.load(sys.stdin); 
   || fail "daily: the clean-day line is not JSON: $clean"
 [ "${margin% *}" = 0 ] || fail "daily: gross_margin_band flagged ${margin% *} of ${margin#* } store-days the sim left clean in 2026-01-01..$DATA_THROUGH (are the thresholds in force from 2026-01-01 loaded?)"
 echo "  ok  no gross_margin_band flag on the ${margin#* } clean store-days of the rehearsal"
+trigger_line=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal trigger: //p' | tail -n 1 | tr -d '\r')
+[ -n "$trigger_line" ] || fail "daily: no 'rehearsal trigger' line in its log (the rehearsal checks the run row's trigger after its first load)"
+echo "  ok  trigger: $trigger_line"
 last_status=$(sql "SELECT status FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1" | tr -d '\r') || fail "database: could not read ops.pipeline_runs"
 [ "$last_status" = succeeded ] || fail "database: latest pipeline run is '$last_status', expected succeeded"
 echo "  ok  latest pipeline run succeeded"
@@ -271,7 +274,7 @@ done
 for label in "after the load" "after the re-run" "after the late re-load" "after the original date is loaded again"; do
   line=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*rehearsal dbt build $label: //p" | tail -n 1)
   case $line in
-    *" s, PASS="*"ERROR=0"*) echo "  ok  rehearsal: incremental dbt build $label took $line" ;;
+    *" s, PASS="*"ERROR=0"*", under the run lock") echo "  ok  rehearsal: incremental dbt build $label took $line" ;;
     *) fail "daily: no passing 'rehearsal dbt build $label' line in its log (got '$line')" ;;
   esac
 done
