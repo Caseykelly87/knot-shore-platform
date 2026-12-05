@@ -174,6 +174,15 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Fixed
 
+- `scripts/setup_cloud_scheduler.sh` turns gcloud's file logging (and
+  debug and HTTP output) off for every gcloud call, so the dispatch token
+  is no longer written to gcloud's log folder; it checks that the
+  workflow on `main` has the `trigger` input before anything else, and
+  `--run-now` exits 1 when the attempt failed. The runbook says how to
+  find and rotate a token an earlier version logged.
+- A malformed `KS_RUN_TRIGGER` is refused before the ETL runs;
+  `mark-failed` records the failure without it.
+
 - `scripts/check_schema_contract.py` reads a column a migration adds with
   `ALTER TABLE ... ADD COLUMN` (one per statement) instead of refusing the
   statement; any other `ALTER` still fails the check.

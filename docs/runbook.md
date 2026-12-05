@@ -99,6 +99,12 @@ summary (the Trigger row) and in `ops.pipeline_runs.trigger`:
 | `github-schedule` | the workflow's own crons, the backup | 11:23 and 15:47 UTC, best effort; usually after the dispatched run, so they find nothing to load and only refresh the pages |
 | `manual` | Actions, daily-pipeline, Run workflow (the `trigger` input defaults to `manual`) | when you run it |
 
+The compose stack's rehearsal records `compose-rehearsal`, and a run
+started without a trigger (`load-canonical`, or a command run by hand
+without `--trigger` or `KS_RUN_TRIGGER`) records none. A trigger name is
+1 to 32 lower-case letters, digits, hyphens or underscores: the ETL's
+check on `ops.pipeline_runs.trigger`, which the daily job applies too.
+
 Why a scheduler outside GitHub, and what was weighed against it, is in
 [decision 0016](decisions/0016-cloud-scheduler-dispatches-the-daily-run.md).
 
@@ -115,8 +121,14 @@ Developer settings, Personal access tokens, Fine-grained tokens:
 - Repository permissions: Actions, Read and write. GitHub adds Metadata,
   Read-only, by itself. Nothing else, and no account permissions.
 
-It can start, cancel and read this repository's workflow runs and
-nothing more. It lives only in the scheduler job's headers.
+With Actions read and write it can do anything to this repository's
+workflow runs: start (dispatch), re-run and cancel them, read them and
+their logs, and delete runs and logs; it can also enable or disable a
+workflow. It can do nothing outside Actions on this repository, so it
+cannot read or change the code, settings or secrets. It is stored in
+one place, the scheduler job's `Authorization` header, which anyone who
+can view the job's configuration in the Google Cloud project (its
+owners and editors, or a role with `cloudscheduler.jobs.get`) can read.
 
 ### Set up or change the job
 
@@ -128,14 +140,42 @@ from Git Bash in this repository:
 bash scripts/setup_cloud_scheduler.sh            # or --project <project>, --location <region>
 ```
 
-It asks for the token with a hidden prompt, checks that the token can
-see the daily-pipeline workflow (it stops on a 401, 403 or 404 before
-changing anything), enables the Cloud Scheduler API if it is off,
-creates the job or updates it in place, and prints the job's state, its
-schedule and its next run. The token is never printed and never on a
-command line. Add `--run-now` to send one dispatch straight away: that
-starts a real run, which loads any missing dates and otherwise only
-refreshes the pages.
+Run it only once the release that adds the workflow's `trigger` input
+is on `main`: GitHub refuses a dispatch with an input the workflow does
+not declare (422), every day. The script reads the workflow on `main`
+first and stops if the input is missing.
+
+It then asks for the token with a hidden prompt, checks that the token
+can see the daily-pipeline workflow (it stops on a 401, 403 or 404
+before changing anything), enables the Cloud Scheduler API if it is
+off, creates the job or updates it in place, and prints the job's
+state, its schedule and its next run. Add `--run-now` to send one
+dispatch straight away: that starts a real run, which loads any missing
+dates and otherwise only refreshes the pages; the script exits 1 if
+that attempt failed.
+
+On the way to the job the token is never printed, never on a command
+line and never in a log. gcloud reads it from a settings file and curl
+from a header file, both in a private temporary folder (only your user
+can read it) that is removed however the script ends. gcloud normally
+writes every argument of every command, including the headers it reads
+from a settings file, to its log folder in plain text, so the script
+turns gcloud's file logging off (`CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1`),
+and debug and HTTP output with it, for each gcloud call it makes.
+
+**If you ran an earlier version of the script**, one without that
+setting, the token is in gcloud's log folder: `%APPDATA%\gcloud\logs`
+on Windows (in Git Bash, `"$APPDATA/gcloud/logs"`), `~/.config/gcloud/logs`
+on Linux and macOS. Search it:
+
+```bash
+grep -rl github_pat_ "$APPDATA/gcloud/logs" 2>/dev/null   # Windows, Git Bash
+grep -rl github_pat_ ~/.config/gcloud/logs 2>/dev/null    # Linux, macOS
+```
+
+If any file is listed, delete those log files and rotate the token
+("Rotate the token" below): treat it as exposed, since any program or
+backup that read that folder may have it.
 
 Never run `gcloud scheduler jobs describe` without a `--format` that
 names fields: the full output includes the `Authorization` header.
