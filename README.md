@@ -77,7 +77,9 @@ then checks:
   printed, and around each build the API answered from the landing tables
   before it and from the marts after it, with equal figures.
 - **The API.** `/health` reports mode `database` with data through
-  2026-01-03; the 2025 net sales, the flag count and the store-day count
+  2026-01-03, its `recent_runs` newest first with the rehearsal's
+  trigger `compose-rehearsal` on the newest, and `on_target` as a
+  boolean; the 2025 net sales, the flag count and the store-day count
   on the frozen window equal the values above; the detection report has
   a holdout block for seed 43 with 313 of 313 injected store-days caught
   and no false positives; `/freshness` and each `/summary/*` endpoint
@@ -337,7 +339,11 @@ from: `mart` when every dbt mart the API reads is readable and current,
 `landing` when at least one is not (the same figures, computed from the
 landing tables), `fixture` without a database; `grocery_pipeline.marts`
 lists each mart's state, and each summary response carries its own
-`served_from`. `landing` is normal between a load and its build; the
+`served_from`. `grocery_pipeline.recent_runs` lists the last seven
+pipeline runs, newest first, with the trigger each recorded
+(`cloud-scheduler`, `github-schedule`, `manual`, or `compose-rehearsal` in
+the compose stack), and `on_target` says whether the data has reached
+`target_data_through`. `landing` is normal between a load and its build; the
 [runbook](docs/runbook.md#when-the-api-answers-from-the-landing-tables)
 says what to do when it persists.
 

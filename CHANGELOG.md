@@ -117,8 +117,18 @@ pins are part of this repository, so a pin change is listed as a change.
   workflow and the compose rehearsal build through it.
 - The job summary's Portal revalidation row: re-clears, retried requests
   and the pages that came back from the fixtures.
+- Acceptance checks the API's `/health` run history (`recent_runs` newest
+  first, the newest with trigger `compose-rehearsal`, `on_target` a
+  boolean) and that the rehearsal's trigger was recorded on the run row.
 
 ### Changed
+
+- The ETL, API and portal pins moved to their sprint 5 commits: COPY
+  loading, bounded detection history, vectorised band rules and the
+  `ops.pipeline_runs.trigger` column with `--trigger`/`KS_RUN_TRIGGER`
+  in the ETL; `recent_runs`, `on_target` and `target_data_through` on the
+  API's `/health`; trimmed offline row fixtures in the portal. The sim pin
+  and the five canonical files are unchanged.
 
 - The sim, ETL, API and portal pins moved to the commits that add the
   database load, the daily commands, the run lock, dbt on Postgres with
@@ -163,6 +173,12 @@ pins are part of this repository, so a pin change is listed as a change.
   how to notice a schedule GitHub paused.
 
 ### Fixed
+
+- `scripts/check_schema_contract.py` reads a column a migration adds with
+  `ALTER TABLE ... ADD COLUMN` (one per statement) instead of refusing the
+  statement; any other `ALTER` still fails the check.
+- The daily job accepts the same trigger names as the ETL (1 to 32
+  lower-case letters, digits, hyphens or underscores).
 
 - The daily job retries no answer, 502 and 504 from the portal's
   revalidate route and from each warmed page with its backoff, instead
