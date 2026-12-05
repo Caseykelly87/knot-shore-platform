@@ -140,6 +140,17 @@ from Git Bash in this repository:
 bash scripts/setup_cloud_scheduler.sh            # or --project <project>, --location <region>
 ```
 
+Without `--project` it uses gcloud's default project; if gcloud has
+none, or cannot read its configuration, the script prints gcloud's
+error and stops, and `--project knot-shore` (or `gcloud config set
+project knot-shore`) is the fix. Under Git Bash it gives curl and gcloud
+their file paths in Windows form (`cygpath -m`), which both read, and it
+leaves Git Bash's own path conversion on (it unsets `MSYS_NO_PATHCONV` if
+your shell sets it), because gcloud's launcher there needs it. If a check fails with "could not reach
+api.github.com", the message carries curl's exit code and error line
+(for example 6, the name did not resolve, or 7, no connection: check
+the network or a proxy).
+
 Run it only once the release that adds the workflow's `trigger` input
 is on `main`: GitHub refuses a dispatch with an input the workflow does
 not declare (422), every day. The script reads the workflow on `main`
@@ -151,8 +162,12 @@ before changing anything), enables the Cloud Scheduler API if it is
 off, creates the job or updates it in place, and prints the job's
 state, its schedule and its next run. Add `--run-now` to send one
 dispatch straight away: that starts a real run, which loads any missing
-dates and otherwise only refreshes the pages; the script exits 1 if
-that attempt failed.
+dates and otherwise only refreshes the pages. The script then waits up
+to 90 seconds for Cloud Scheduler to make the attempt (it is not
+immediate) and reads its result: accepted (exit 0), failed with a code
+(exit 1, see "Check that GitHub received a dispatch"), or no attempt
+yet within the 90 seconds (exit 3: the job is set up and the result is
+simply not known yet; check it a minute later the same way).
 
 On the way to the job the token is never printed, never on a command
 line and never in a log. gcloud reads it from a settings file and curl

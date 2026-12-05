@@ -174,6 +174,18 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Fixed
 
+- `scripts/setup_cloud_scheduler.sh` works under Git Bash on Windows:
+  every file path given to curl and gcloud is converted with `cygpath -m`
+  (Git for Windows' curl could not open the `/tmp` paths), a failing
+  default-project lookup prints gcloud's error and suggests `--project`
+  instead of ending the script silently, "could not reach
+  api.github.com" names curl's exit code and error, and Git Bash's path
+  conversion is left on (gcloud's bash launcher needs it to start).
+- `setup_cloud_scheduler.sh --run-now` waits up to 90 s for Cloud
+  Scheduler's attempt before judging it, instead of reading the status
+  too early and reporting an accepted dispatch as failed; no attempt in
+  that time exits 3 and says the result is not known yet.
+
 - `scripts/setup_cloud_scheduler.sh` turns gcloud's file logging (and
   debug and HTTP output) off for every gcloud call, so the dispatch token
   is no longer written to gcloud's log folder; it checks that the

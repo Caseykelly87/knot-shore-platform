@@ -19,30 +19,73 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "setup_cloud_sched
 TOKEN = "github_pat_11TESTONLY0000_abcdefghijklmnopqrstuvwxyz0123456789"
 
 GCLOUD = r'''#!/usr/bin/env bash
+# Under Git Bash (STUB_NATIVE=1) gcloud is the SDK's bash wrapper, which
+# passes its own /c/Users/... path to a native python; with Git Bash's
+# path conversion turned off that path stays unconverted and python
+# cannot open it.
+if [ "${STUB_NATIVE:-0}" = 1 ] \
+    && { [ -n "${MSYS_NO_PATHCONV:-}" ] || [ "${MSYS2_ARG_CONV_EXCL:-}" = "*" ]; }; then
+  sdk='C:\\c\\Users\\Casey\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk'
+  echo "c:\\python312\\python.exe: can't open file '$sdk\\lib\\gcloud.py':" \
+    "[Errno 2] No such file or directory" >&2
+  exit 2
+fi
+# A native Windows program (STUB_NATIVE=1) can open only the mixed paths
+# the stand-in cygpath makes (W:/...), not Git Bash's /tmp/... paths.
+native_open() {
+  case $1 in
+    W:/*) printf '%s\n' "${1#W:}" ;;
+    *) if [ "${STUB_NATIVE:-0}" = 1 ]; then return 1; fi; printf '%s\n' "$1" ;;
+  esac
+}
 printf '%s\n' "$*" >> "$STUB_LOG/gcloud"
 printf '%s|%s|%s\n' "${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-unset}" \
   "${CLOUDSDK_CORE_VERBOSITY:-unset}" "${CLOUDSDK_CORE_LOG_HTTP:-unset}" >> "$STUB_LOG/gcloud-env"
 for arg in "$@"; do
   case $arg in
     --flags-file=*)
-      flags=${arg#--flags-file=}
+      flags=$(native_open "${arg#--flags-file=}") \
+        || { echo "ERROR: (gcloud) Unable to read file [${arg#--flags-file=}]" >&2; exit 1; }
       n=$(ls "$STUB_LOG" | grep -c '^flags-' || true)
       cp "$flags" "$STUB_LOG/flags-$n.yaml"
       body=$(sed -n "s/^--message-body-from-file: '\(.*\)'$/\1/p" "$flags")
+      body=$(native_open "$body") || { echo "ERROR: (gcloud) Unable to read file" >&2; exit 1; }
       cp "$body" "$STUB_LOG/body-$n.json"
       ;;
   esac
 done
 case "$*" in
-  "config get-value project") echo "${STUB_PROJECT:-}" ;;
+  "config get-value project")
+    if [ "${STUB_PROJECT_FAIL:-0}" = 1 ]; then
+      echo "ERROR: (gcloud.config.get-value) Unable to read the configuration" >&2; exit 1
+    fi
+    echo "${STUB_PROJECT:-}" ;;
   "services list"*) [ "${STUB_API_ENABLED:-1}" = 1 ] && echo cloudscheduler.googleapis.com ;;
   "scheduler jobs describe"*"value(name)"*) [ "${STUB_JOB_EXISTS:-0}" = 1 ] || exit 1; echo name ;;
   "scheduler jobs describe"*"value(state)"*) echo ENABLED ;;
   "scheduler jobs describe"*"value(schedule)"*) echo "7 10 * * *" ;;
   "scheduler jobs describe"*"value(timeZone)"*) echo Etc/UTC ;;
   "scheduler jobs describe"*"value(scheduleTime)"*) echo 2026-12-05T10:07:00Z ;;
-  "scheduler jobs describe"*"value(lastAttemptTime)"*) echo 2026-12-04T12:00:00Z ;;
-  "scheduler jobs describe"*"value(status.code)"*) echo "${STUB_STATUS_CODE:-}" ;;
+  "scheduler jobs describe"*"value(lastAttemptTime)"*)
+    # Successive reads walk STUB_ATTEMPT_TIMES ("-" is no attempt yet),
+    # repeating the last; by default an earlier attempt, then the new one.
+    read -r -a times <<< "${STUB_ATTEMPT_TIMES:-2026-12-04T12:00:00Z 2026-12-05T21:58:44Z}"
+    n=$(cat "$STUB_LOG/attempt-reads" 2>/dev/null || echo 0)
+    echo $((n + 1)) > "$STUB_LOG/attempt-reads"
+    i=$(( n < ${#times[@]} ? n : ${#times[@]} - 1 ))
+    t=${times[$i]}; [ "$t" = - ] && t=
+    printf '%s\n' "$t" > "$STUB_LOG/attempt-shown"
+    echo "$t" ;;
+  "scheduler jobs describe"*"value(status.code)"*)
+    # Until the new attempt has been seen, the job reports -1, as the
+    # owner's run did when the status was read too early.
+    read -r -a times <<< "${STUB_ATTEMPT_TIMES:-2026-12-04T12:00:00Z 2026-12-05T21:58:44Z}"
+    last=${times[${#times[@]}-1]}
+    if [ "$(cat "$STUB_LOG/attempt-shown" 2>/dev/null)" = "$last" ] && [ "$last" != - ]; then
+      echo "${STUB_STATUS_CODE:-}"
+    else
+      echo -1
+    fi ;;
   "scheduler jobs describe"*) echo "" ;;
 esac
 exit 0
@@ -50,21 +93,39 @@ exit 0
 
 CURL = r'''#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG/curl"
+# A native Windows program (STUB_NATIVE=1) can open only the mixed paths
+# the stand-in cygpath makes (W:/...), not Git Bash's /tmp/... paths.
+native_open() {
+  case $1 in
+    W:/*) printf '%s\n' "${1#W:}" ;;
+    *) if [ "${STUB_NATIVE:-0}" = 1 ]; then return 1; fi; printf '%s\n' "$1" ;;
+  esac
+}
 case "$*" in
   *raw.githubusercontent.com*)
     [ "${STUB_RAW_FAIL:-0}" = 1 ] && exit 22
     out=/dev/stdout; prev=
     for arg in "$@"; do [ "$prev" = -o ] && out=$arg; prev=$arg; done
+    if [ "$out" != /dev/stdout ]; then
+      out=$(native_open "$out") \
+        || { echo "curl: (23) Failure writing output to destination" >&2; exit 23; }
+    fi
     {
       printf 'on:\n  workflow_dispatch:\n    inputs:\n'
       [ "${STUB_NO_TRIGGER_INPUT:-0}" = 1 ] || printf '      trigger:\n        default: manual\n'
     } > "$out"
     exit 0 ;;
 esac
+if [ -n "${STUB_API_CURL_FAIL:-}" ]; then
+  echo "curl: (${STUB_API_CURL_FAIL}) Failed to connect to api.github.com port 443" >&2
+  exit "$STUB_API_CURL_FAIL"
+fi
 prev=
 for arg in "$@"; do
   if [ "$prev" = -H ] && [ "${arg#@}" != "$arg" ]; then
-    cat "${arg#@}" >> "$STUB_LOG/curl-header-files"
+    file=$(native_open "${arg#@}") \
+      || { echo "curl: option -H: error encountered when reading a file" >&2; exit 26; }
+    cat "$file" >> "$STUB_LOG/curl-header-files"
   fi
   prev=$arg
 done
@@ -72,15 +133,22 @@ printf '%s' "${STUB_HTTP_STATUS:-200}"
 '''
 
 
+SLEEP = '#!/bin/sh\necho "$*" >> "$STUB_LOG/sleep"\n'
+
+# The bash on PATH, by full path. On Windows a bare "bash" given to
+# subprocess resolves to System32's WSL launcher before PATH is searched.
+BASH = shutil.which("bash")
+
+
 @pytest.fixture
 def stubs(tmp_path: Path) -> dict[str, str]:
-    if shutil.which("bash") is None:
+    if BASH is None:
         pytest.skip("bash is not available")
     bin_dir = tmp_path / "bin"
     log = tmp_path / "log"
     bin_dir.mkdir()
     log.mkdir()
-    for name, text in (("gcloud", GCLOUD), ("curl", CURL), ("sleep", "#!/bin/sh\nexit 0\n")):
+    for name, text in (("gcloud", GCLOUD), ("curl", CURL), ("sleep", SLEEP)):
         path = bin_dir / name
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
@@ -93,7 +161,7 @@ def stubs(tmp_path: Path) -> dict[str, str]:
 
 def run(env: dict[str, str], *args: str, token: str = TOKEN,
         **extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["bash", str(SCRIPT), *args], input=token + "\n", text=True,
+    return subprocess.run([str(BASH), str(SCRIPT), *args], input=token + "\n", text=True,
                           capture_output=True, env={**env, **extra}, check=False)
 
 
@@ -222,7 +290,7 @@ def test_gcloud_never_writes_a_log_file_nor_debug_output(stubs: dict[str, str]) 
 
 
 def test_a_shell_trace_does_not_print_the_token(stubs: dict[str, str]) -> None:
-    done = subprocess.run(["bash", "-x", str(SCRIPT)], input=TOKEN + "\n", text=True,
+    done = subprocess.run([str(BASH), "-x", str(SCRIPT)], input=TOKEN + "\n", text=True,
                           capture_output=True, env=stubs, check=False)
     assert done.returncode == 0, done.stderr
     assert TOKEN not in done.stdout + done.stderr
@@ -264,4 +332,107 @@ def test_an_unreadable_workflow_on_main_is_a_warning(stubs: dict[str, str]) -> N
 def test_run_now_fails_when_the_attempt_failed(stubs: dict[str, str]) -> None:
     done = run(stubs, "--run-now", STUB_STATUS_CODE="3")
     assert done.returncode == 1
-    assert "the attempt failed" in done.stderr
+    assert "the attempt failed (code 3)" in done.stderr
+
+
+def sleeps(env: dict[str, str]) -> list[int]:
+    return [int(x) for x in log(env, "sleep").split()]
+
+
+def test_run_now_waits_for_the_attempt_before_judging_it(stubs: dict[str, str]) -> None:
+    """The owner's run: the status was read before Cloud Scheduler made
+    the attempt and showed -1, although GitHub accepted the dispatch."""
+    done = run(stubs, "--run-now",
+               STUB_ATTEMPT_TIMES="- - - 2026-12-05T21:58:44Z")
+    assert done.returncode == 0, done.stderr
+    assert "Last attempt: 2026-12-05T21:58:44Z, accepted" in done.stdout
+    assert "code -1" not in done.stdout + done.stderr
+    assert sleeps(stubs) == [5, 5, 5]
+
+
+def test_an_earlier_attempt_is_not_taken_for_the_new_one(stubs: dict[str, str]) -> None:
+    done = run(stubs, "--run-now", STUB_ATTEMPT_TIMES=(
+        "2026-12-04T12:00:00Z 2026-12-04T12:00:00Z 2026-12-04T12:00:00Z "
+        "2026-12-05T21:58:44Z"))
+    assert done.returncode == 0, done.stderr
+    assert "Last attempt: 2026-12-05T21:58:44Z, accepted" in done.stdout
+
+
+def test_no_attempt_within_the_wait_is_not_called_a_failure(stubs: dict[str, str]) -> None:
+    done = run(stubs, "--run-now", STUB_ATTEMPT_TIMES="2026-12-04T12:00:00Z")
+    assert done.returncode == 3
+    assert "no attempt recorded within 90 s" in done.stderr
+    assert "failed" not in done.stdout + done.stderr
+    assert sum(sleeps(stubs)) == 90
+
+
+CYGPATH = r'''#!/usr/bin/env bash
+# Git for Windows' cygpath, as far as the script uses it: -m gives a
+# mixed path (drive letter, forward slashes) every program can open.
+[ "$1" = -m ] || { echo "cygpath stand-in: only -m" >&2; exit 2; }
+printf 'W:%s\n' "$2"
+'''
+
+
+@pytest.fixture
+def windows(stubs: dict[str, str]) -> dict[str, str]:
+    """Git Bash on Windows: cygpath exists, and curl and gcloud are native
+    programs that cannot open /tmp/... paths."""
+    path = Path(stubs["PATH"].split(os.pathsep)[0]) / "cygpath"
+    path.write_text(CYGPATH, encoding="utf-8")
+    path.chmod(0o755)
+    return {**stubs, "STUB_NATIVE": "1"}
+
+
+def test_native_programs_get_paths_they_can_open(windows: dict[str, str]) -> None:
+    done = run(windows, "--run-now")
+    assert done.returncode == 0, done.stderr
+    curl = log(windows, "curl")
+    assert re.search(r"-o W:/\S+/workflow\.yml ", curl), curl
+    assert re.search(r"-H @W:/\S+/auth-header ", curl), curl
+    assert "--flags-file=W:/" in log(windows, "gcloud")
+    assert "--message-body-from-file: 'W:/" in log(windows, "flags-0.yaml")
+    assert log(windows, "curl-header-files") == f"Authorization: Bearer {TOKEN}\n"
+    assert TOKEN not in done.stdout + done.stderr
+    assert list(Path(windows["TMPDIR"]).iterdir()) == []
+
+
+def test_without_the_conversion_a_native_curl_fails_as_reported(windows: dict[str, str]) -> None:
+    """The stand-ins reproduce the owner's errors when handed /tmp paths."""
+    bin_dir = Path(windows["PATH"].split(os.pathsep)[0])
+    (bin_dir / "cygpath").write_text("#!/bin/sh\nprintf '%s\\n' \"$2\"\n", encoding="utf-8")
+    done = run(windows)
+    assert done.returncode == 1
+    assert "could not read the workflow on main" in done.stderr
+    assert "error encountered when reading a file" in done.stderr
+
+
+def test_a_failing_project_lookup_says_why_and_suggests_project(stubs: dict[str, str]) -> None:
+    done = run(stubs, STUB_PROJECT_FAIL="1")
+    assert done.returncode == 1
+    assert "Unable to read the configuration" in done.stderr
+    assert "--project" in done.stderr
+    assert "scheduler jobs" not in log(stubs, "gcloud")
+
+
+def test_an_unreachable_github_names_curls_exit_code_and_error(stubs: dict[str, str]) -> None:
+    done = run(stubs, STUB_API_CURL_FAIL="7")
+    assert done.returncode == 1
+    assert "could not reach api.github.com" in done.stderr
+    assert "exit 7" in done.stderr and "Failed to connect" in done.stderr
+    assert TOKEN not in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("inherited", [{}, {"MSYS_NO_PATHCONV": "1"},
+                                       {"MSYS2_ARG_CONV_EXCL": "*"}])
+def test_the_gcloud_wrapper_runs_with_git_bash_path_conversion_on(
+    windows: dict[str, str], inherited: dict[str, str]
+) -> None:
+    """gcloud's bash wrapper needs Git Bash to convert the /c/... path it
+    hands to python, so the script must not turn conversion off for it,
+    even when the owner's shell already does. The paths the script passes
+    itself are converted with cygpath -m, so nothing relies on it."""
+    done = run({**windows, **inherited}, "--run-now")
+    assert done.returncode == 0, done.stderr
+    assert "can't open file" not in done.stderr
+    assert "scheduler jobs create http" in log(windows, "gcloud")

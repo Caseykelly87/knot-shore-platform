@@ -29,17 +29,23 @@
 # main's workflow first and stops if the input is missing.
 #
 # --run-now  after the job is set up, run it once (one real dispatch, so
-#            one real pipeline run) to check the whole path; exits 1 if
-#            the attempt failed.
+#            one real pipeline run) to check the whole path. It waits up
+#            to 90 s for Cloud Scheduler's attempt; exits 1 if the
+#            attempt failed, 3 if no attempt was recorded in that time.
 
 # A shell trace (bash -x) would print the token as commands expand it.
 set +x
 set -euo pipefail
 
-# Git Bash rewrites arguments that look like Unix paths before it starts
-# a Windows program such as gcloud. Nothing here should be rewritten; the
-# two files gcloud reads are passed as Windows paths (native_path).
-export MSYS_NO_PATHCONV=1
+# Git Bash converts arguments that look like Unix paths (they start
+# with /) when it starts a native Windows program. gcloud in Git Bash is
+# the SDK's bash wrapper, which passes its own /c/Users/... path to a
+# native python and needs that conversion, so it stays on: if the
+# owner's shell turned it off, it is turned back on here. Nothing the
+# script itself passes starts with /: every file path given to curl or
+# gcloud is already converted by native_path (C:/..., left alone by Git
+# Bash), and the URLs, headers and gcloud flags contain no such paths.
+unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
 
 # gcloud logs each command's arguments, the headers read from the flags
 # file included, to its log folder (~/.config/gcloud/logs, or
@@ -100,16 +106,14 @@ fail() { echo "setup_cloud_scheduler: $*" >&2; exit 1; }
 command -v gcloud >/dev/null || fail "gcloud is not on PATH"
 command -v curl >/dev/null || fail "curl is not on PATH"
 
-# A path gcloud (a Windows program under Git Bash) can open.
+# A path a native Windows program (gcloud, Git for Windows' curl) can
+# open: under Git Bash, cygpath -m gives the drive-letter form with
+# forward slashes (C:/Users/.../Temp/...), which both accept; elsewhere
+# the path is used as it is. Every file path passed to curl or gcloud
+# goes through this; bash itself keeps using the plain path.
 native_path() {
-  if command -v cygpath >/dev/null; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
+  if command -v cygpath >/dev/null; then cygpath -m "$1"; else printf '%s\n' "$1"; fi
 }
-
-if [ -z "$PROJECT" ]; then
-  PROJECT=$(gcloud config get-value project 2>/dev/null | tr -d '\r')
-fi
-[ -n "$PROJECT" ] || fail "no project: pass --project ID or run gcloud config set project ID"
-echo "Project $PROJECT, location $LOCATION, job $JOB"
 
 umask 077
 TMP=$(mktemp -d)
@@ -117,10 +121,22 @@ chmod 700 "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 130' INT TERM HUP
 
+if [ -z "$PROJECT" ]; then
+  if PROJECT=$(gcloud config get-value project 2>"$TMP/gcloud.err"); then
+    PROJECT=${PROJECT//$'\r'/}
+  else
+    rc=$?
+    cat "$TMP/gcloud.err" >&2
+    fail "gcloud could not read the default project (exit $rc); pass --project ID (for example --project knot-shore), or run gcloud config set project ID"
+  fi
+fi
+[ -n "$PROJECT" ] || fail "no project: gcloud's configuration has no default project; pass --project ID, or run gcloud config set project ID"
+echo "Project $PROJECT, location $LOCATION, job $JOB"
+
 # The dispatch sends the input trigger=cloud-scheduler; a workflow on
 # main that does not declare it makes GitHub answer 422 every day.
 echo "Checking that the workflow on main takes the trigger input"
-if curl -fsS --max-time 30 -o "$TMP/workflow.yml" "$WORKFLOW_FILE_URL"; then
+if curl -fsS --max-time 30 -o "$(native_path "$TMP/workflow.yml")" "$WORKFLOW_FILE_URL"; then
   grep -Eq '^      trigger:[[:space:]]*$' "$TMP/workflow.yml" \
     || fail "the workflow on main has no trigger input yet, so GitHub would refuse every dispatch (422). Merge the platform release that adds it to main first (docs/runbook.md, The daily trigger)."
   echo "  it does"
@@ -145,11 +161,20 @@ esac
 printf 'Authorization: Bearer %s\n' "$TOKEN" > "$TMP/auth-header"
 
 echo "Checking that the token can read the daily-pipeline workflow"
-status=$(curl -sS -o /dev/null -w '%{http_code}' \
-  -H @"$TMP/auth-header" \
-  -H "Accept: application/vnd.github+json" \
-  -H "X-GitHub-Api-Version: $API_VERSION" \
-  "$WORKFLOW_URL") || fail "could not reach api.github.com"
+# curl's own error goes to a file so the message below can include it;
+# with -sS it holds curl's error line only, never the request's headers.
+# The response body goes to a file in the private folder rather than
+# /dev/null, a name a native Windows curl is not sure to understand.
+if status=$(curl -sS -o "$(native_path "$TMP/discard")" -w '%{http_code}' \
+    -H @"$(native_path "$TMP/auth-header")" \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: $API_VERSION" \
+    "$WORKFLOW_URL" 2>"$TMP/curl.err"); then
+  :
+else
+  rc=$?
+  fail "could not reach api.github.com (curl exit $rc): $(tr -d '\r' < "$TMP/curl.err")"
+fi
 case $status in
   200) echo "  the token can see $WORKFLOW" ;;
   401) fail "GitHub refused the token (401): mistyped, expired or revoked" ;;
@@ -217,14 +242,38 @@ echo "Job: $(show 'value(state)') (ENABLED runs on schedule, PAUSED does not)"
 echo "Schedule: $(show 'value(schedule)') $(show 'value(timeZone)')"
 echo "Next run: $(show 'value(scheduleTime)')"
 
+# --run-now: jobs run only asks Cloud Scheduler to make an attempt soon,
+# and until it has, the job's status is not about this run (the owner
+# saw -1 after 15 s, with the dispatch accepted moments later). So the
+# script waits for a lastAttemptTime other than the one before the run,
+# reading it every RUN_NOW_POLL_SECONDS for at most RUN_NOW_WAIT_SECONDS,
+# and only then reads the attempt's result code.
+RUN_NOW_WAIT_SECONDS=90
+RUN_NOW_POLL_SECONDS=5
 if [ "$RUN_NOW" = true ]; then
+  before=$(show 'value(lastAttemptTime)')
   echo "Running the job once now"
   gcloud scheduler jobs run "$JOB" --location "$LOCATION" --project "$PROJECT"
-  sleep 15
+  attempt=
+  waited=0
+  while [ "$waited" -lt "$RUN_NOW_WAIT_SECONDS" ]; do
+    sleep "$RUN_NOW_POLL_SECONDS"
+    waited=$((waited + RUN_NOW_POLL_SECONDS))
+    now=$(show 'value(lastAttemptTime)')
+    if [ -n "$now" ] && [ "$now" != "$before" ]; then
+      attempt=$now
+      break
+    fi
+  done
+  if [ -z "$attempt" ]; then
+    echo "setup_cloud_scheduler: no attempt recorded within $RUN_NOW_WAIT_SECONDS s of jobs run, so the result is not known yet. The job is set up. Check again in a minute (docs/runbook.md, Check that GitHub received a dispatch)." >&2
+    exit 3
+  fi
   code=$(show 'value(status.code)')
-  echo "Last attempt: $(show 'value(lastAttemptTime)'), result code ${code:-none} (none or 0 means GitHub accepted it)"
   case ${code:-0} in
-    0) echo "Check https://github.com/$REPO/actions/workflows/$WORKFLOW for a run with event workflow_dispatch; its summary says Trigger cloud-scheduler." ;;
-    *) fail "the attempt failed (code $code); the HTTP status is in the job's log (docs/runbook.md, Check that GitHub received a dispatch)" ;;
+    0)
+      echo "Last attempt: $attempt, accepted by GitHub (no error code)"
+      echo "Check https://github.com/$REPO/actions/workflows/$WORKFLOW for a run with event workflow_dispatch; its summary says Trigger cloud-scheduler." ;;
+    *) fail "the attempt failed (code $code) at $attempt; the HTTP status is in the job's log (docs/runbook.md, Check that GitHub received a dispatch)" ;;
   esac
 fi
