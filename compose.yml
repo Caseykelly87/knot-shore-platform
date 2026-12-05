@@ -13,20 +13,29 @@
 #        v                          scored) to canonical, and loads
 #        v                          2024-01-01..2025-12-31 into Postgres
 #   read-role-grants    (one-shot)  grants the API's read-only role what
-#        v                          production grants it
-#   api                 (service)   serves the database on :8000, as
-#        v                          the read-only role
-#        v
+#        v     v                    production grants it, and the landing
+#        v     v                    role the same without the marts
+#   warehouse  v        (one-shot)  dbt build: the serving marts for the
+#        v     v                    frozen window, granted to the read role
+#   api        api-landing          the same image on :8000, as the
+#        v     v    (services)      read-only role (marts) and as a role
+#        v     v                    that cannot read them (landing only)
+#   frozen-window-checks (one-shot) the marts give the figures the landing
+#        v                          tables give, and the portal's
+#        v                          committed snapshots equal what the api
+#        v                          serves from the marts
 #   portal              (service)   renders the dashboards on :3000
+#        v
+#   daily               (one-shot)  runs the daily job's steps for
+#                                   2026-01-01..03 with the incremental
+#                                   dbt build after each load, re-runs the
+#                                   last date, revalidates the portal and
+#                                   checks both
 #
-#   daily               (one-shot)  once the portal is up, runs the daily
-#        v                          job's steps for 2026-01-01..03,
-#        v                          re-runs the last date, revalidates
-#        v                          the portal and checks both
-#   warehouse           (one-shot)  dbt build on the database
-#
-# Nothing depends on warehouse, so a failed dbt build leaves the api and
-# the portal running; scripts/acceptance.sh checks its exit code.
+# The daily rehearsal waits for frozen-window-checks, so a failed dbt
+# build, or a mart that disagrees with the landing tables, stops the
+# stack before a day is loaded or a page warmed. scripts/acceptance.sh
+# checks every exit code and then the stack's answers.
 
 # Local-only settings. Postgres is reachable only on the compose network
 # (no host port), and this user and password exist only so the containers
@@ -39,6 +48,31 @@
 x-local-database-url: &local-database-url postgresql://knotshore:local-only-password@postgres:5432/knotshore
 x-local-reader-url: &local-reader-url postgresql://ks_reader:local-only-reader-password@postgres:5432/knotshore
 x-local-revalidate-secret: &local-revalidate-secret local-only-revalidate-secret
+# The role api-landing connects as: the same grants as ks_reader on the
+# landing tables, none on the marts (docker/postgres-init/01-read-role.sql).
+x-local-landing-reader-url: &local-landing-reader-url postgresql://ks_landing_reader:local-only-landing-password@postgres:5432/knotshore
+
+# What both API instances share: the port, and the canonical files the
+# API falls back to if the database stops answering. The detection report
+# is always a file; the other four paths are the fallback the api serves,
+# with the canonical files this run wrote.
+x-api-environment: &api-environment
+  PORT: "8000"
+  STORE_METRICS_PATH: /data/canonical/store_daily_metrics.parquet
+  DEPARTMENT_METRICS_PATH: /data/canonical/department_daily_metrics.parquet
+  ANOMALY_FLAGS_PATH: /data/canonical/anomaly_flags.parquet
+  DIM_STORES_PATH: /data/canonical/dim_stores.parquet
+  DETECTION_QUALITY_PATH: /data/canonical/detection_quality.json
+
+x-api-healthcheck: &api-healthcheck
+  # The image's own check, run more often so the stack starts sooner.
+  # /health answers 503 only when no source can serve the grocery data,
+  # and urlopen raises on any non-2xx status.
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+  interval: 5s
+  timeout: 5s
+  retries: 5
+  start_period: 20s
 
 name: knot-shore-platform
 
@@ -140,18 +174,28 @@ services:
     environment:
       DATABASE_URL: *local-database-url
       API_BASE_URL: http://api:8000
+      LANDING_API_URL: http://api-landing:8000
       PORTAL_URL: http://portal:3000
       REVALIDATE_SECRET: *local-revalidate-secret
       REHEARSAL_THROUGH: "2026-01-03"
+      # dbt grants SELECT on the marts to this role on every build.
+      KS_READ_ROLE: ks_reader
     volumes:
       - canonical:/data/canonical:ro
       - ./services/etl/data/processed/canonical:/data/committed-canonical:ro
     depends_on:
       etl:
         condition: service_completed_successfully
+      frozen-window-checks:
+        condition: service_completed_successfully
+      api-landing:
+        condition: service_healthy
       portal:
         condition: service_healthy
 
+  # The first dbt build, over the frozen window: creates the marts (a full
+  # build, since none exist) and grants them to the read role. The daily
+  # rehearsal then builds incrementally, as production does every day.
   warehouse:
     build:
       context: ./services/etl
@@ -161,8 +205,46 @@ services:
       # dbt grants SELECT on the marts to this role on every build.
       KS_READ_ROLE: ks_reader
     depends_on:
-      daily:
+      etl:
         condition: service_completed_successfully
+      # Both create the marts schema if it is missing; running them one
+      # after the other avoids two sessions racing to create it.
+      read-role-grants:
+        condition: service_completed_successfully
+
+  # Run once the api answers from the marts for the frozen window:
+  # 1. scripts/check_mart_matches_landing.py: every /summary request gives
+  #    the same figures from the marts (api) and from the landing tables
+  #    (api-landing).
+  # 2. The portal's committed snapshots (fixtures/api-snapshots) equal a
+  #    fresh export from this api, which is what offline mode replays.
+  # The portal's copy of the snapshot folder and the API's export script
+  # are mounted from the pinned submodules; the script needs only the
+  # standard library.
+  frozen-window-checks:
+    image: python:3.12-slim
+    environment:
+      FROZEN_THROUGH: "2025-12-31"
+    volumes:
+      - ./scripts:/platform-scripts:ro
+      - ./services/api/scripts:/api-scripts:ro
+      - ./services/portal/fixtures/api-snapshots:/snapshots:ro
+    command:
+      - sh
+      - -c
+      - >-
+        python /platform-scripts/check_mart_matches_landing.py
+        --mart-url http://api:8000 --landing-url http://api-landing:8000
+        --through "$$FROZEN_THROUGH" --label "frozen window"
+        && python /api-scripts/export_summary_snapshots.py
+        --out /snapshots --check --base-url http://api:8000
+    depends_on:
+      warehouse:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+      api-landing:
+        condition: service_healthy
 
   # Built from the API's own Dockerfile, the image Cloud Run runs. PORT
   # is the port uvicorn binds (Cloud Run sets 8080; the image's default
@@ -176,7 +258,7 @@ services:
     volumes:
       - canonical:/data/canonical:ro
     environment:
-      PORT: "8000"
+      <<: *api-environment
       # Database mode: the grocery endpoints read the landing tables
       # because DATABASE_URL is set and they have rows, and /health
       # reports mode "database". The macro tables exist (the ETL's
@@ -184,28 +266,32 @@ services:
       # read-only role's, as in production, so a missing grant fails the
       # acceptance run instead of the live API.
       DATABASE_URL: *local-reader-url
-      # The detection report is always a file. The other four paths are
-      # the fallback the api serves, with the canonical files this run
-      # wrote, if the database stops answering.
-      STORE_METRICS_PATH: /data/canonical/store_daily_metrics.parquet
-      DEPARTMENT_METRICS_PATH: /data/canonical/department_daily_metrics.parquet
-      ANOMALY_FLAGS_PATH: /data/canonical/anomaly_flags.parquet
-      DIM_STORES_PATH: /data/canonical/dim_stores.parquet
-      DETECTION_QUALITY_PATH: /data/canonical/detection_quality.json
     depends_on:
       postgres:
         condition: service_healthy
       read-role-grants:
         condition: service_completed_successfully
-    healthcheck:
-      # The image's own check, run more often so the stack starts
-      # sooner. /health answers 503 only when no source can serve the grocery
-      # data, and urlopen raises on any non-2xx status.
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
+    healthcheck: *api-healthcheck
+
+  # The same image on a role that cannot read the marts, so every
+  # /summary answer comes from the landing tables. Nothing reads it but
+  # scripts/check_mart_matches_landing.py, which compares its answers with
+  # the api's. No published port.
+  api-landing:
+    build:
+      context: ./services/api
+    restart: unless-stopped
+    volumes:
+      - canonical:/data/canonical:ro
+    environment:
+      <<: *api-environment
+      DATABASE_URL: *local-landing-reader-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+      read-role-grants:
+        condition: service_completed_successfully
+    healthcheck: *api-healthcheck
 
   portal:
     build:

@@ -25,7 +25,10 @@ the branch's last commit stays reachable from its `main`. Then pin that
 commit here (`git -C services/<name> checkout <commit>`) and commit the pin
 alone. If the change alters the CSV layout between the simulator and the ETL,
 or the canonical files or the database schema between the ETL and the API,
-move those pins in one commit.
+move those pins in one commit. The same goes for the API's `openapi.json`
+and summary responses, which the portal copies (`openapi/` and
+`fixtures/api-snapshots/`): move the API and portal pins together, and run
+`bash scripts/check_byte_identity.sh`.
 
 ## Running the checks
 

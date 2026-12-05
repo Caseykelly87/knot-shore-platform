@@ -2,9 +2,11 @@
 #
 # One-shot service: runs dbt build on Postgres over the grocery landing
 # tables, building the staging views and mart tables and running the data
-# tests, then exits. The api reads marts.department_summary when it is
-# current and computes the same figures from the landing tables when it
-# is not, so nothing waits for this service.
+# tests, then exits. compose.yml runs it once, over the frozen window,
+# before the daily rehearsal, which builds the marts incrementally
+# afterwards; scripts/acceptance.sh runs it again with --full-refresh to
+# compare. The api reads the marts when they are current and computes the
+# same figures from the landing tables when they are not.
 
 FROM python:3.12-slim
 

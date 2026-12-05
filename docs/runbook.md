@@ -52,7 +52,10 @@ environment variable is not visible to the job's `if`.
    connects as that role, so the acceptance run fails if a grant is
    missing. The marts are different: dbt drops and recreates them on
    every build, so they are granted by the build itself when
-   `KS_READ_ROLE` names the role (step 6). The API's `docs/deploy.md`
+   `KS_READ_ROLE` names the role (step 6), which also sets the role's
+   default privileges in the `marts` schema, so no setup is needed for
+   them here; the compose stack's grants file creates the schema early to
+   show the same thing. The API's `docs/deploy.md`
    lists every role and setting the API needs, including the role's
    `statement_timeout`.
 4. **API.** Follow `docs/deploy.md` in the API repository. Its secret
@@ -127,7 +130,7 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Work out which dates | the database is empty, or a manual range is invalid | seed it (setup step 2), or fix the dates |
 | Generate the dates with the sim | the sim failed or skipped a date | the error names the first missing date; run the same `generate` locally |
 | Load the grocery data | validation, detection or the database failed | the run row's `detail` names the date and the error; fix, then run the workflow with no dates |
-| Build the dbt marts | a model or a data test failed | the log names the test; the data is loaded and the API still answers, from the landing tables |
+| Build the dbt marts | a model or a data test failed | the log names the test; the data is loaded and the API still answers, from the landing tables (`served_from: landing`, see below) |
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
 | Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200, or does not say `data-source="database"` and the new date after three tries | fix the cause and run the workflow with no dates; a page that came back from fixtures is rebuilt within 300 seconds, or at once by the next revalidation |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
@@ -188,6 +191,85 @@ next run whose refresh succeeds ends the streak.
 
 After fixing the cause, run the workflow with no dates. A new run row
 that succeeds replaces the failed one as the last run.
+
+## When the API answers from the landing tables
+
+`GET /health` on the API reports `grocery_pipeline.served_from`:
+
+- `mart`: every serving mart is readable and current, so each `/summary/*`
+  answer comes from one select on a dbt mart.
+- `landing`: at least one mart is not, so summaries are computed from the
+  landing tables at request time. The figures are the same (the platform
+  compares them on every acceptance run) but the queries are heavier and
+  the answers are not cached, so a busy database is more likely to answer
+  503 with `Retry-After`.
+- `fixture`: the API is not serving its database at all; see "When the
+  portal shows fixtures".
+
+`grocery_pipeline.marts` lists `dashboard_summary`, `store_summary`,
+`department_summary`, `exception_list` and `dim_store`, each
+with `readable`, `current` and `data_through`. Every summary response
+also carries its own `served_from`. A mart is current when its smallest and
+largest `source_load_id` equal the newest load id in
+`grocery.store_daily_metrics`, so a date loaded again after the last build
+makes the marts not current, and the API answers that date from the
+landing tables until the next build.
+
+`landing` is expected between a load and the dbt build that follows it,
+and for up to 60 seconds after the build (the API keeps a landing answer
+that long). It is also expected on the first day after a release that
+adds a mart, until the first build creates it. When it
+persists after a daily run finished:
+
+1. **Run the daily job.** Actions, daily-pipeline, Run workflow, with no
+   dates. With nothing missing it loads nothing, rebuilds the marts and
+   refreshes the pages. If its "Build the dbt marts" step fails, the log
+   names the model or test.
+2. **Check the grants on the marts.** In `/health`, a mart with
+   `readable: false` that the build created is a grant problem (a mart
+   that does not exist yet reads the same way). With the direct URL in
+   `DATABASE_URL`, and `<read role>` the API's role (the value of
+   `KS_READ_ROLE`):
+
+   ```sql
+   SELECT has_schema_privilege('<read role>', 'marts', 'USAGE');
+   SELECT table_name FROM information_schema.tables
+   WHERE table_schema = 'marts' AND table_type = 'BASE TABLE'
+     AND NOT has_table_privilege('<read role>', format('%I.%I', table_schema, table_name), 'SELECT');
+   ```
+
+   The first must be `true` and the second must return no rows. If it
+   does, `KS_READ_ROLE` is unset or names another role: fix the variable
+   and run the job again, since each build grants the role every mart.
+3. **Drop obsolete marts.** A mart no model builds any more is never
+   rebuilt or granted, and dbt does not drop it. It does not change
+   `served_from`, but nothing reads it either; drop it (next section).
+
+## Releases that change the marts
+
+The serving-marts release replaces `marts.store_daily_sales` and
+`marts.fct_store_daily_sales` with the incremental `marts.store_day`. A
+database that had them keeps them as unmaintained copies. After the first
+dbt build of this release has run on Neon (merge the ETL and platform
+changes, run the daily job once, and confirm `/health` says
+`served_from: mart`), drop them as the owner role, the one in
+`DATABASE_URL_DIRECT`; dbt created them as that role, and only their owner
+can drop them. Use the direct URL, not the API's pooled one:
+
+```sql
+SELECT table_name, table_type FROM information_schema.tables
+WHERE table_schema = 'marts' ORDER BY table_name;
+
+DROP TABLE IF EXISTS marts.store_daily_sales;
+DROP TABLE IF EXISTS marts.fct_store_daily_sales;
+```
+
+The first statement lists what is there (both are `BASE TABLE`, and
+`store_day` is among them). The drops have no `CASCADE`, so they fail
+instead of removing anything that still depends on a table. The API may be
+deployed before or after this step: it does not read either table. The
+earlier API release does not read them either, so the drop does not wait
+for the API's deploy.
 
 ## Rotate a secret
 

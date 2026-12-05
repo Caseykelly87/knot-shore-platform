@@ -54,8 +54,10 @@ bash scripts/acceptance.sh
 ```
 
 The script needs bash, curl and Docker, and runs under Git Bash on
-Windows. It removes any earlier stack and its volumes, builds and starts
-the stack, waits for the portal healthcheck, then checks:
+Windows. It first checks the copies one service keeps of another's files
+(`scripts/check_byte_identity.sh`), removes any earlier stack and its
+volumes, builds and starts the stack, waits for the portal healthcheck,
+then checks:
 
 - **The database.** The frozen window in Postgres equals both this run's
   canonical files and the committed ones, row for row and to the bit
@@ -64,33 +66,49 @@ the stack, waits for the portal healthcheck, then checks:
   changed no row count; `gross_margin_band` flagged none of the
   store-days the sim left clean in those dates, under the thresholds in
   force from 2026-01-01; the latest run in `ops.pipeline_runs` succeeded.
+- **The marts, before and during the rehearsal.** The first `dbt build`
+  (frozen window) exited 0. Before the rehearsal started, every
+  `/summary/*` request gave the same figures from the API, reading the
+  marts, and from a second API instance that can read only the landing
+  tables, and the portal's committed snapshot manifest equalled a fresh
+  export from the API. The rehearsal then built the marts twice
+  incrementally (after loading 2026-01-01 to 2026-01-03 and after
+  re-running 2026-01-03), each build exited 0 and its duration is
+  printed, and around each build the API answered from the landing tables
+  before it and from the marts after it, with equal figures.
 - **The API.** `/health` reports mode `database` with data through
   2026-01-03; the 2025 net sales, the flag count and the store-day count
   on the frozen window equal the values above; the detection report has
   a holdout block for seed 43 with 313 of 313 injected store-days caught
   and no false positives; `/freshness` and each `/summary/*` endpoint
-  answer from the database; the API's database sessions belong to
-  `ks_reader`, the stack's stand-in for its read-only role.
-- **The portal.** The same values through its proxy; none of its
+  answer from the database and say `served_from: mart`, as does
+  `/health`, with every mart readable and current; the same requests to
+  the landing-only instance give equal figures; the API's database
+  sessions belong to `ks_reader`, the stack's stand-in for its read-only
+  role.
+- **The portal.** The same values through its proxy, `/api/health`
+  relaying `served_from: mart`; none of its
   `/api/health`, `/api/dashboard-summary`, `/api/anomalies` or
   `/api/store-metrics` responses carries `X-Data-Source: fallback`, which
   the portal sets when it serves a bundled fixture because the API was
   unreachable; `POST /api/revalidate` answers 401 without the token and
   200 with it; each page the portal lists in `PAGES_TO_WARM` then says
   `data-source="database"` and `data-through="2026-01-03"` in its
-  freshness line and a repeat request is served from the page cache; the
-  footer says Live Mode. That list is the five index pages and every
+  freshness line, every page but the detection-quality page also says
+  `data-served-from="mart"`, and a repeat request is served from the page
+  cache; the footer says Live Mode. That list is the five index pages and every
   store and department drilldown (`/stores/1` to `/stores/8`,
   `/departments/1` to `/departments/10`), and the run fails if the
   drilldowns are missing from it. `/departments`, `/exceptions` and
   `/about/detection-quality` answer 200, and `/stores/99` and
   `/stores/1abc` answer 404.
-- **The warehouse.** `dbt build` on Postgres exited 0 (dbt's pass count
-  is printed), `marts.department_summary` covers 2026-01-03, `ks_reader`
-  can read it when logged in with its own password, as the API is, and
-  `/summary/departments` still answers from the database. The API's
-  answer does not say whether the mart or the landing tables produced
-  it.
+- **The marts' access and content.** `marts.department_summary` covers
+  2026-01-03; `ks_reader` can select from every mart table when logged
+  in with its own password, as the API is, and `ks_landing_reader` from
+  none; and `dbt build --full-refresh` on the rehearsed database gives,
+  table by table, the rows the incremental builds left (compared with
+  `EXCEPT ALL` both ways in a scratch schema that is dropped
+  afterwards).
 
 It prints `PASS` or the first failing check, followed by container state
 and recent logs, and then removes the stack. `KEEP_UP=1 bash
@@ -106,9 +124,11 @@ graph LR
     etl["etl<br/>(one-shot)"]
     grants["read-role-grants<br/>(one-shot)"]
     pg[("postgres<br/>Postgres 16")]
-    daily["daily<br/>(one-shot rehearsal)"]
     wh["warehouse<br/>(one-shot, dbt)"]
-    api["api :8000<br/>FastAPI"]
+    gate["frozen-window-checks<br/>(one-shot)"]
+    daily["daily<br/>(one-shot rehearsal)"]
+    api["api :8000<br/>FastAPI, reads the marts"]
+    apil["api-landing<br/>FastAPI, landing tables only"]
     portal["portal :3000<br/>Next.js"]
     browser(("Browser"))
     v1[("sim-output<br/>volume")]
@@ -119,23 +139,31 @@ graph LR
     etl --> v2
     etl --> pg
     etl --> grants --> pg
-    daily --> pg
     pg --> wh --> pg
-    pg --> api -->|HTTP| portal
+    pg --> api
+    pg --> apil
+    api --> gate
+    apil --> gate
+    wh --> gate
+    gate --> daily
+    daily --> pg
+    api -->|HTTP| portal
     v2 -.->|fallback| api
     browser -->|localhost:3000| portal
 ```
 
 1. **Build.** Compose pulls `postgres:16`, which the postgres and
-   read-role-grants services use, and builds an image for each other
-   service from six Dockerfiles; the two sim services share one. Each
-   build context is a submodule under `services/`. Five Dockerfiles live
-   in this repo's `docker/` folder; the api is built from the API
-   repository's own `Dockerfile`, the image Cloud Run runs. The Python images
+   read-role-grants services use, and `python:3.12-slim`, which
+   frozen-window-checks runs, and builds an image for each other
+   service from six Dockerfiles; the two sim services share one, and
+   api and api-landing build the same image. Each build context is a
+   submodule under `services/`. Five Dockerfiles live in this repo's
+   `docker/` folder; the api is built from the API repository's own
+   `Dockerfile`, the image Cloud Run runs. The Python images
    use Python 3.12 and install pinned library versions: the ETL image
    installs the ETL's runtime pins only, the warehouse image only the
    ETL's `requirements-warehouse.txt` (dbt's pins conflict with the core
-   ones), and the daily image builds the sim and the ETL into two
+   ones), and the daily image builds the sim, the ETL and dbt into three
    virtual environments, as the daily workflow does on its runner. The
    portal image uses Node 22 and `pnpm install --frozen-lockfile`, then
    `next build` with standalone output. Every image built here runs as a
@@ -166,42 +194,64 @@ graph LR
 5. **read-role-grants** runs once the etl exited 0:
    `docker/read-role-grants.sql`, as the database owner, gives
    `ks_reader` the grants the runbook lists for the API's production
-   role. **api** starts once that exited 0. Compose sets `DATABASE_URL`
-   to `ks_reader`'s URL, so it serves the landing tables (mode
-   `database`) with only those grants, and points one
-   `*_PATH` variable at each canonical file: the detection report is
-   always read from there, and the other four are what it serves if the
-   database stops answering. Its healthcheck calls `/health`.
-6. **portal** starts once the api is healthy. The image is built with
+   role, creates the empty `marts` schema and sets default privileges on
+   it for `ks_reader`, and gives `ks_landing_reader` the same grants on
+   the landing, run-log and macro tables and nothing on `marts`. Both are
+   login roles Postgres creates on first start (`docker/postgres-init/`).
+6. **warehouse** runs `dbt build` on Postgres with
+   `KS_READ_ROLE=ks_reader` once read-role-grants exited 0: staging views
+   and mart tables over the landing tables for the frozen window, the
+   data tests, and the grants on the marts. The marts are built here,
+   before anything asks the API for a summary.
+7. **api** and **api-landing** start once read-role-grants exited 0. Both
+   are the API repository's image. Compose gives `api` `ks_reader`'s URL,
+   so it serves the landing tables (mode `database`) and reads the marts;
+   it gets one `*_PATH` variable per canonical file (the detection report
+   is always read from there, and the other four are what it serves if
+   the database stops answering). `api-landing` connects as
+   `ks_landing_reader`, which cannot read the marts, so it computes every
+   `/summary/*` answer from the landing tables. It has no published port;
+   only the checks talk to it. Healthchecks call `/health`.
+8. **frozen-window-checks** runs once warehouse exited 0 and both APIs
+   are healthy. It asks both for every `/summary/*` request
+   (`scripts/check_mart_matches_landing.py`) and requires equal figures
+   with `served_from` `mart` and `landing`, then runs the API's
+   `scripts/export_summary_snapshots.py --check --base-url` against the
+   API with the portal's committed snapshot folder, which fails if the
+   portal's manifest differs from a fresh export. Both only hold while
+   the database holds the frozen window, so they run before the
+   rehearsal.
+9. **portal** starts once the api is healthy. The image is built with
    `API_MODE=online`, and compose runs it with `API_MODE=online`,
    `API_BASE_URL=http://api:8000` and a local-only `REVALIDATE_SECRET`.
    Its data pages are cached and read from the API; no API is reachable
    while the image builds, so they start as fixture fallbacks until the
-   first revalidation. The portal's offline mode, which serves bundled
-   fixtures with no API, is not used by this image. The
+   first revalidation. The portal's offline mode, which replays the API's
+   captured responses with no API, is not used by this image. The
    healthcheck calls the portal's own `/api/health`, which relays the
    API's `/health`.
-7. **daily** starts once the portal is healthy, and runs
-   `scripts/rehearse_daily_job.sh`: the daily job's own steps
-   (`scripts/daily_job.py`) for the business dates after the frozen
-   window, through 2026-01-03. It asks the ETL which dates are pending,
-   generates them with the sim in a fresh folder (`init`, then
-   `run --date`, without `KNOT_SHORE_DB_URL`), loads them with
-   `run-daily`, re-runs the last date with `backfill` and prints the row
-   counts before and after, counts flags on the store-days the sim left
-   clean, then wakes the api, clears the portal's page cache, requests
-   each page the portal lists to warm, and checks that the api and every
-   one of those pages show 2026-01-03.
-8. **warehouse** starts once daily exited 0 and runs `dbt build` on
-   Postgres with `KS_READ_ROLE=ks_reader`: staging views and mart tables
-   over the landing tables, the data tests, and the grants on the marts.
-   `ks_reader` is a login role Postgres creates on first start
-   (`docker/postgres-init/`). Nothing depends on the warehouse, so a
-   failing model or test does not stop the api or the portal; the
-   acceptance script checks its exit code.
-9. **Steady state.** sim-engine, sim-engine-holdout, etl,
-   read-role-grants, daily and warehouse show `Exited (0)`; postgres, api and portal keep running and
-   the last two restart unless you stop them.
+10. **daily** starts once the portal is healthy and frozen-window-checks
+    exited 0, and runs `scripts/rehearse_daily_job.sh`: the daily job's own
+    steps (`scripts/daily_job.py`) for the business dates after the
+    frozen window, through 2026-01-03. It asks the ETL which dates are
+    pending, generates them with the sim in a fresh folder (`init`, then
+    `run --date`, without `KNOT_SHORE_DB_URL`), loads them with
+    `run-daily`, and builds the marts incrementally with `dbt build` (no
+    `--full-refresh`), checking before and after the build that the API
+    answers from the landing tables and then from the marts with equal
+    figures. It re-runs the last date with `backfill` and prints the row
+    counts before and after, builds and checks again, counts flags on the
+    store-days the sim left clean, then wakes the api, clears the
+    portal's page cache, requests each page the portal lists to warm, and
+    checks that the api and every one of those pages show 2026-01-03. The
+    daily image carries the sim, the ETL and dbt (`docker/daily.Dockerfile`).
+11. **Steady state.** sim-engine, sim-engine-holdout, etl,
+    read-role-grants, warehouse, frozen-window-checks and daily show
+    `Exited (0)`; postgres, api, api-landing and portal keep running and
+    the last three restart unless you stop them. A failed dbt build or
+    a mart that disagrees with the landing tables stops the stack at
+    frozen-window-checks, before the portal warms a page; acceptance
+    checks every exit code.
 
 This is start ordering, not scheduling: the stack runs once per `up`,
 with no retries and no schedule.
@@ -259,9 +309,14 @@ landing tables hold the same rows as the first four files, plus
 `load_id` (the run that wrote the row) and `line_no` (its position within
 the date), with no uniqueness on the natural key, so the duplicates stay.
 `ops.pipeline_runs` has one row per load. dbt builds `grocery_staging`
-views and `marts` tables from them. `scripts/check_schema_contract.py`
-checks that the tables the API reads match the migrations and the marts
-at the pinned commits.
+views and `marts` tables from them: three incremental daily-grain marts
+(`store_day`, `department_day`, `exception_list`) and the serving marts,
+each with the `source_load_id` the API checks for freshness,
+the `/summary/*` endpoints read, each under an enforced dbt contract
+([0013](docs/decisions/0013-dbt-marts-are-the-serving-layer.md)).
+`scripts/check_schema_contract.py` checks that the tables the API reads
+match the migrations and the marts' contracts at the pinned commits,
+column by column and type by type.
 
 ## Health and modes
 
@@ -276,6 +331,15 @@ source:
   bundled in the API image. `reason` says why the database was not used
   (`not_configured`, `unreachable`, `error` or `empty`; `error` is a
   database that answered with an error, such as a missing grant).
+
+`grocery_pipeline.served_from` says what the `/summary/*` endpoints answer
+from: `mart` when every dbt mart the API reads is readable and current,
+`landing` when at least one is not (the same figures, computed from the
+landing tables), `fixture` without a database; `grocery_pipeline.marts`
+lists each mart's state, and each summary response carries its own
+`served_from`. `landing` is normal between a load and its build; the
+[runbook](docs/runbook.md#when-the-api-answers-from-the-landing-tables)
+says what to do when it persists.
 
 `/freshness` returns the same source, data-through date and last run on
 its own, plus `stale`, which is true in database mode when the data is
@@ -330,13 +394,15 @@ how the thresholds were derived and what the report does not show.
 
 ## Design decisions
 
-Twelve short records in [`docs/decisions`](docs/decisions/README.md)
+Fifteen short records in [`docs/decisions`](docs/decisions/README.md)
 cover the choices behind this platform: the seeded simulator, files as
 the interface from the simulator to the ETL, the fixtures bundled in the
 API, the portal's two modes, how detection thresholds are derived, the
 one-repository-per-service layout, the one-shot compose run, the hosting
 and its costs, the daily pipeline's design, the simulator's economic
-fixture, dbt on Postgres and the 2026 threshold revision.
+fixture, dbt on Postgres, the 2026 threshold revision, dbt marts as the
+serving layer, the portal's offline mode replaying captured API
+responses, and the chain as data (accepted, not yet built).
 
 ## The live pipeline
 
@@ -363,6 +429,8 @@ load and only refreshes the pages.
   load and records its own status. One or two failures in a row are a
   warning; when the last 3 runs that tried it all failed, the job fails
   after the portal's pages are refreshed.
+- The dbt build is incremental (no `--full-refresh`), and the job summary
+  shows how long it took and dbt's pass, warning and error counts.
 - After the load and the dbt build, the job clears the portal's cached
   pages, requests each page the portal lists to warm (23, the
   drilldowns included), and fails unless the API's `/freshness` and
@@ -422,8 +490,8 @@ contracts moves the pins together.
 
 | Workflow | What it checks | Local equivalent |
 |---|---|---|
-| `e2e-smoke` | Builds and runs the stack and checks the database, the API, the portal and the warehouse as described under [Acceptance test](#acceptance-test) | `bash scripts/acceptance.sh` |
-| `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and marts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
+| `e2e-smoke` | Builds and runs the stack and checks the database, the marts, the API, the portal and the marts' access and content as described under [Acceptance test](#acceptance-test) | `bash scripts/acceptance.sh` |
+| `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the portal's copy of the API's `openapi.json` equals the API's, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and the marts' dbt contracts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
 | `readme-guard` | This README's rule names, counts, window and about links, the compose and Dockerfile windows, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
 | `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database) | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
 | `daily-pipeline` | Not a check: the live system's daily load, scheduled at 11:23 and 15:47 UTC, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
@@ -439,10 +507,20 @@ Changes to this repository are listed in [CHANGELOG.md](CHANGELOG.md).
 ## Troubleshooting
 
 - **First build is slow.** Expect several minutes: pip installs pandas
-  and pyarrow in four images and dbt in the warehouse image, and the
+  and pyarrow in four images and dbt in two (warehouse and daily), and the
   portal runs a full Next.js build. Later builds reuse cached layers.
 - **The stack stops at `daily`.** `docker compose logs daily` shows the
-  rehearsal's steps; each prints a `rehearsal` line before it runs.
+  rehearsal's steps; each prints a `rehearsal` line before it runs, and
+  each comparison of the API with the landing-only instance prints a
+  `mart check` line, with the first differing figure on failure.
+- **`daily` never starts.** It waits for `frozen-window-checks`.
+  `docker compose logs warehouse frozen-window-checks`: a dbt model or
+  test that failed, a summary whose figures differ between the marts and
+  the landing tables (the output names the request and the first
+  differing field), or a portal snapshot manifest that no longer equals
+  what the API serves, which means the snapshots need regenerating with
+  `python scripts/export_summary_snapshots.py --out
+  <portal>/fixtures/api-snapshots` in the API repository.
 - **Old numbers after a pin change.** Run `docker compose down -v` and
   start again (see Quick start).
 - **The api never becomes healthy.** `docker compose logs

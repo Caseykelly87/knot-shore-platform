@@ -1,0 +1,140 @@
+"""The marts the API reads are compared with the dbt contracts that the
+ETL enforces on them: the names, the types, and that the contract is
+enforced at all. Pure functions on text, no submodules needed."""
+
+from __future__ import annotations
+
+import ast
+
+import check_schema_contract as contract
+
+YAML = """\
+version: 2
+
+models:
+  - name: store_day
+    description: One row per store-day.
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: date
+        data_type: date
+        description: The day.
+      - name: total_sales
+        data_type: numeric(14, 2)
+        constraints: [{type: not_null}]
+      - name: has_full_trailing_window
+        data_type: boolean
+
+  - name: loose_mart
+    config:
+      materialized: table
+    columns:
+      - name: store_id
+        data_type: integer
+"""
+
+
+def api_table(name: str, **columns: str) -> contract.Table:
+    return contract.Table(
+        name,
+        [contract.Column(column, kind, nullable=True) for column, kind in columns.items()],
+        source="grocery.py",
+    )
+
+
+def test_parse_reads_models_columns_types_and_enforcement() -> None:
+    marts = contract.parse_mart_contracts(YAML)
+    assert set(marts) == {"store_day", "loose_mart"}
+    assert marts["store_day"].enforced is True
+    assert marts["store_day"].columns == {
+        "date": "date",
+        "total_sales": "numeric(14, 2)",
+        "has_full_trailing_window": "boolean",
+    }
+    assert marts["loose_mart"].enforced is False
+    assert marts["loose_mart"].columns == {"store_id": "integer"}
+
+
+def test_a_matching_mart_has_no_problems() -> None:
+    api = api_table("marts.store_day", date="date", total_sales="numeric(14, 2)")
+    assert contract.compare_mart(api, contract.parse_mart_contracts(YAML)) == []
+
+
+def test_a_type_that_differs_from_the_contract_is_a_problem() -> None:
+    api = api_table("marts.store_day", total_sales="double precision")
+    problems = contract.compare_mart(api, contract.parse_mart_contracts(YAML))
+    assert len(problems) == 1
+    assert "total_sales" in problems[0]
+    assert "double precision" in problems[0] and "numeric(14, 2)" in problems[0]
+
+
+def test_a_column_the_contract_does_not_have_is_a_problem() -> None:
+    api = api_table("marts.store_day", store_id="integer")
+    problems = contract.compare_mart(api, contract.parse_mart_contracts(YAML))
+    assert len(problems) == 1 and "store_id" in problems[0]
+
+
+def test_a_mart_without_an_enforced_contract_is_a_problem() -> None:
+    api = api_table("marts.loose_mart", store_id="integer")
+    problems = contract.compare_mart(api, contract.parse_mart_contracts(YAML))
+    assert len(problems) == 1 and "contract" in problems[0]
+
+
+def test_a_mart_with_no_model_is_a_problem() -> None:
+    api = api_table("marts.missing", store_id="integer")
+    problems = contract.compare_mart(api, contract.parse_mart_contracts(YAML))
+    assert len(problems) == 1 and "missing" in problems[0]
+
+
+def test_the_api_types_numeric_and_boolean_as_the_contract_spells_them() -> None:
+    def kind(source: str) -> str:
+        return contract._api_type(ast.parse(source, mode="eval").body)
+
+    assert kind("Numeric(14, 2)") == "numeric(14, 2)"
+    assert kind("Numeric(9, 4)") == "numeric(9, 4)"
+    assert kind("Boolean") == "boolean"
+    assert kind("Double") == "double precision"
+
+
+MACRO_BUILT = """\
+models:
+  - name: store_summary
+    description: >
+      Built from a macro, so its SQL file has no column list to read.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [section, store_id]
+    columns:
+      - name: section
+        data_type: text
+        constraints: [{type: not_null}]
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [store, day]
+      - name: year_total_sales
+        data_type: double precision
+"""
+
+
+def test_a_macro_built_model_is_read_from_its_contract_alone() -> None:
+    marts = contract.parse_mart_contracts(MACRO_BUILT)
+    assert marts["store_summary"].enforced is True
+    assert marts["store_summary"].columns == {
+        "section": "text", "year_total_sales": "double precision",
+    }
+    api = api_table("marts.store_summary", section="text", year_total_sales="double precision")
+    assert contract.compare_mart(api, marts) == []
+
+
+def test_numeric_without_precision_is_refused_not_guessed() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="precision"):
+        contract._api_type(ast.parse("Numeric", mode="eval").body)

@@ -58,6 +58,49 @@ pins are part of this repository, so a pin change is listed as a change.
   `ks_reader` can log in and read `marts.department_summary`, that
   `/summary/departments` answers from the database after the dbt build,
   and that the warmed pages include the drilldowns.
+- `api-landing`, a second API instance connected as `ks_landing_reader`, a
+  role with the landing, run-log and macro grants and none on the marts,
+  so every summary it answers comes from the landing tables.
+- `scripts/check_mart_matches_landing.py`, which asks the API and
+  `api-landing` for every `/summary/*` request and requires equal
+  payloads, `served_from` `mart` and `landing`, and the expected
+  data-through date; store, department and exceptions parameters come
+  from the answers. `--expect-source landing` checks the state between a
+  load and its build.
+- A `frozen-window-checks` service that runs that check and the API's
+  `export_summary_snapshots.py --check --base-url` against the portal's
+  committed snapshots before the rehearsal starts.
+- The daily image carries dbt, and the rehearsal builds the marts
+  incrementally after the load and after the re-run of the last date,
+  printing each build's duration and checking the API's source before and
+  after it. The checks after a build poll for up to 90 seconds, because
+  the API keeps a landing answer for 60 seconds.
+- A late re-load step in the rehearsal: a date already in the marts is
+  loaded again with one store's sales raised by 1000.00, the dashboard
+  must show the new total from the landing tables until the next build
+  and from the marts after it, and the original total must return once
+  the date is restored. `scripts/rehearsal_figures.py` holds the helpers.
+- Acceptance checks that every `/summary/*` endpoint, `/health` and every
+  warmed summary page report `served_from` `mart`, that the read role can
+  select from every mart and the landing-only role from none, that the
+  marts equal the landing tables at three points, and that a
+  `dbt build --full-refresh` reproduces the incrementally built marts
+  table by table.
+- `check_byte_identity.sh` also compares the portal's copy of the API's
+  `openapi.json` with the API's.
+- `check_schema_contract.py` compares the API's mart columns and types,
+  numeric precision included, with the marts' enforced dbt contracts, and
+  fails on a mart without one.
+- The read-role grants create the `marts` schema and set default
+  privileges on it for `ks_reader`.
+- Decision records 0013 (dbt marts are the serving layer), 0014 (offline
+  mode replays captured API responses) and 0015 (the chain is data, not
+  code; accepted, not implemented), and runbook sections for
+  `served_from: landing` and for dropping `marts.store_daily_sales` and
+  `marts.fct_store_daily_sales` after this release's first production
+  build.
+- The daily workflow's job summary shows the dbt build's duration and its
+  pass, warning and error counts (in `workflows.patch`).
 
 ### Changed
 
@@ -68,8 +111,7 @@ pins are part of this repository, so a pin change is listed as a change.
   the portal's cached pages, revalidate route and freshness line. The
   default sim output and the five canonical files are unchanged.
 - The API runs in database mode; the canonical files are its fallback.
-- The warehouse runs dbt on Postgres after the daily rehearsal; its volume
-  is gone.
+- The warehouse runs dbt on Postgres; its volume is gone.
 - The acceptance run's frozen-window canaries filter to 2025-12-31, since
   the database holds three more days.
 - The portal runs with a local-only `REVALIDATE_SECRET` and its page
@@ -87,6 +129,19 @@ pins are part of this repository, so a pin change is listed as a change.
 - The compose api connects as `ks_reader`, now a login role with the
   production statement timeout, and is built from `services/api/Dockerfile`;
   `docker/api.Dockerfile` is removed.
+- The ETL, API and portal pins moved to the serving-marts branches: the
+  summaries are served from dbt marts and say which source answered, the
+  portal replays the API's captured responses offline and generates its
+  types from the API's OpenAPI document. The sim pin and the five
+  canonical files are unchanged. The serving marts carry `source_load_id`
+  and the API judges each mart's freshness by its own column, so
+  `store_day` is no longer part of the API's contract or `/health`.
+- The `warehouse` service runs before the API is asked for anything (once,
+  over the frozen window) instead of after the rehearsal, and the
+  rehearsal waits for `frozen-window-checks`. The api and `api-landing`
+  share their settings through YAML anchors.
+- Decision records 0004 and 0011 point to 0014 and 0013 for the parts
+  they no longer describe.
 - The runbook names the three macro sources and what an ERS failure
   looks like, lists the default privileges for the API's role, and says
   how to notice a schedule GitHub paused.

@@ -1,7 +1,8 @@
-# The daily job, as one image: the simulation engine and the ETL in two
-# virtual environments, as the daily-pipeline workflow installs them on
-# its runner, plus the platform's job script. compose.yml runs it once
-# as the daily service to rehearse the job against the local database.
+# The daily job, as one image: the simulation engine, the ETL and dbt in
+# three virtual environments, as the daily-pipeline workflow installs them
+# on its runner, plus the platform's job script. compose.yml runs it once
+# as the daily service to rehearse the job against the local database,
+# dbt build included.
 #
 # Build context: services/etl. compose.yml adds three named contexts:
 # sim-engine (services/sim-engine), platform-scripts (scripts/) and
@@ -35,7 +36,14 @@ COPY migrations /app/etl/migrations
 COPY src /app/etl/src
 COPY config /app/etl/config
 
-COPY --from=platform-scripts daily_job.py rehearse_daily_job.sh check_db_matches_canonical.py /app/scripts/
+# dbt in its own environment: its pins conflict with the ETL's. The
+# warehouse project is the one the warehouse service builds from.
+COPY requirements-warehouse.txt /app/etl/requirements-warehouse.txt
+RUN python -m venv /opt/dbt \
+ && /opt/dbt/bin/pip install -r /app/etl/requirements-warehouse.txt
+COPY warehouse /app/etl/warehouse
+
+COPY --from=platform-scripts daily_job.py rehearse_daily_job.sh check_db_matches_canonical.py check_mart_matches_landing.py rehearsal_figures.py /app/scripts/
 
 RUN useradd --create-home --uid 1000 appuser \
  && chown -R appuser:appuser /app
@@ -43,9 +51,14 @@ USER appuser
 
 # KNOT_SHORE_DB_URL is never set here; daily_job.py also removes it from
 # the sim's environment, so the sim uses its bundled economic fixture.
+# dbt makes no calls outside the stack and writes plain text to the log
+# the acceptance script reads.
 ENV ETL_DIR=/app/etl \
     ETL_PYTHON=/opt/etl/bin/python \
-    SIM_PYTHON=/opt/sim/bin/python
+    SIM_PYTHON=/opt/sim/bin/python \
+    DBT_PYTHON=/opt/dbt/bin/python \
+    DBT_SEND_ANONYMOUS_USAGE_STATS=false \
+    DBT_USE_COLORS=false
 
 WORKDIR /app
 CMD ["bash", "/app/scripts/rehearse_daily_job.sh"]

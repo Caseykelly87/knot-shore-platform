@@ -4,7 +4,9 @@ name: daily-pipeline
 # repository's submodules against the production database: migrate,
 # work out which business dates are missing, generate them with the sim,
 # load them (the macro refresh runs after the grocery load and may fail
-# without failing the load), rebuild the dbt marts, then wake the API,
+# without failing the load), rebuild the dbt marts (incrementally: only the
+# dates the load wrote, and the job summary shows how long that took), then
+# wake the API,
 # ask the portal to clear its cached pages, render each page the portal
 # lists to warm, and check that the API and every one of those pages show
 # the new data-through date. Last, the job fails if the macro refresh has
@@ -205,9 +207,14 @@ jobs:
             echo "::warning::The macro refresh failed; the grocery load succeeded. ops.pipeline_runs.macro_status is 'failed'."
           fi
 
-      # KS_READ_ROLE: dbt grants SELECT on the rebuilt marts to the API's
-      # read-only role on every build.
+      # KS_READ_ROLE: dbt grants SELECT on the marts to the API's read-only
+      # role on every build. The build is incremental on purpose: the daily
+      # marts rebuild only the dates a newer load wrote, and a full refresh
+      # is a manual repair (tests/test_workflows.py fails if it appears
+      # here). The step records how long dbt ran and its pass, warn and
+      # error counts for the job summary, also when the build fails.
       - name: Build the dbt marts
+        id: dbt
         if: steps.load.outputs.busy != 'true'
         shell: bash
         working-directory: services/etl/warehouse
@@ -217,7 +224,16 @@ jobs:
           DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
           DBT_USE_COLORS: "false"
         run: |
-          "$DBT_PY" run_dbt.py build
+          started=$(date +%s)
+          set +e
+          set -o pipefail
+          "$DBT_PY" run_dbt.py build 2>&1 | tee "$RUNNER_TEMP/dbt-build.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "dbt_seconds=$(( $(date +%s) - started ))" >> "$GITHUB_OUTPUT"
+          counts=$(grep -o 'PASS=[0-9]* WARN=[0-9]* ERROR=[0-9]*' "$RUNNER_TEMP/dbt-build.log" | tail -n 1 || true)
+          echo "dbt_counts=$counts" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
       # Cloud Run scales to zero, so the first request can take several
       # seconds; a 503 with Retry-After (database busy) is waited out.
@@ -315,12 +331,16 @@ jobs:
           RUN_STATUS: ${{ steps.status.outputs.run_status }}
           MACRO: ${{ steps.status.outputs.macro_status }}
           MACRO_STREAK: ${{ steps.macro.outputs.macro_failures_in_a_row }}
+          DBT_SECONDS: ${{ steps.dbt.outputs.dbt_seconds }}
+          DBT_COUNTS: ${{ steps.dbt.outputs.dbt_counts }}
           ROWS_STORE: ${{ steps.status.outputs.rows_store }}
           ROWS_DEPARTMENT: ${{ steps.status.outputs.rows_department }}
           ROWS_FLAGS: ${{ steps.status.outputs.rows_flags }}
           FAILED_RUNS: ${{ steps.failed.outputs.failed_run_ids }}
           BUSY: ${{ steps.load.outputs.busy }}
         run: |
+          DBT_TEXT="not reached"
+          [ -z "$DBT_SECONDS" ] || DBT_TEXT="$DBT_SECONDS s"
           {
             echo "## Daily pipeline: ${OUTCOME}"
             echo
@@ -330,6 +350,7 @@ jobs:
             echo "| Run | ${RUN_ID:-none} ${RUN_STATUS:+($RUN_STATUS)} |"
             echo "| Rows written | store ${ROWS_STORE:-0}, department ${ROWS_DEPARTMENT:-0}, flags ${ROWS_FLAGS:-0} |"
             echo "| Macro refresh | ${MACRO:-not reached}${MACRO_STREAK:+ (failures in a row: $MACRO_STREAK)} |"
+            echo "| dbt build (incremental) | ${DBT_TEXT}${DBT_COUNTS:+ ($DBT_COUNTS)} |"
             echo "| Data through | ${THROUGH:-unknown} |"
             if [ "$BUSY" = true ]; then
               echo "| Skipped | another grocery load held the run lock; nothing was loaded |"
