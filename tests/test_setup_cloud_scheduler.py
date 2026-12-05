@@ -19,22 +19,36 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "setup_cloud_sched
 TOKEN = "github_pat_11TESTONLY0000_abcdefghijklmnopqrstuvwxyz0123456789"
 
 GCLOUD = r'''#!/usr/bin/env bash
+# A native Windows program (STUB_NATIVE=1) can open only the mixed paths
+# the stand-in cygpath makes (W:/...), not Git Bash's /tmp/... paths.
+native_open() {
+  case $1 in
+    W:/*) printf '%s\n' "${1#W:}" ;;
+    *) if [ "${STUB_NATIVE:-0}" = 1 ]; then return 1; fi; printf '%s\n' "$1" ;;
+  esac
+}
 printf '%s\n' "$*" >> "$STUB_LOG/gcloud"
 printf '%s|%s|%s\n' "${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-unset}" \
   "${CLOUDSDK_CORE_VERBOSITY:-unset}" "${CLOUDSDK_CORE_LOG_HTTP:-unset}" >> "$STUB_LOG/gcloud-env"
 for arg in "$@"; do
   case $arg in
     --flags-file=*)
-      flags=${arg#--flags-file=}
+      flags=$(native_open "${arg#--flags-file=}") \
+        || { echo "ERROR: (gcloud) Unable to read file [${arg#--flags-file=}]" >&2; exit 1; }
       n=$(ls "$STUB_LOG" | grep -c '^flags-' || true)
       cp "$flags" "$STUB_LOG/flags-$n.yaml"
       body=$(sed -n "s/^--message-body-from-file: '\(.*\)'$/\1/p" "$flags")
+      body=$(native_open "$body") || { echo "ERROR: (gcloud) Unable to read file" >&2; exit 1; }
       cp "$body" "$STUB_LOG/body-$n.json"
       ;;
   esac
 done
 case "$*" in
-  "config get-value project") echo "${STUB_PROJECT:-}" ;;
+  "config get-value project")
+    if [ "${STUB_PROJECT_FAIL:-0}" = 1 ]; then
+      echo "ERROR: (gcloud.config.get-value) Unable to read the configuration" >&2; exit 1
+    fi
+    echo "${STUB_PROJECT:-}" ;;
   "services list"*) [ "${STUB_API_ENABLED:-1}" = 1 ] && echo cloudscheduler.googleapis.com ;;
   "scheduler jobs describe"*"value(name)"*) [ "${STUB_JOB_EXISTS:-0}" = 1 ] || exit 1; echo name ;;
   "scheduler jobs describe"*"value(state)"*) echo ENABLED ;;
@@ -50,21 +64,39 @@ exit 0
 
 CURL = r'''#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG/curl"
+# A native Windows program (STUB_NATIVE=1) can open only the mixed paths
+# the stand-in cygpath makes (W:/...), not Git Bash's /tmp/... paths.
+native_open() {
+  case $1 in
+    W:/*) printf '%s\n' "${1#W:}" ;;
+    *) if [ "${STUB_NATIVE:-0}" = 1 ]; then return 1; fi; printf '%s\n' "$1" ;;
+  esac
+}
 case "$*" in
   *raw.githubusercontent.com*)
     [ "${STUB_RAW_FAIL:-0}" = 1 ] && exit 22
     out=/dev/stdout; prev=
     for arg in "$@"; do [ "$prev" = -o ] && out=$arg; prev=$arg; done
+    if [ "$out" != /dev/stdout ]; then
+      out=$(native_open "$out") \
+        || { echo "curl: (23) Failure writing output to destination" >&2; exit 23; }
+    fi
     {
       printf 'on:\n  workflow_dispatch:\n    inputs:\n'
       [ "${STUB_NO_TRIGGER_INPUT:-0}" = 1 ] || printf '      trigger:\n        default: manual\n'
     } > "$out"
     exit 0 ;;
 esac
+if [ -n "${STUB_API_CURL_FAIL:-}" ]; then
+  echo "curl: (${STUB_API_CURL_FAIL}) Failed to connect to api.github.com port 443" >&2
+  exit "$STUB_API_CURL_FAIL"
+fi
 prev=
 for arg in "$@"; do
   if [ "$prev" = -H ] && [ "${arg#@}" != "$arg" ]; then
-    cat "${arg#@}" >> "$STUB_LOG/curl-header-files"
+    file=$(native_open "${arg#@}") \
+      || { echo "curl: option -H: error encountered when reading a file" >&2; exit 26; }
+    cat "$file" >> "$STUB_LOG/curl-header-files"
   fi
   prev=$arg
 done
@@ -265,3 +297,60 @@ def test_run_now_fails_when_the_attempt_failed(stubs: dict[str, str]) -> None:
     done = run(stubs, "--run-now", STUB_STATUS_CODE="3")
     assert done.returncode == 1
     assert "the attempt failed" in done.stderr
+
+
+CYGPATH = r'''#!/usr/bin/env bash
+# Git for Windows' cygpath, as far as the script uses it: -m gives a
+# mixed path (drive letter, forward slashes) every program can open.
+[ "$1" = -m ] || { echo "cygpath stand-in: only -m" >&2; exit 2; }
+printf 'W:%s\n' "$2"
+'''
+
+
+@pytest.fixture
+def windows(stubs: dict[str, str]) -> dict[str, str]:
+    """Git Bash on Windows: cygpath exists, and curl and gcloud are native
+    programs that cannot open /tmp/... paths."""
+    path = Path(stubs["PATH"].split(os.pathsep)[0]) / "cygpath"
+    path.write_text(CYGPATH, encoding="utf-8")
+    path.chmod(0o755)
+    return {**stubs, "STUB_NATIVE": "1"}
+
+
+def test_native_programs_get_paths_they_can_open(windows: dict[str, str]) -> None:
+    done = run(windows, "--run-now")
+    assert done.returncode == 0, done.stderr
+    curl = log(windows, "curl")
+    assert re.search(r"-o W:/\S+/workflow\.yml ", curl), curl
+    assert re.search(r"-H @W:/\S+/auth-header ", curl), curl
+    assert "--flags-file=W:/" in log(windows, "gcloud")
+    assert "--message-body-from-file: 'W:/" in log(windows, "flags-0.yaml")
+    assert log(windows, "curl-header-files") == f"Authorization: Bearer {TOKEN}\n"
+    assert TOKEN not in done.stdout + done.stderr
+    assert list(Path(windows["TMPDIR"]).iterdir()) == []
+
+
+def test_without_the_conversion_a_native_curl_fails_as_reported(windows: dict[str, str]) -> None:
+    """The stand-ins reproduce the owner's errors when handed /tmp paths."""
+    bin_dir = Path(windows["PATH"].split(os.pathsep)[0])
+    (bin_dir / "cygpath").write_text("#!/bin/sh\nprintf '%s\\n' \"$2\"\n", encoding="utf-8")
+    done = run(windows)
+    assert done.returncode == 1
+    assert "could not read the workflow on main" in done.stderr
+    assert "error encountered when reading a file" in done.stderr
+
+
+def test_a_failing_project_lookup_says_why_and_suggests_project(stubs: dict[str, str]) -> None:
+    done = run(stubs, STUB_PROJECT_FAIL="1")
+    assert done.returncode == 1
+    assert "Unable to read the configuration" in done.stderr
+    assert "--project" in done.stderr
+    assert "scheduler jobs" not in log(stubs, "gcloud")
+
+
+def test_an_unreachable_github_names_curls_exit_code_and_error(stubs: dict[str, str]) -> None:
+    done = run(stubs, STUB_API_CURL_FAIL="7")
+    assert done.returncode == 1
+    assert "could not reach api.github.com" in done.stderr
+    assert "exit 7" in done.stderr and "Failed to connect" in done.stderr
+    assert TOKEN not in done.stdout + done.stderr
