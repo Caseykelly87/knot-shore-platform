@@ -210,3 +210,31 @@ def test_a_trigger_name_follows_the_etls_rule(name: str, accepted: bool) -> None
     else:
         with pytest.raises(SystemExit):
             daily_job.build_parser().parse_args(argv)
+
+
+@pytest.mark.parametrize("command", ["load", "mark-failed"])
+def test_a_malformed_trigger_in_the_environment_is_refused_before_the_etl(
+    command: str, monkeypatch: pytest.MonkeyPatch, no_outputs: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(daily_job.TRIGGER_ENV, "Cloud Scheduler")
+    etl = FakeEtl(accepts_trigger=True)
+    sqls: list[str] = []
+    monkeypatch.setattr(daily_job, "_etl", etl)
+    monkeypatch.setattr(daily_job, "_query", recording_query(True, sqls))
+    argv = (["load", "--output", "/tmp/x", "--through", "2026-01-03"] if command == "load"
+            else ["mark-failed", "--reason", "daily job failed"])
+    assert daily_job.main(argv) == daily_job.EXIT_FAILED
+    assert "KS_RUN_TRIGGER" in capsys.readouterr().err
+    assert etl.runs == [] and not [s for s in sqls if s.startswith("INSERT")]
+
+
+def test_an_empty_trigger_in_the_environment_means_none(
+    monkeypatch: pytest.MonkeyPatch, no_outputs: None
+) -> None:
+    monkeypatch.setenv(daily_job.TRIGGER_ENV, "  ")
+    etl = FakeEtl(accepts_trigger=True)
+    monkeypatch.setattr(daily_job, "_etl", etl)
+    assert daily_job.cmd_load(load_args(None)) == 0
+    [(args, env)] = etl.loads()
+    assert "--trigger" not in args and env is None
