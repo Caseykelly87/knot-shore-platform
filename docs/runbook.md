@@ -23,6 +23,7 @@ merged.
 | `KS_READ_ROLE` | variable | GitHub environment `production` | the dbt step: the API's read-only role, granted the marts on every build |
 | `DATABASE_URL` | secret | Google Secret Manager, read by Cloud Run | the API (Neon pooled URL, read-only role) |
 | `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 5000) |
+| GitHub dispatch token | fine-grained personal access token | the `Authorization` header of the Cloud Scheduler job `daily-pipeline-dispatch` | the daily dispatch at 10:07 UTC (see "The daily trigger") |
 
 `LIVE_PIPELINE_ENABLED` must be a repository variable: GitHub decides
 whether to run a job before it loads the job's environment, so an
@@ -79,11 +80,127 @@ environment variable is not visible to the job's `if`.
 7. **First run.** Actions, daily-pipeline, Run workflow, with no dates.
    The first run loads every date from 2026-01-01 through yesterday,
    one transaction per date. Check the job summary.
+8. **The daily trigger.** Create the dispatch token and the Cloud
+   Scheduler job as in "The daily trigger" below.
 
 Store every secret without a trailing newline: a newline pasted with
 the value becomes part of it and the comparison or the URL fails.
 
 To stop the job, set `LIVE_PIPELINE_ENABLED` to anything but `true`.
+
+## The daily trigger
+
+Three things start the workflow, and each run says which in its job
+summary (the Trigger row) and in `ops.pipeline_runs.trigger`:
+
+| Trigger | What starts it | When |
+|---|---|---|
+| `cloud-scheduler` | the Cloud Scheduler job `daily-pipeline-dispatch` (region `us-central1`), which sends GitHub's `workflow_dispatch` request with the input `trigger=cloud-scheduler` | 10:07 UTC every day, retried up to 5 times within an hour if GitHub does not answer 2xx |
+| `github-schedule` | the workflow's own crons, the backup | 11:23 and 15:47 UTC, best effort; usually after the dispatched run, so they find nothing to load and only refresh the pages |
+| `manual` | Actions, daily-pipeline, Run workflow (the `trigger` input defaults to `manual`) | when you run it |
+
+Why a scheduler outside GitHub, and what was weighed against it, is in
+[decision 0016](decisions/0016-cloud-scheduler-dispatches-the-daily-run.md).
+
+### The dispatch token
+
+A fine-grained personal access token, created in GitHub under Settings,
+Developer settings, Personal access tokens, Fine-grained tokens:
+
+- Token name: `knot-shore-daily-dispatch`.
+- Resource owner: `Caseykelly87`.
+- Expiration: a custom date 90 days out. Note the date; GitHub also
+  emails before a token expires.
+- Repository access: Only select repositories, `knot-shore-platform`.
+- Repository permissions: Actions, Read and write. GitHub adds Metadata,
+  Read-only, by itself. Nothing else, and no account permissions.
+
+It can start, cancel and read this repository's workflow runs and
+nothing more. It lives only in the scheduler job's headers.
+
+### Set up or change the job
+
+With the Google Cloud CLI installed and signed in as the project's
+owner (`gcloud auth login`, then `gcloud config set project <project>`),
+from Git Bash in this repository:
+
+```bash
+bash scripts/setup_cloud_scheduler.sh            # or --project <project>, --location <region>
+```
+
+It asks for the token with a hidden prompt, checks that the token can
+see the daily-pipeline workflow (it stops on a 401, 403 or 404 before
+changing anything), enables the Cloud Scheduler API if it is off,
+creates the job or updates it in place, and prints the job's state, its
+schedule and its next run. The token is never printed and never on a
+command line. Add `--run-now` to send one dispatch straight away: that
+starts a real run, which loads any missing dates and otherwise only
+refreshes the pages.
+
+Never run `gcloud scheduler jobs describe` without a `--format` that
+names fields: the full output includes the `Authorization` header.
+
+### Check that GitHub received a dispatch
+
+1. The scheduler's side, the last attempt and its result:
+
+   ```bash
+   gcloud scheduler jobs describe daily-pipeline-dispatch --location us-central1 \
+     --format="value(lastAttemptTime,status.code)"
+   ```
+
+   No code (or 0) after the time means GitHub answered 2xx (a dispatch
+   answers 204). Any other code is a failed attempt; the HTTP status is
+   in the job's log:
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_scheduler_job" AND resource.labels.job_id="daily-pipeline-dispatch"' \
+     --limit 5 --format="value(timestamp,httpRequest.status,jsonPayload.status)"
+   ```
+
+   401 means the token expired or was revoked (rotate it); 403 or 404
+   that it lacks Actions write on this repository; 422 that the workflow
+   is disabled or has no `trigger` input on `main`.
+2. GitHub's side: Actions, daily-pipeline, filtered to the event
+   `workflow_dispatch` (or `gh run list --workflow daily-pipeline.yml
+   --event workflow_dispatch --limit 5`). A run should start within a
+   minute or two of the attempt time, and its summary's Trigger row
+   reads `cloud-scheduler (event workflow_dispatch; run row says
+   cloud-scheduler)`. A run that is skipped, not failed, means
+   `LIVE_PIPELINE_ENABLED` is not `true`.
+3. The database's side, with the direct URL:
+
+   ```sql
+   SELECT run_id, started_at, "trigger", status, business_date_to
+   FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
+   ```
+
+   A morning with a `cloud-scheduler` row followed by `github-schedule`
+   rows that loaded nothing is the normal pattern. A morning with only
+   `github-schedule` rows means the dispatch did not arrive: start with
+   step 1.
+
+### Rotate the token
+
+Before the expiry date: create a new token with the same settings, run
+`bash scripts/setup_cloud_scheduler.sh` again and paste the new one (it
+replaces the header in place; add `--run-now` to prove it), then delete
+the old token in GitHub. If the token has already expired, the 10:07
+dispatch fails with 401 and the cron backup still loads the day; rotate
+the same way.
+
+### Pause or remove the dispatch
+
+```bash
+gcloud scheduler jobs pause daily-pipeline-dispatch --location us-central1
+gcloud scheduler jobs resume daily-pipeline-dispatch --location us-central1
+```
+
+Pausing leaves the GitHub crons running. To stop every trigger, set
+`LIVE_PIPELINE_ENABLED` to anything but `true`: a dispatched run is then
+skipped, not failed. To remove the dispatch for good, delete the job
+(`gcloud scheduler jobs delete daily-pipeline-dispatch --location
+us-central1`) and delete the token in GitHub.
 
 ## Re-run a day
 
@@ -102,7 +219,7 @@ the last one. Later dates are not re-detected.
 
 - **Missing dates up to yesterday:** run the workflow with no dates. It
   loads every date after the last loaded one; this is also what each
-  scheduled run does (twice a day), so a missed day is caught up by the
+  dispatched and scheduled run does, so a missed day is caught up by the
   next run.
 - **A range already loaded:** run the workflow with `start` and `end`.
   It re-loads the range in one transaction, as above.
@@ -126,32 +243,50 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Failing step | What it means | What to do |
 |---|---|---|
 | Check the settings | a secret or variable is missing | add it by the name in the error |
+| Name what triggered the run | a manual dispatch with a `trigger` input other than `manual` or `cloud-scheduler` | run it again with the input empty or `manual` |
 | Migrate the database | Neon unreachable, wrong URL, or a migration failed | check Neon's status and `DATABASE_URL_DIRECT`; a migration error names the revision |
 | Work out which dates | the database is empty, or a manual range is invalid | seed it (setup step 2), or fix the dates |
 | Generate the dates with the sim | the sim failed or skipped a date | the error names the first missing date; run the same `generate` locally |
 | Load the grocery data | validation, detection or the database failed | the run row's `detail` names the date and the error; fix, then run the workflow with no dates |
-| Build the dbt marts | a model or a data test failed | the log names the test; the data is loaded and the API still answers, from the landing tables (`served_from: landing`, see below) |
+| Build the dbt marts | a model or a data test failed; or "a grocery load held the grocery run lock for 600 s": the build runs under the ETL's run lock (so no load commits between two marts' watermark reads) and waited 10 minutes for another load that held it | the log names the test; for the lock, find the other load (a manual command or backfill) and run the workflow again once it ends; either way the data is loaded and the API still answers, from the landing tables (`served_from: landing`, see below) |
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
-| Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200, or does not say `data-source="database"` and the new date after three tries | fix the cause and run the workflow with no dates; a page that came back from fixtures is rebuilt within 300 seconds, or at once by the next revalidation |
+| Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200 after its tries, or has no element saying what it was built from; or "portal pages not built from the database ... after 3 re-clear(s)": a page kept rendering from the portal's fixtures (or with another date) through three re-clears (see below) | the summary's Portal revalidation row names the pages and counts the re-clears and retried requests; for fixture pages check the API's latency and logs, then run the workflow with no dates |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
 | Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it | see "The macro refresh" below; nothing else needs fixing |
 
-### No scheduled run appears
+### No run appears
 
-The job is scheduled twice a day, at 11:23 and 15:47 UTC (05:23 and
-09:47 in Chicago in winter), because GitHub starts scheduled workflows
-on a best-effort basis and can start one late or drop it. A second run
-after a successful first one finds no dates to load, refreshes the
-pages and ends in under two minutes. If no run appears at the expected
-time:
+The Cloud Scheduler job dispatches the workflow at 10:07 UTC (04:07 in
+Chicago in winter), and the workflow's own crons fire at 11:23 and 15:47
+UTC as the backup, because GitHub starts scheduled workflows on a
+best-effort basis and can start one late or drop it. A run after a
+successful one finds no dates to load, refreshes the pages and ends in
+under two minutes. If no run appears at the expected time:
 
-1. Check the Actions tab for the later firing, and allow for a delay of
-   up to an hour or so.
+1. Check that GitHub received the 10:07 dispatch ("The daily trigger"
+   above), then the Actions tab for the later cron firings, allowing a
+   delay of an hour or so.
 2. If it is still missing, run the workflow by hand with no dates
    (Actions, daily-pipeline, Run workflow). The data is filled from the
    last loaded date through yesterday, so nothing is lost by waiting.
 3. If no scheduled run has appeared for days, see "Re-enable a paused
    schedule" below.
+
+### A page built from the fixtures during revalidation
+
+When the API is slow while the job warms a page, the portal builds that
+page from its bundled fixtures and caches it for 300 seconds under the
+same data tag as every other page, so reading it again only returns the
+cached fallback. The job therefore does not retry such a page on its
+own: it finishes the pass, waits (30 s, then 60 s, then 120 s, 210 s in
+all, `RECLEAR_WAIT_BUDGET_SECONDS` in `scripts/daily_job.py`), clears
+the portal's cache again (a re-clear, which also wakes the API through
+the route's `/freshness` check) and warms every page again, because a
+clear drops all of them. A page showing another date is treated the
+same way. Each re-clear is a line in the step's log naming the pages,
+and the summary's Portal revalidation row gives the counts, so a run
+that needed one re-clear is green but visible. If the pages are still
+wrong after the third re-clear, the step fails.
 
 A run that finds another load holding the ETL's run lock (a manual
 command on a laptop, for example) is not a failure: the load step warns
@@ -286,6 +421,7 @@ the workflow once with no dates to prove it.
 - `REVALIDATE_SECRET`: generate a new value, set it in Vercel and
   redeploy the portal, then set it in GitHub. Until both match, the
   revalidation step fails.
+- The dispatch token: see "Rotate the token" under "The daily trigger".
 
 ## When the portal shows fixtures
 
@@ -298,7 +434,8 @@ static data pages re-render every hour from cached API results. The
 portal never serves the previous cached copy after the cache is cleared,
 which is why the revalidate route refuses while the API is down, serving
 fixtures or mid-run, and why the job requests and checks each page right
-after a revalidation. To recover, fix the API, then run the workflow
+after a revalidation, and clears the cache again when a page came back
+from the fixtures. To recover, fix the API, then run the workflow
 with no dates: it clears the cache and rebuilds every listed page.
 
 ## The simulator's calendar
@@ -317,6 +454,10 @@ that happens. The signs are that the Actions tab shows daily-pipeline
 as disabled and no new runs, the API's `/freshness` shows `stale: true`
 once the data is more than two days old, and the portal's freshness
 line says the data is stale.
+
+A disabled workflow cannot be dispatched either, so the Cloud Scheduler
+job's attempts fail too (its last attempt shows a code; the log shows
+GitHub's 422).
 
 To keep it running, push a commit or merge a pull request at least
 once every 60 days. To turn it back on: Actions, daily-pipeline, Enable
