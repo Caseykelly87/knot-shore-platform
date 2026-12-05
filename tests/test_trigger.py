@@ -195,3 +195,18 @@ def test_status_reports_the_trigger_the_run_row_recorded(
     assert daily_job.cmd_status(argparse.Namespace()) == 0
     assert "run_trigger=cloud-scheduler\n" in out.read_text(encoding="utf-8")
     assert '"trigger": "cloud-scheduler"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("name", "accepted"), [
+    ("a" * 32, True), ("a" * 33, False), ("compose_rehearsal", True), ("9am", True),
+    ("Cloud", False), ("", False),
+])
+def test_a_trigger_name_follows_the_etls_rule(name: str, accepted: bool) -> None:
+    """The ETL's check on ops.pipeline_runs.trigger is ^[a-z0-9_-]{1,32}$; a
+    name the job accepts must not be refused by the load afterwards."""
+    argv = ["load", "--output", "/tmp/x", "--through", "2026-01-03", "--trigger", name]
+    if accepted:
+        assert daily_job.build_parser().parse_args(argv).trigger == name
+    else:
+        with pytest.raises(SystemExit):
+            daily_job.build_parser().parse_args(argv)
