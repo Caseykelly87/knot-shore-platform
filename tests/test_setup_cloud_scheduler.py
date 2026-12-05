@@ -135,10 +135,14 @@ printf '%s' "${STUB_HTTP_STATUS:-200}"
 
 SLEEP = '#!/bin/sh\necho "$*" >> "$STUB_LOG/sleep"\n'
 
+# The bash on PATH, by full path. On Windows a bare "bash" given to
+# subprocess resolves to System32's WSL launcher before PATH is searched.
+BASH = shutil.which("bash")
+
 
 @pytest.fixture
 def stubs(tmp_path: Path) -> dict[str, str]:
-    if shutil.which("bash") is None:
+    if BASH is None:
         pytest.skip("bash is not available")
     bin_dir = tmp_path / "bin"
     log = tmp_path / "log"
@@ -157,7 +161,7 @@ def stubs(tmp_path: Path) -> dict[str, str]:
 
 def run(env: dict[str, str], *args: str, token: str = TOKEN,
         **extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["bash", str(SCRIPT), *args], input=token + "\n", text=True,
+    return subprocess.run([str(BASH), str(SCRIPT), *args], input=token + "\n", text=True,
                           capture_output=True, env={**env, **extra}, check=False)
 
 
@@ -286,7 +290,7 @@ def test_gcloud_never_writes_a_log_file_nor_debug_output(stubs: dict[str, str]) 
 
 
 def test_a_shell_trace_does_not_print_the_token(stubs: dict[str, str]) -> None:
-    done = subprocess.run(["bash", "-x", str(SCRIPT)], input=TOKEN + "\n", text=True,
+    done = subprocess.run([str(BASH), "-x", str(SCRIPT)], input=TOKEN + "\n", text=True,
                           capture_output=True, env=stubs, check=False)
     assert done.returncode == 0, done.stderr
     assert TOKEN not in done.stdout + done.stderr
