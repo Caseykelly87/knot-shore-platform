@@ -342,8 +342,8 @@ def test_run_now_waits_for_the_attempt_before_judging_it(stubs: dict[str, str]) 
                STUB_ATTEMPT_TIMES="- - - 2026-12-05T21:58:44Z")
     assert done.returncode == 0, done.stderr
     assert "Last attempt: 2026-12-05T21:58:44Z, accepted" in done.stdout
-    assert "-1" not in done.stdout + done.stderr
-    assert sleeps(stubs) == [5, 5]
+    assert "code -1" not in done.stdout + done.stderr
+    assert sleeps(stubs) == [5, 5, 5]
 
 
 def test_an_earlier_attempt_is_not_taken_for_the_new_one(stubs: dict[str, str]) -> None:

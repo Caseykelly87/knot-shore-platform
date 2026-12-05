@@ -29,8 +29,9 @@
 # main's workflow first and stops if the input is missing.
 #
 # --run-now  after the job is set up, run it once (one real dispatch, so
-#            one real pipeline run) to check the whole path; exits 1 if
-#            the attempt failed.
+#            one real pipeline run) to check the whole path. It waits up
+#            to 90 s for Cloud Scheduler's attempt; exits 1 if the
+#            attempt failed, 3 if no attempt was recorded in that time.
 
 # A shell trace (bash -x) would print the token as commands expand it.
 set +x
@@ -241,14 +242,38 @@ echo "Job: $(show 'value(state)') (ENABLED runs on schedule, PAUSED does not)"
 echo "Schedule: $(show 'value(schedule)') $(show 'value(timeZone)')"
 echo "Next run: $(show 'value(scheduleTime)')"
 
+# --run-now: jobs run only asks Cloud Scheduler to make an attempt soon,
+# and until it has, the job's status is not about this run (the owner
+# saw -1 after 15 s, with the dispatch accepted moments later). So the
+# script waits for a lastAttemptTime other than the one before the run,
+# reading it every RUN_NOW_POLL_SECONDS for at most RUN_NOW_WAIT_SECONDS,
+# and only then reads the attempt's result code.
+RUN_NOW_WAIT_SECONDS=90
+RUN_NOW_POLL_SECONDS=5
 if [ "$RUN_NOW" = true ]; then
+  before=$(show 'value(lastAttemptTime)')
   echo "Running the job once now"
   gcloud scheduler jobs run "$JOB" --location "$LOCATION" --project "$PROJECT"
-  sleep 15
+  attempt=
+  waited=0
+  while [ "$waited" -lt "$RUN_NOW_WAIT_SECONDS" ]; do
+    sleep "$RUN_NOW_POLL_SECONDS"
+    waited=$((waited + RUN_NOW_POLL_SECONDS))
+    now=$(show 'value(lastAttemptTime)')
+    if [ -n "$now" ] && [ "$now" != "$before" ]; then
+      attempt=$now
+      break
+    fi
+  done
+  if [ -z "$attempt" ]; then
+    echo "setup_cloud_scheduler: no attempt recorded within $RUN_NOW_WAIT_SECONDS s of jobs run, so the result is not known yet. The job is set up. Check again in a minute (docs/runbook.md, Check that GitHub received a dispatch)." >&2
+    exit 3
+  fi
   code=$(show 'value(status.code)')
-  echo "Last attempt: $(show 'value(lastAttemptTime)'), result code ${code:-none} (none or 0 means GitHub accepted it)"
   case ${code:-0} in
-    0) echo "Check https://github.com/$REPO/actions/workflows/$WORKFLOW for a run with event workflow_dispatch; its summary says Trigger cloud-scheduler." ;;
-    *) fail "the attempt failed (code $code); the HTTP status is in the job's log (docs/runbook.md, Check that GitHub received a dispatch)" ;;
+    0)
+      echo "Last attempt: $attempt, accepted by GitHub (no error code)"
+      echo "Check https://github.com/$REPO/actions/workflows/$WORKFLOW for a run with event workflow_dispatch; its summary says Trigger cloud-scheduler." ;;
+    *) fail "the attempt failed (code $code) at $attempt; the HTTP status is in the job's log (docs/runbook.md, Check that GitHub received a dispatch)" ;;
   esac
 fi
