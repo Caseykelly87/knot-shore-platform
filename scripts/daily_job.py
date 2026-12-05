@@ -19,8 +19,11 @@ Commands::
     migrate                                      alembic upgrade head
     plan [--through D | --start D --end D]       which dates to load (JSON)
     generate --start D --end D --output DIR      run the sim into a fresh folder
-    load --output DIR --through D [--with-macro]           run-daily (gap-fill)
-    replace --output DIR --start D --end D [--with-macro]  backfill (re-load a range)
+    trigger --event NAME [--requested NAME]      name what started this run
+    load --output DIR --through D [--with-macro] [--trigger NAME]
+                                                 run-daily (gap-fill)
+    replace --output DIR --start D --end D [--with-macro] [--trigger NAME]
+                                                 backfill (re-load a range)
     status                                       data through, last run, row counts (JSON)
     counts                                       row counts as one line
     clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
@@ -31,12 +34,16 @@ Commands::
                                                  check the API and every page in PAGES_TO_WARM
     macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
                                                  refresh failures in a row
-    mark-failed --run-ids IDS --reason TEXT      leave this job's runs failed
+    mark-failed --run-ids IDS --reason TEXT [--trigger NAME]
+                                                 leave this job's runs failed
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
 run lock (nothing was loaded; not a failure of this run).
 
-``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
+``load``, ``replace`` and ``mark-failed`` take the run's trigger from
+``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
+
+``trigger``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
 ``macro-check`` and ``mark-failed`` also write their results as
 ``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
 prints the database URL, any part of it or the revalidation secret;
@@ -130,11 +137,12 @@ def _query(sql: str, params: dict[str, object] | None = None, *, write: bool = F
         engine.dispose()
 
 
-def _etl(*args: str) -> subprocess.CompletedProcess[str]:
-    """Run ``python -m <args>`` in the ETL checkout with this interpreter."""
+def _etl(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``python -m <args>`` in the ETL checkout with this interpreter
+    (and ``env`` in place of this process's environment, when given)."""
     return subprocess.run(
         [sys.executable, "-m", *args], cwd=ETL_DIR, check=False, text=True,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.PIPE, env=env,
     )
 
 
@@ -322,20 +330,79 @@ def _macro(args: argparse.Namespace) -> list[str]:
     return ["--with-macro"] if args.with_macro else []
 
 
+# What started a run, recorded in the job summary and, through the ETL,
+# in ops.pipeline_runs.trigger: GitHub's own schedule, or a dispatch of
+# the workflow, either from Cloud Scheduler (which sends cloud-scheduler
+# as the dispatch's trigger input) or by hand (manual, the default).
+TRIGGER_ENV = "KS_RUN_TRIGGER"
+SCHEDULE_TRIGGER = "github-schedule"
+DISPATCH_TRIGGERS = ("manual", "cloud-scheduler")
+TRIGGER_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+
+
+def run_trigger(event: str, requested: str) -> str:
+    """The trigger name for a workflow run, from ``github.event_name`` and
+    the dispatch's ``trigger`` input."""
+    requested = requested.strip()
+    if event == "schedule":
+        return SCHEDULE_TRIGGER
+    if event == "workflow_dispatch":
+        name = requested or "manual"
+        if name in DISPATCH_TRIGGERS:
+            return name
+    raise JobError(f"cannot name the trigger of a {event or 'unknown'} event with input "
+                   f"{requested!r}: a dispatch's trigger input is one of "
+                   f"{', '.join(DISPATCH_TRIGGERS)}")
+
+
+def _trigger_name(value: str) -> str:
+    if not TRIGGER_NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError(
+            f"expected a lower-case name such as cloud-scheduler, got {value!r}")
+    return value
+
+
+def cmd_trigger(args: argparse.Namespace) -> int:
+    trigger = run_trigger(args.event, args.requested)
+    print(f"trigger: {trigger}")
+    _github_output({"trigger": trigger})
+    return 0
+
+
+def _etl_accepts(command: str, option: str) -> bool:
+    """Whether the ETL's grocery CLI ``command`` lists ``option`` in its help."""
+    result = _etl("src.grocery_cli", command, "--help")
+    return result.returncode == 0 and option in (result.stdout or "")
+
+
+def _load_with_trigger(command: str, args: argparse.Namespace, *cli: str) -> int:
+    """Run an ETL load. With a trigger (``--trigger`` or KS_RUN_TRIGGER),
+    the ETL gets it in KS_RUN_TRIGGER, and as ``--trigger`` too when the
+    pinned ETL's command accepts that option."""
+    trigger = args.trigger or os.environ.get(TRIGGER_ENV) or None
+    env = None
+    extra: list[str] = []
+    if trigger:
+        env = {**os.environ, TRIGGER_ENV: trigger}
+        if _etl_accepts(command, "--trigger"):
+            extra = ["--trigger", trigger]
+        print(f"{command}: trigger {trigger}", flush=True)
+    result = _etl("src.grocery_cli", command, *cli, *_macro(args), *extra, env=env)
+    return _load_command(command, result)
+
+
 def cmd_load(args: argparse.Namespace) -> int:
-    result = _etl(
-        "src.grocery_cli", "run-daily", "--sim-output-root", str(args.output),
-        "--through", args.through.isoformat(), *_macro(args),
+    return _load_with_trigger(
+        "run-daily", args, "--sim-output-root", str(args.output),
+        "--through", args.through.isoformat(),
     )
-    return _load_command("run-daily", result)
 
 
 def cmd_replace(args: argparse.Namespace) -> int:
-    result = _etl(
-        "src.grocery_cli", "backfill", "--sim-output-root", str(args.output),
-        "--start", args.start.isoformat(), "--end", args.end.isoformat(), *_macro(args),
+    return _load_with_trigger(
+        "backfill", args, "--sim-output-root", str(args.output),
+        "--start", args.start.isoformat(), "--end", args.end.isoformat(),
     )
-    return _load_command("backfill", result)
 
 
 COUNTS_SQL = (
@@ -345,11 +412,20 @@ COUNTS_SQL = (
 )
 
 
+def _has_trigger_column() -> bool:
+    """Whether ops.pipeline_runs has the ETL's trigger column yet."""
+    return bool(_query(
+        "SELECT 1 AS present FROM information_schema.columns WHERE table_schema = 'ops' "
+        "AND table_name = 'pipeline_runs' AND column_name = 'trigger'"
+    ))
+
+
 def cmd_status(_: argparse.Namespace) -> int:
     through = _query("SELECT max(date) AS d FROM grocery.store_daily_metrics")[0]["d"]
+    trigger_column = ', "trigger"' if _has_trigger_column() else ""
     runs = _query(
         "SELECT run_id, status, macro_status, business_date_from, business_date_to, "
-        "rows_store, rows_department, rows_flags, started_at, finished_at "
+        f"rows_store, rows_department, rows_flags, started_at, finished_at{trigger_column} "
         "FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1"
     )
     counts = dict(_query(COUNTS_SQL)[0])
@@ -370,6 +446,7 @@ def cmd_status(_: argparse.Namespace) -> int:
         "rows_store": last["rows_store"] if last else None,
         "rows_department": last["rows_department"] if last else None,
         "rows_flags": last["rows_flags"] if last else None,
+        "run_trigger": last.get("trigger") if last else None,
     })
     return 0
 
@@ -800,11 +877,15 @@ def cmd_mark_failed(args: argparse.Namespace) -> int:
         print(f"mark-failed: run(s) {', '.join(map(str, ids))} are failed"
               f"{' (changed ' + ', '.join(map(str, changed)) + ')' if changed else ''}")
     else:
-        rows = _query(
-            "INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail) "
-            "VALUES (now(), now(), 'failed', left(:reason, 500)) RETURNING run_id",
-            {"reason": args.reason}, write=True,
-        )
+        trigger = args.trigger or os.environ.get(TRIGGER_ENV) or None
+        if trigger and _has_trigger_column():
+            sql = ('INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail, '
+                   '"trigger") VALUES (now(), now(), \'failed\', left(:reason, 500), '
+                   ':trigger) RETURNING run_id')
+        else:
+            sql = ("INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail) "
+                   "VALUES (now(), now(), 'failed', left(:reason, 500)) RETURNING run_id")
+        rows = _query(sql, {"reason": args.reason, "trigger": trigger}, write=True)
         ids = [r["run_id"] for r in rows]
         print(f"mark-failed: no run was started; run {ids[0]} records the failure")
     _github_output({"failed_run_ids": ",".join(map(str, ids))})
@@ -830,6 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--through", type=_iso, required=True)
     for p in (load, rep):
         p.add_argument("--with-macro", action="store_true")
+        p.add_argument("--trigger", type=_trigger_name)
     sub.add_parser("status")
     sub.add_parser("counts")
     clean = sub.add_parser("clean-day-flags")
@@ -850,6 +932,10 @@ def build_parser() -> argparse.ArgumentParser:
     mark = sub.add_parser("mark-failed")
     mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)
+    mark.add_argument("--trigger", type=_trigger_name)
+    trig = sub.add_parser("trigger")
+    trig.add_argument("--event", required=True)
+    trig.add_argument("--requested", default="")
     return parser
 
 
@@ -858,6 +944,7 @@ COMMANDS = {
     "replace": cmd_replace, "status": cmd_status, "counts": cmd_counts,
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
+    "trigger": cmd_trigger,
 }
 
 
