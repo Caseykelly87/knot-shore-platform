@@ -35,6 +35,9 @@ class FakeLock:
     def unlock(self) -> None:
         self.events.append("unlocked")
 
+    def close(self) -> None:
+        self.events.append("closed")
+
 
 @pytest.fixture
 def events(monkeypatch: pytest.MonkeyPatch, sleeps: list[float]) -> list[str]:
@@ -65,7 +68,7 @@ def test_the_build_runs_while_the_run_lock_is_held(
 ) -> None:
     use(monkeypatch, FakeLock(events))
     assert build() == 0
-    assert events == ["locked", "dbt build with /venv-dbt/bin/python", "unlocked"]
+    assert events == ["locked", "dbt build with /venv-dbt/bin/python", "unlocked", "closed"]
     assert sleeps == []
 
 
@@ -85,6 +88,7 @@ def test_a_lock_held_past_the_wait_fails_without_building(
     use(monkeypatch, FakeLock(events, busy=10_000))
     assert build() == daily_job.EXIT_FAILED
     assert not any(e.startswith("dbt") for e in events)
+    assert events[-1] == "closed" and "unlocked" not in events
     assert sum(sleeps) == daily_job.BUILD_LOCK_WAIT_SECONDS
     assert "held the grocery run lock" in capsys.readouterr().err
 
@@ -95,7 +99,7 @@ def test_a_failed_build_still_releases_the_lock(
 ) -> None:
     use(monkeypatch, FakeLock(events), dbt_exit=1)
     assert build() == daily_job.EXIT_FAILED
-    assert events[-1] == "unlocked"
+    assert events[-2:] == ["unlocked", "closed"]
     assert "dbt build exited 1" in capsys.readouterr().err
 
 
@@ -105,3 +109,12 @@ def test_the_key_is_the_etl_loaders_own(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setitem(sys.modules, "src.grocery_load", module)
     monkeypatch.setattr(daily_job, "ETL_DIR", Path("/nowhere"))
     assert daily_job._run_lock_key() == 1234
+
+
+def test_a_dbt_interpreter_that_does_not_exist_is_a_job_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "warehouse").mkdir()
+    monkeypatch.setattr(daily_job, "ETL_DIR", tmp_path)
+    with pytest.raises(daily_job.JobError, match="could not start /no/such/python"):
+        daily_job._dbt_build("/no/such/python")

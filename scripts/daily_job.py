@@ -24,6 +24,7 @@ Commands::
                                                  run-daily (gap-fill)
     replace --output DIR --start D --end D [--with-macro] [--trigger NAME]
                                                  backfill (re-load a range)
+    build-marts --dbt-python PY                  dbt build (incremental) under the ETL's run lock
     status                                       data through, last run, row counts (JSON)
     counts                                       row counts as one line
     clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
@@ -403,6 +404,105 @@ def cmd_replace(args: argparse.Namespace) -> int:
         "backfill", args, "--sim-output-root", str(args.output),
         "--start", args.start.isoformat(), "--end", args.end.isoformat(),
     )
+
+
+# The incremental marts each pick the dates to rebuild from their own
+# max(load_id), read at different moments, so a load that commits during a
+# build can move a mart's watermark past a date it never selected. Every
+# ETL load holds the session-level run lock (src.grocery_load.RUN_LOCK_KEY)
+# for its whole run, so the build holds it too: a load started meanwhile
+# stops as busy, and the build waits for a load that is still running, up
+# to BUILD_LOCK_WAIT_SECONDS.
+BUILD_LOCK_WAIT_SECONDS = 600
+BUILD_LOCK_POLL_SECONDS = 10
+
+
+def _run_lock_key() -> int:
+    """The ETL's run lock key, from the pinned ETL itself."""
+    sys.path.insert(0, str(ETL_DIR))
+    from src.grocery_load import RUN_LOCK_KEY  # noqa: PLC0415
+
+    return int(RUN_LOCK_KEY)
+
+
+class _RunLock:
+    """A database session that can take and release the run lock. Database
+    errors are reported by exception type only."""
+
+    def __init__(self, key: int) -> None:
+        self.key = key
+        self.engine = _engine()
+        self.conn: Any = None
+
+    def _scalar(self, sql: str) -> Any:
+        from sqlalchemy import text  # noqa: PLC0415
+        from sqlalchemy.exc import SQLAlchemyError  # noqa: PLC0415
+
+        try:
+            if self.conn is None:
+                self.conn = self.engine.connect()
+            value = self.conn.execute(text(sql), {"key": self.key}).scalar_one()
+            self.conn.commit()
+            return value
+        except SQLAlchemyError as exc:
+            raise JobError(f"run lock query failed ({type(exc).__name__})") from None
+
+    def try_lock(self) -> bool:
+        return bool(self._scalar("SELECT pg_try_advisory_lock(:key)"))
+
+    def unlock(self) -> None:
+        self._scalar("SELECT pg_advisory_unlock(:key)")
+
+    def close(self) -> None:
+        """Ends the session, which also releases a lock it still holds."""
+        if self.conn is not None:
+            self.conn.close()
+        self.engine.dispose()
+
+
+def _run_lock_session(key: int) -> Any:
+    return _RunLock(key)
+
+
+def _dbt_build(dbt_python: str) -> int:
+    """``run_dbt.py build`` in the ETL's warehouse folder; dbt's output
+    goes straight to this process's output."""
+    try:
+        return subprocess.run(
+            [dbt_python, "run_dbt.py", "build"], cwd=ETL_DIR / "warehouse", check=False,
+        ).returncode
+    except OSError as exc:
+        raise JobError(f"could not start {dbt_python} ({type(exc).__name__})") from None
+
+
+def cmd_build_marts(args: argparse.Namespace) -> int:
+    """Build the dbt marts incrementally while holding the run lock."""
+    lock = _run_lock_session(_run_lock_key())
+    waited = 0.0
+    locked = False
+    try:
+        while not lock.try_lock():
+            if waited >= BUILD_LOCK_WAIT_SECONDS:
+                raise JobError(f"a grocery load held the grocery run lock for "
+                               f"{waited:g} s; the marts were not built")
+            print(f"build-marts: a grocery load holds the run lock, trying again in "
+                  f"{BUILD_LOCK_POLL_SECONDS} s", flush=True)
+            time.sleep(BUILD_LOCK_POLL_SECONDS)
+            waited += BUILD_LOCK_POLL_SECONDS
+        locked = True
+        print("build-marts: holding the grocery run lock; no load can start until the "
+              "build ends", flush=True)
+        code = _dbt_build(args.dbt_python)
+        if code != 0:
+            raise JobError(f"dbt build exited {code}")
+        return 0
+    finally:
+        try:
+            if locked:
+                lock.unlock()
+                print("build-marts: released the grocery run lock", flush=True)
+        finally:
+            lock.close()
 
 
 COUNTS_SQL = (
@@ -912,6 +1012,8 @@ def build_parser() -> argparse.ArgumentParser:
     for p in (load, rep):
         p.add_argument("--with-macro", action="store_true")
         p.add_argument("--trigger", type=_trigger_name)
+    marts = sub.add_parser("build-marts")
+    marts.add_argument("--dbt-python", required=True)
     sub.add_parser("status")
     sub.add_parser("counts")
     clean = sub.add_parser("clean-day-flags")
@@ -944,7 +1046,7 @@ COMMANDS = {
     "replace": cmd_replace, "status": cmd_status, "counts": cmd_counts,
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
-    "trigger": cmd_trigger,
+    "trigger": cmd_trigger, "build-marts": cmd_build_marts,
 }
 
 
