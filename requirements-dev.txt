@@ -2,3 +2,6 @@
 pytest==9.2.0
 ruff==0.17.6
 mypy==2.4.1
+# daily_job.py reads the America/Chicago zone at import; Windows has no system
+# time-zone database. Same pin as the ETL, whose interpreter runs the job.
+tzdata==2026.6
