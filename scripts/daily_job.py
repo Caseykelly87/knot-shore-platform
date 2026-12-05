@@ -19,8 +19,12 @@ Commands::
     migrate                                      alembic upgrade head
     plan [--through D | --start D --end D]       which dates to load (JSON)
     generate --start D --end D --output DIR      run the sim into a fresh folder
-    load --output DIR --through D [--with-macro]           run-daily (gap-fill)
-    replace --output DIR --start D --end D [--with-macro]  backfill (re-load a range)
+    trigger --event NAME [--requested NAME]      name what started this run
+    load --output DIR --through D [--with-macro] [--trigger NAME]
+                                                 run-daily (gap-fill)
+    replace --output DIR --start D --end D [--with-macro] [--trigger NAME]
+                                                 backfill (re-load a range)
+    build-marts --dbt-python PY                  dbt build (incremental) under the ETL's run lock
     status                                       data through, last run, row counts (JSON)
     counts                                       row counts as one line
     clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
@@ -31,12 +35,16 @@ Commands::
                                                  check the API and every page in PAGES_TO_WARM
     macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
                                                  refresh failures in a row
-    mark-failed --run-ids IDS --reason TEXT      leave this job's runs failed
+    mark-failed --run-ids IDS --reason TEXT [--trigger NAME]
+                                                 leave this job's runs failed
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
 run lock (nothing was loaded; not a failure of this run).
 
-``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
+``load``, ``replace`` and ``mark-failed`` take the run's trigger from
+``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
+
+``trigger``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
 ``macro-check`` and ``mark-failed`` also write their results as
 ``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
 prints the database URL, any part of it or the revalidation secret;
@@ -130,11 +138,12 @@ def _query(sql: str, params: dict[str, object] | None = None, *, write: bool = F
         engine.dispose()
 
 
-def _etl(*args: str) -> subprocess.CompletedProcess[str]:
-    """Run ``python -m <args>`` in the ETL checkout with this interpreter."""
+def _etl(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``python -m <args>`` in the ETL checkout with this interpreter
+    (and ``env`` in place of this process's environment, when given)."""
     return subprocess.run(
         [sys.executable, "-m", *args], cwd=ETL_DIR, check=False, text=True,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.PIPE, env=env,
     )
 
 
@@ -322,20 +331,194 @@ def _macro(args: argparse.Namespace) -> list[str]:
     return ["--with-macro"] if args.with_macro else []
 
 
+# What started a run, recorded in the job summary and, through the ETL,
+# in ops.pipeline_runs.trigger: GitHub's own schedule, or a dispatch of
+# the workflow, either from Cloud Scheduler (which sends cloud-scheduler
+# as the dispatch's trigger input) or by hand (manual, the default).
+TRIGGER_ENV = "KS_RUN_TRIGGER"
+SCHEDULE_TRIGGER = "github-schedule"
+DISPATCH_TRIGGERS = ("manual", "cloud-scheduler")
+# The ETL's rule for ops.pipeline_runs.trigger (its migration 0004 and its
+# CLI's --trigger), so a name the job accepts is never refused by the load.
+TRIGGER_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+
+
+def run_trigger(event: str, requested: str) -> str:
+    """The trigger name for a workflow run, from ``github.event_name`` and
+    the dispatch's ``trigger`` input."""
+    requested = requested.strip()
+    if event == "schedule":
+        return SCHEDULE_TRIGGER
+    if event == "workflow_dispatch":
+        name = requested or "manual"
+        if name in DISPATCH_TRIGGERS:
+            return name
+    raise JobError(f"cannot name the trigger of a {event or 'unknown'} event with input "
+                   f"{requested!r}: a dispatch's trigger input is one of "
+                   f"{', '.join(DISPATCH_TRIGGERS)}")
+
+
+def _trigger_name(value: str) -> str:
+    if not TRIGGER_NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError(
+            f"expected a lower-case name such as cloud-scheduler, got {value!r}")
+    return value
+
+
+def _given_trigger(args: argparse.Namespace) -> str | None:
+    """The run's trigger: ``--trigger`` (already checked by the parser),
+    else KS_RUN_TRIGGER stripped, held to the same rule; empty means none."""
+    if args.trigger:
+        return str(args.trigger)
+    value = os.environ.get(TRIGGER_ENV, "").strip()
+    if not value:
+        return None
+    if not TRIGGER_NAME.fullmatch(value):
+        raise JobError(f"{TRIGGER_ENV}={value!r} is not a trigger name: 1 to 32 lower-case "
+                       "letters, digits, hyphens or underscores")
+    return value
+
+
+def cmd_trigger(args: argparse.Namespace) -> int:
+    trigger = run_trigger(args.event, args.requested)
+    print(f"trigger: {trigger}")
+    _github_output({"trigger": trigger})
+    return 0
+
+
+def _etl_accepts(command: str, option: str) -> bool:
+    """Whether the ETL's grocery CLI ``command`` lists ``option`` in its help."""
+    result = _etl("src.grocery_cli", command, "--help")
+    return result.returncode == 0 and option in (result.stdout or "")
+
+
+def _load_with_trigger(command: str, args: argparse.Namespace, *cli: str) -> int:
+    """Run an ETL load. With a trigger (``--trigger`` or KS_RUN_TRIGGER),
+    the ETL gets it in KS_RUN_TRIGGER, and as ``--trigger`` too when the
+    pinned ETL's command accepts that option."""
+    trigger = _given_trigger(args)
+    env = None
+    extra: list[str] = []
+    if trigger:
+        env = {**os.environ, TRIGGER_ENV: trigger}
+        if _etl_accepts(command, "--trigger"):
+            extra = ["--trigger", trigger]
+        print(f"{command}: trigger {trigger}", flush=True)
+    result = _etl("src.grocery_cli", command, *cli, *_macro(args), *extra, env=env)
+    return _load_command(command, result)
+
+
 def cmd_load(args: argparse.Namespace) -> int:
-    result = _etl(
-        "src.grocery_cli", "run-daily", "--sim-output-root", str(args.output),
-        "--through", args.through.isoformat(), *_macro(args),
+    return _load_with_trigger(
+        "run-daily", args, "--sim-output-root", str(args.output),
+        "--through", args.through.isoformat(),
     )
-    return _load_command("run-daily", result)
 
 
 def cmd_replace(args: argparse.Namespace) -> int:
-    result = _etl(
-        "src.grocery_cli", "backfill", "--sim-output-root", str(args.output),
-        "--start", args.start.isoformat(), "--end", args.end.isoformat(), *_macro(args),
+    return _load_with_trigger(
+        "backfill", args, "--sim-output-root", str(args.output),
+        "--start", args.start.isoformat(), "--end", args.end.isoformat(),
     )
-    return _load_command("backfill", result)
+
+
+# The incremental marts each pick the dates to rebuild from their own
+# max(load_id), read at different moments, so a load that commits during a
+# build can move a mart's watermark past a date it never selected. Every
+# ETL load holds the session-level run lock (src.grocery_load.RUN_LOCK_KEY)
+# for its whole run, so the build holds it too: a load started meanwhile
+# stops as busy, and the build waits for a load that is still running, up
+# to BUILD_LOCK_WAIT_SECONDS.
+BUILD_LOCK_WAIT_SECONDS = 600
+BUILD_LOCK_POLL_SECONDS = 10
+
+
+def _run_lock_key() -> int:
+    """The ETL's run lock key, from the pinned ETL itself."""
+    sys.path.insert(0, str(ETL_DIR))
+    from src.grocery_load import RUN_LOCK_KEY  # noqa: PLC0415
+
+    return int(RUN_LOCK_KEY)
+
+
+class _RunLock:
+    """A database session that can take and release the run lock. Database
+    errors are reported by exception type only."""
+
+    def __init__(self, key: int) -> None:
+        self.key = key
+        self.engine = _engine()
+        self.conn: Any = None
+
+    def _scalar(self, sql: str) -> Any:
+        from sqlalchemy import text  # noqa: PLC0415
+        from sqlalchemy.exc import SQLAlchemyError  # noqa: PLC0415
+
+        try:
+            if self.conn is None:
+                self.conn = self.engine.connect()
+            value = self.conn.execute(text(sql), {"key": self.key}).scalar_one()
+            self.conn.commit()
+            return value
+        except SQLAlchemyError as exc:
+            raise JobError(f"run lock query failed ({type(exc).__name__})") from None
+
+    def try_lock(self) -> bool:
+        return bool(self._scalar("SELECT pg_try_advisory_lock(:key)"))
+
+    def unlock(self) -> None:
+        self._scalar("SELECT pg_advisory_unlock(:key)")
+
+    def close(self) -> None:
+        """Ends the session, which also releases a lock it still holds."""
+        if self.conn is not None:
+            self.conn.close()
+        self.engine.dispose()
+
+
+def _run_lock_session(key: int) -> Any:
+    return _RunLock(key)
+
+
+def _dbt_build(dbt_python: str) -> int:
+    """``run_dbt.py build`` in the ETL's warehouse folder; dbt's output
+    goes straight to this process's output."""
+    try:
+        return subprocess.run(
+            [dbt_python, "run_dbt.py", "build"], cwd=ETL_DIR / "warehouse", check=False,
+        ).returncode
+    except OSError as exc:
+        raise JobError(f"could not start {dbt_python} ({type(exc).__name__})") from None
+
+
+def cmd_build_marts(args: argparse.Namespace) -> int:
+    """Build the dbt marts incrementally while holding the run lock."""
+    lock = _run_lock_session(_run_lock_key())
+    waited = 0.0
+    locked = False
+    try:
+        while not lock.try_lock():
+            if waited >= BUILD_LOCK_WAIT_SECONDS:
+                raise JobError(f"a grocery load held the grocery run lock for "
+                               f"{waited:g} s; the marts were not built")
+            print(f"build-marts: a grocery load holds the run lock, trying again in "
+                  f"{BUILD_LOCK_POLL_SECONDS} s", flush=True)
+            time.sleep(BUILD_LOCK_POLL_SECONDS)
+            waited += BUILD_LOCK_POLL_SECONDS
+        locked = True
+        print("build-marts: holding the grocery run lock; no load can start until the "
+              "build ends", flush=True)
+        code = _dbt_build(args.dbt_python)
+        if code != 0:
+            raise JobError(f"dbt build exited {code}")
+        return 0
+    finally:
+        try:
+            if locked:
+                lock.unlock()
+                print("build-marts: released the grocery run lock", flush=True)
+        finally:
+            lock.close()
 
 
 COUNTS_SQL = (
@@ -345,11 +528,20 @@ COUNTS_SQL = (
 )
 
 
+def _has_trigger_column() -> bool:
+    """Whether ops.pipeline_runs has the ETL's trigger column yet."""
+    return bool(_query(
+        "SELECT 1 AS present FROM information_schema.columns WHERE table_schema = 'ops' "
+        "AND table_name = 'pipeline_runs' AND column_name = 'trigger'"
+    ))
+
+
 def cmd_status(_: argparse.Namespace) -> int:
     through = _query("SELECT max(date) AS d FROM grocery.store_daily_metrics")[0]["d"]
+    trigger_column = ', "trigger"' if _has_trigger_column() else ""
     runs = _query(
         "SELECT run_id, status, macro_status, business_date_from, business_date_to, "
-        "rows_store, rows_department, rows_flags, started_at, finished_at "
+        f"rows_store, rows_department, rows_flags, started_at, finished_at{trigger_column} "
         "FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1"
     )
     counts = dict(_query(COUNTS_SQL)[0])
@@ -370,6 +562,7 @@ def cmd_status(_: argparse.Namespace) -> int:
         "rows_store": last["rows_store"] if last else None,
         "rows_department": last["rows_department"] if last else None,
         "rows_flags": last["rows_flags"] if last else None,
+        "run_trigger": last.get("trigger") if last else None,
     })
     return 0
 
@@ -461,18 +654,56 @@ def revalidate_decision(status: int, reason: str) -> tuple[bool, str]:
     return False, f"revalidation answered {status} ({reason})"
 
 
-def cmd_revalidate(args: argparse.Namespace) -> int:
-    """POST /api/revalidate with the secret as a bearer token, then render
-    and check every page in PAGES_TO_WARM. The route only clears the
-    portal's cache; it renders nothing. revalidate_decision says which
-    answers are waited out with the backoff (no answer, 502, 504, 409
-    run_in_progress) and which fail at once (401 and 503: the token or the
-    portal's setting is wrong; 409 upstream_serving_fixtures: the API is
-    not on its database)."""
-    secret = os.environ.get("REVALIDATE_SECRET")
-    if not secret:
-        raise JobError("REVALIDATE_SECRET is not set")
-    url = args.portal_url.rstrip("/") + "/api/revalidate"
+# A page rendered while the API is slow is built from the portal's
+# fixtures, and the portal keeps that render for its FALLBACK_RETRY_SECONDS
+# (300 s, lib/api-mode.ts) under the same data tag as every other page
+# (lib/upstream.ts). Reading the page again only returns the cached
+# render; clearing the tag again drops it, and the next request renders
+# it anew. So when a warmed page is not from the database through the
+# expected date, the job waits for the API, clears the portal again (a
+# re-clear) and warms every page again, because a clear drops all of
+# them. The waits before each re-clear double from
+# RECLEAR_FIRST_WAIT_SECONDS and together never exceed this budget, so a
+# real outage still fails the step within a few minutes.
+RECLEAR_WAIT_BUDGET_SECONDS = 210
+RECLEAR_FIRST_WAIT_SECONDS = 30
+
+
+def reclear_waits(budget: float = RECLEAR_WAIT_BUDGET_SECONDS) -> list[float]:
+    """The waits before each re-clear: doubling, the last one cut to what
+    is left of ``budget``."""
+    waits: list[float] = []
+    wait: float = RECLEAR_FIRST_WAIT_SECONDS
+    while sum(waits) < budget:
+        waits.append(min(wait, budget - sum(waits)))
+        wait *= 2
+    return waits
+
+
+class RevalidationLog:
+    """What the revalidate step had to do, for the job summary: how often
+    it cleared the portal again, how many requests it repeated after a
+    wait, and which pages came back built from something other than the
+    database through the expected date."""
+
+    def __init__(self) -> None:
+        self.reclears = 0
+        self.retries = 0
+        self.fallback_pages: list[str] = []
+
+    def write(self) -> None:
+        _github_output({
+            "revalidate_reclears": self.reclears,
+            "revalidate_retries": self.retries,
+            "revalidate_fallback_pages": " ".join(self.fallback_pages),
+        })
+
+
+def _clear_portal(portal_url: str, secret: str, expected: date | None,
+                  log: RevalidationLog) -> str:
+    """POST /api/revalidate until it answers 200 or revalidate_decision
+    says to stop; returns the data_through the portal read from the API."""
+    url = portal_url.rstrip("/") + "/api/revalidate"
     delays = _delays()
     for attempt in range(len(delays) + 1):
         status, _, body = _http("POST", url, {"Authorization": f"Bearer {secret}"})
@@ -484,19 +715,64 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
             through = payload.get("data_through")
             print(f"revalidate: the portal cleared its cached pages (data through {through})")
             _github_output({"portal_data_through": through})
-            if args.through is not None and through != args.through.isoformat():
+            if expected is not None and through != expected.isoformat():
                 raise JobError(f"the portal read data through {through} from the API, "
-                               f"expected {args.through}")
+                               f"expected {expected}")
             if not through:
                 raise JobError("the portal's answer has no data_through")
-            check_pages(args.portal_url, through)
-            return 0
+            return str(through)
         retry, message = revalidate_decision(status, _reason(body))
         if not retry or attempt == len(delays):
             raise JobError(message)
         print(f"revalidate: {message}, trying again in {delays[attempt]:g} s", flush=True)
+        log.retries += 1
         time.sleep(delays[attempt])
     raise JobError("revalidation did not succeed")
+
+
+def cmd_revalidate(args: argparse.Namespace) -> int:
+    """POST /api/revalidate with the secret as a bearer token, then render
+    and check every page in PAGES_TO_WARM. The route only clears the
+    portal's cache; it renders nothing. revalidate_decision says which
+    answers are waited out with the backoff (no answer, 502, 504, 409
+    run_in_progress) and which fail at once (401 and 503: the token or the
+    portal's setting is wrong; 409 upstream_serving_fixtures: the API is
+    not on its database). A page that renders from the portal's fixtures
+    or with another date is cached that way, so it leads to a re-clear and
+    a second pass over every page (RECLEAR_WAIT_BUDGET_SECONDS)."""
+    secret = os.environ.get("REVALIDATE_SECRET")
+    if not secret:
+        raise JobError("REVALIDATE_SECRET is not set")
+    log = RevalidationLog()
+    try:
+        through = _clear_portal(args.portal_url, secret, args.through, log)
+        waits = reclear_waits()
+        while True:
+            wrong = warm_pages(args.portal_url, through, log)
+            if not wrong:
+                break
+            for page in wrong:
+                path = page.split(" ", 1)[0]
+                if path not in log.fallback_pages:
+                    log.fallback_pages.append(path)
+            if log.reclears == len(waits):
+                raise JobError(
+                    f"portal pages not built from the database through {through} after "
+                    f"{log.reclears} re-clear(s): " + "; ".join(wrong))
+            wait = waits[log.reclears]
+            log.reclears += 1
+            print(f"revalidate: {len(wrong)} page(s) cached a render that is not from the "
+                  f"database through {through}: {'; '.join(wrong)}. Re-clear {log.reclears} "
+                  f"of at most {len(waits)} in {wait:g} s, then every page is warmed again",
+                  flush=True)
+            time.sleep(wait)
+            through = _clear_portal(args.portal_url, secret, args.through, log)
+        if log.reclears:
+            print(f"revalidate: every page is from the database through {through} after "
+                  f"{log.reclears} re-clear(s)")
+        return 0
+    finally:
+        log.write()
 
 
 # The element that states what a page was built from: the data-freshness
@@ -546,6 +822,55 @@ def _page_freshness(portal_url: str, path: str) -> tuple[int, dict[str, str]]:
     return status, attrs
 
 
+def _describe(status: int, attrs: dict[str, str]) -> str:
+    if status != 200:
+        return f"status {status or 'no answer'}"
+    if attrs:
+        return (f"data-source={attrs.get('data-source')!r} "
+                f"data-through={attrs.get('data-through')!r}")
+    return "no element with data-source"
+
+
+def warm_pages(portal_url: str, through: str, log: RevalidationLog) -> list[str]:
+    """Render every page in PAGES_TO_WARM once, right after a clear, and
+    return the pages that answered 200 but were not built from the
+    database through ``through`` (each as "path (what it showed)"): the
+    portal now caches that render, so trying the page again cannot help;
+    the caller clears again. No answer, 502 or 504 is waited out with the
+    job's backoff, and any other status gets PAGE_ATTEMPTS tries; a page
+    that still answers an error, or has no element saying what it was
+    built from, fails the step."""
+    delays = _delays()
+    wrong: list[str] = []
+    broken: list[str] = []
+    for path in PAGES_TO_WARM:
+        tries = 0
+        for attempt in range(len(delays) + 1):
+            status, attrs = _page_freshness(portal_url, path)
+            if status == 200:
+                break
+            if status not in TRANSIENT_STATUSES:
+                tries += 1
+            if attempt == len(delays) or tries == PAGE_ATTEMPTS:
+                break
+            print(f"page {path}: {_describe(status, attrs)}, trying again in "
+                  f"{delays[attempt]:g} s", flush=True)
+            log.retries += 1
+            time.sleep(delays[attempt])
+        found = _describe(status, attrs)
+        if status != 200 or not attrs:
+            broken.append(f"{path} ({found})")
+        elif attrs.get("data-source") == "database" and attrs.get("data-through") == through:
+            print(f"page {path}: database through {through}")
+        else:
+            print(f"page {path}: {found}, cached by the portal until the next clear", flush=True)
+            wrong.append(f"{path} ({found})")
+    if broken:
+        raise JobError(f"portal pages not built from the database through {through}: "
+                       + "; ".join(broken + wrong))
+    return wrong
+
+
 def check_pages(portal_url: str, through: str) -> None:
     """GET every page in PAGES_TO_WARM; each must answer 200 and say it was
     built from the database through ``through``. No answer, 502 or 504 is
@@ -564,13 +889,7 @@ def check_pages(portal_url: str, through: str) -> None:
                 break
             if status not in TRANSIENT_STATUSES:
                 tries += 1
-            if status != 200:
-                found = f"status {status or 'no answer'}"
-            elif attrs:
-                found = (f"data-source={attrs.get('data-source')!r} "
-                         f"data-through={attrs.get('data-through')!r}")
-            else:
-                found = "no element with data-source"
+            found = _describe(status, attrs)
             if attempt == len(delays) or tries == PAGE_ATTEMPTS:
                 problems.append(f"{path} ({found})")
                 break
@@ -674,11 +993,21 @@ def cmd_mark_failed(args: argparse.Namespace) -> int:
         print(f"mark-failed: run(s) {', '.join(map(str, ids))} are failed"
               f"{' (changed ' + ', '.join(map(str, changed)) + ')' if changed else ''}")
     else:
-        rows = _query(
-            "INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail) "
-            "VALUES (now(), now(), 'failed', left(:reason, 500)) RETURNING run_id",
-            {"reason": args.reason}, write=True,
-        )
+        # The failure must be recorded even with a bad trigger name.
+        try:
+            trigger = _given_trigger(args)
+        except JobError as exc:
+            print(f"mark-failed: {exc}; recording the failure without a trigger",
+                  file=sys.stderr)
+            trigger = None
+        if trigger and _has_trigger_column():
+            sql = ('INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail, '
+                   '"trigger") VALUES (now(), now(), \'failed\', left(:reason, 500), '
+                   ':trigger) RETURNING run_id')
+        else:
+            sql = ("INSERT INTO ops.pipeline_runs (started_at, finished_at, status, detail) "
+                   "VALUES (now(), now(), 'failed', left(:reason, 500)) RETURNING run_id")
+        rows = _query(sql, {"reason": args.reason, "trigger": trigger}, write=True)
         ids = [r["run_id"] for r in rows]
         print(f"mark-failed: no run was started; run {ids[0]} records the failure")
     _github_output({"failed_run_ids": ",".join(map(str, ids))})
@@ -704,6 +1033,9 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--through", type=_iso, required=True)
     for p in (load, rep):
         p.add_argument("--with-macro", action="store_true")
+        p.add_argument("--trigger", type=_trigger_name)
+    marts = sub.add_parser("build-marts")
+    marts.add_argument("--dbt-python", required=True)
     sub.add_parser("status")
     sub.add_parser("counts")
     clean = sub.add_parser("clean-day-flags")
@@ -724,6 +1056,10 @@ def build_parser() -> argparse.ArgumentParser:
     mark = sub.add_parser("mark-failed")
     mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)
+    mark.add_argument("--trigger", type=_trigger_name)
+    trig = sub.add_parser("trigger")
+    trig.add_argument("--event", required=True)
+    trig.add_argument("--requested", default="")
     return parser
 
 
@@ -732,6 +1068,7 @@ COMMANDS = {
     "replace": cmd_replace, "status": cmd_status, "counts": cmd_counts,
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
+    "trigger": cmd_trigger, "build-marts": cmd_build_marts,
 }
 
 

@@ -22,9 +22,11 @@ The contracts are read with a small line parser, not a YAML library, so
 the check stays standard library only; it relies on the files' two-space
 indentation and fails on a mart it cannot find rather than skipping it.
 
-Statements in an ``upgrade()`` that this script does not understand
-(``ALTER TABLE``, ``DROP``, ``RENAME``) fail the check instead of being
-skipped, so a later migration cannot slip past it.
+A column added later with ``ALTER TABLE ... ADD COLUMN`` (one per
+statement) is appended to its table. Any other statement in an
+``upgrade()`` that this script does not understand (another ``ALTER
+TABLE``, ``DROP``, ``RENAME``) fails the check instead of being skipped,
+so a later migration cannot slip past it.
 
 Standard library only. Exits 0 when every declared table matches, 1
 otherwise, listing each difference.
@@ -194,11 +196,32 @@ def _split_top_level(body: str) -> list[str]:
 CREATE = re.compile(
     r"^\s*CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+\.[a-z_]+)\s*\((.*)\)\s*$", re.S | re.I,
 )
+ADD_COLUMN = re.compile(
+    r"^\s*ALTER TABLE ([a-z_]+\.[a-z_]+) ADD COLUMN (?:IF NOT EXISTS )?([a-z_]+) (.*)$",
+    re.S | re.I,
+)
 ALLOWED = re.compile(r"^\s*(CREATE (SCHEMA|INDEX|UNIQUE INDEX)|COMMENT ON)\b", re.I)
 TYPE_AT_START = re.compile(
     r"^(BIGSERIAL|BIGINT|INTEGER|INT|TEXT|DATE|DOUBLE PRECISION|TIMESTAMPTZ|"
     r"TIMESTAMP WITH TIME ZONE)\b", re.I,
 )
+
+
+def _add_column(tables: dict[str, Table], source: str, name: str, col_name: str,
+                rest: str) -> None:
+    """``ALTER TABLE <name> ADD COLUMN <col_name> <rest>``: the column goes
+    after the table's existing ones."""
+    table = tables.get(name.lower())
+    if table is None:
+        raise ValueError(f"{source}: column added to {name}, which no earlier "
+                         "migration creates: statement not understood by this check")
+    kind = TYPE_AT_START.match(rest)
+    if not kind:
+        raise ValueError(f"{source}: {name}.{col_name}: type not understood: {rest[:40]}")
+    table.columns.append(Column(
+        col_name.lower(), SQL_TYPES[kind.group(1).upper()],
+        nullable="NOT NULL" not in rest.upper(),
+    ))
 
 
 def etl_tables() -> dict[str, Table]:
@@ -208,6 +231,10 @@ def etl_tables() -> dict[str, Table]:
         raise ValueError(f"no migrations in {MIGRATIONS}")
     for path in files:
         for sql in _executed_sql(path):
+            added = ADD_COLUMN.match(" ".join(sql.split()))
+            if added and not re.search(r",\s*ADD\b", added.group(3), re.I):
+                _add_column(tables, path.name, *added.groups())
+                continue
             match = CREATE.match(sql)
             if not match:
                 if ALLOWED.match(sql):

@@ -23,21 +23,38 @@
 set -euo pipefail
 
 THROUGH=${REHEARSAL_THROUGH:-2026-01-03}
+# Every load in the rehearsal names its trigger, as the workflow's do.
+export KS_RUN_TRIGGER=compose-rehearsal
 job() { "$ETL_PYTHON" "$(dirname "$0")/daily_job.py" "$@"; }
 field() { "$ETL_PYTHON" -c 'import json, sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$@"; }
 
 # build_marts <label>: the workflow's dbt step, incremental (no
-# --full-refresh), with its duration and dbt's own summary line. Output
-# goes to a file and is printed only if the build fails.
+# --full-refresh) and under the ETL's run lock, with its duration and
+# dbt's own summary line. Output goes to a file and is printed only if
+# the build fails.
 build_marts() {
   local label=$1 started=$SECONDS log
   log=$(mktemp)
-  if ! (cd "$ETL_DIR/warehouse" && "$DBT_PYTHON" run_dbt.py build) >"$log" 2>&1; then
+  if ! job build-marts --dbt-python "$DBT_PYTHON" >"$log" 2>&1; then
     cat "$log"
     echo "rehearsal: dbt build $label failed"
     exit 1
   fi
-  echo "rehearsal dbt build $label: $((SECONDS - started)) s, $(grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' "$log" | tail -n 1)"
+  grep -q "holding the grocery run lock" "$log" || { cat "$log"; echo "rehearsal: dbt build $label did not hold the run lock"; exit 1; }
+  echo "rehearsal dbt build $label: $((SECONDS - started)) s, $(grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' "$log" | tail -n 1), under the run lock"
+}
+
+# The trigger the last run row recorded: the rehearsal's own name once
+# the ETL has ops.pipeline_runs.trigger; before that, the job still hands
+# it over and the row has no such column.
+check_trigger() {
+  local recorded
+  recorded=$(job status | "$ETL_PYTHON" -c 'import json, sys; run = json.loads(sys.stdin.read().strip().splitlines()[-1])["last_run"]; print(run["trigger"] if "trigger" in run else "no column")')
+  case "$recorded" in
+    "$KS_RUN_TRIGGER") echo "rehearsal trigger: $recorded recorded on the run row" ;;
+    "no column") echo "rehearsal trigger: not recorded, the pinned ETL has no ops.pipeline_runs.trigger column" ;;
+    *) echo "rehearsal: the run row's trigger is '$recorded', expected '$KS_RUN_TRIGGER'"; exit 1 ;;
+  esac
 }
 
 # mart_check <label> <mart|landing>: the same summary requests to the api
@@ -72,6 +89,7 @@ job generate --start "$start" --end "$end" --output "$out"
 
 echo "rehearsal step: load through $THROUGH"
 job load --output "$out" --through "$THROUGH"
+check_trigger
 mart_check "after the load, before the build" landing
 build_marts "after the load"
 mart_check "after the load and the build" mart "$CACHE_WAIT"

@@ -5,7 +5,8 @@ name: daily-pipeline
 # work out which business dates are missing, generate them with the sim,
 # load them (the macro refresh runs after the grocery load and may fail
 # without failing the load), rebuild the dbt marts (incrementally: only the
-# dates the load wrote, and the job summary shows how long that took), then
+# dates the load wrote, under the ETL's run lock so no load commits during
+# the build, and the job summary shows how long that took), then
 # wake the API,
 # ask the portal to clear its cached pages, render each page the portal
 # lists to warm, and check that the API and every one of those pages show
@@ -13,6 +14,12 @@ name: daily-pipeline
 # failed in each of the last 3 runs that tried it. Each step is a command
 # of scripts/daily_job.py, which the compose stack's daily service also
 # runs. docs/runbook.md covers setup and what to do when a run fails.
+#
+# Three triggers start it, and each run records which one in its job
+# summary and in ops.pipeline_runs.trigger: a Google Cloud Scheduler job
+# that dispatches the workflow at 10:07 UTC with trigger=cloud-scheduler
+# (scripts/setup_cloud_scheduler.sh, decision 0016), the two crons below
+# as its backup (github-schedule), and a dispatch by hand (manual).
 #
 # Inert until configured: the job runs only when the repository variable
 # LIVE_PIPELINE_ENABLED is 'true', so a merge before setup produces a
@@ -38,6 +45,11 @@ on:
         description: "Last business date to load again, YYYY-MM-DD, no later than yesterday in America/Chicago."
         required: false
         type: string
+      trigger:
+        description: "What started this run: manual, or cloud-scheduler (set by the Cloud Scheduler job)."
+        required: false
+        default: manual
+        type: string
 
 permissions:
   contents: read
@@ -53,7 +65,11 @@ jobs:
     if: vars.LIVE_PIPELINE_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 45
+    # The long steps have their own limits (dbt build 10 minutes waiting
+    # for the run lock plus the build, revalidation 25, the check 10), so
+    # with setup, the load and the wake-up the job fits in an hour and a
+    # stuck step fails with its own name before the job is cancelled.
+    timeout-minutes: 60
     env:
       ETL_DIR: ${{ github.workspace }}/services/etl
       SIM_PYTHON: ${{ github.workspace }}/.venv-sim/bin/python
@@ -103,6 +119,17 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      # github-schedule for the crons; for a dispatch, the trigger input
+      # (cloud-scheduler or manual). Anything else stops the run here.
+      - name: Name what triggered the run
+        id: trigger
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REQUESTED: ${{ inputs.trigger }}
+        run: |
+          python3 scripts/daily_job.py trigger --event "$EVENT" --requested "$REQUESTED"
 
       # Only the two submodules the job runs, at their pinned commits.
       - name: Check out the pinned sim and ETL
@@ -177,13 +204,14 @@ jobs:
           START: ${{ steps.plan.outputs.start }}
           END: ${{ steps.plan.outputs.end }}
           THROUGH: ${{ steps.plan.outputs.through }}
+          KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}
         run: |
           mkdir -p "$RUNNER_TEMP/sim-output"
           set +e
           if [ "$MODE" = replace ]; then
-            "$ETL_PY" scripts/daily_job.py replace --output "$RUNNER_TEMP/sim-output" --start "$START" --end "$END" --with-macro
+            "$ETL_PY" scripts/daily_job.py replace --output "$RUNNER_TEMP/sim-output" --start "$START" --end "$END" --with-macro --trigger "$KS_RUN_TRIGGER"
           else
-            "$ETL_PY" scripts/daily_job.py load --output "$RUNNER_TEMP/sim-output" --through "$THROUGH" --with-macro
+            "$ETL_PY" scripts/daily_job.py load --output "$RUNNER_TEMP/sim-output" --through "$THROUGH" --with-macro --trigger "$KS_RUN_TRIGGER"
           fi
           rc=$?
           set -e
@@ -211,13 +239,15 @@ jobs:
       # role on every build. The build is incremental on purpose: the daily
       # marts rebuild only the dates a newer load wrote, and a full refresh
       # is a manual repair (tests/test_workflows.py fails if it appears
-      # here). The step records how long dbt ran and its pass, warn and
-      # error counts for the job summary, also when the build fails.
+      # here). build-marts runs run_dbt.py build while holding the ETL's
+      # run lock, so a load started elsewhere cannot commit between two
+      # marts' watermark reads; it waits up to 10 minutes for a load that
+      # holds the lock. The step records how long it ran and dbt's pass,
+      # warn and error counts for the job summary, also when it fails.
       - name: Build the dbt marts
         id: dbt
         if: steps.load.outputs.busy != 'true'
         shell: bash
-        working-directory: services/etl/warehouse
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
           KS_READ_ROLE: ${{ vars.KS_READ_ROLE }}
@@ -227,7 +257,7 @@ jobs:
           started=$(date +%s)
           set +e
           set -o pipefail
-          "$DBT_PY" run_dbt.py build 2>&1 | tee "$RUNNER_TEMP/dbt-build.log"
+          "$ETL_PY" scripts/daily_job.py build-marts --dbt-python "$DBT_PY" 2>&1 | tee "$RUNNER_TEMP/dbt-build.log"
           rc=${PIPESTATUS[0]}
           set -e
           echo "dbt_seconds=$(( $(date +%s) - started ))" >> "$GITHUB_OUTPUT"
@@ -254,10 +284,25 @@ jobs:
       # or the portal's settings are wrong. Those fail the job at once.
       # After a 200 the step requests each of the 23 pages in the portal's
       # PAGES_TO_WARM (copied in daily_job.py, guarded by the README
-      # guard), the drilldowns included, and fails unless every one says
-      # data-source="database" and the new date.
+      # guard), the drilldowns included. The portal caches a page it built
+      # from its fixtures (a slow API) for five minutes under the data
+      # tag, so such a page, or one with another date, makes the step
+      # clear the portal again after a wait and warm every page again, for
+      # at most 210 s of waits; it fails unless every page then says
+      # data-source="database" and the new date. The summary shows the
+      # re-clears, the retried requests and the pages that fell back.
+      # Its own limit, from the bounded path: a pass renders 23 pages at
+      # up to about 8 s each (the portal's 7 s upstream budget plus the
+      # render), 184 s; a clear and up to three re-clears mean 4 passes,
+      # 736 s, plus 210 s of waits and 4 clears of up to 30 s each, 120 s:
+      # 1066 s, about 18 minutes. 25 minutes leaves room for slow renders;
+      # a portal that keeps timing out page after page (each page can wait
+      # out the job's whole backoff) fails here instead of using the job's
+      # hour.
       - name: Revalidate the portal and warm its pages
+        id: revalidate
         if: steps.load.outputs.busy != 'true'
+        timeout-minutes: 25
         shell: bash
         env:
           PORTAL_URL: ${{ vars.PORTAL_URL }}
@@ -269,8 +314,11 @@ jobs:
       # The API's /freshness must name this run and the database's last
       # date, and every warmed page must still say it was built from the
       # database through that date (now served from the portal's cache).
+      # Cached pages answer at once, so one pass takes well under a
+      # minute; 10 minutes leaves room for the API's backoff on /freshness.
       - name: Check that the API and the portal show the new data
         if: steps.load.outputs.busy != 'true'
+        timeout-minutes: 10
         shell: bash
         env:
           API_BASE_URL: ${{ vars.API_BASE_URL }}
@@ -310,6 +358,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
           RUN_IDS: ${{ steps.load.outputs.run_ids }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}
         run: |
           if [ ! -x "$ETL_PY" ]; then
             echo "::warning::The ETL environment was not installed, so no run row was written."
@@ -338,20 +387,39 @@ jobs:
           ROWS_FLAGS: ${{ steps.status.outputs.rows_flags }}
           FAILED_RUNS: ${{ steps.failed.outputs.failed_run_ids }}
           BUSY: ${{ steps.load.outputs.busy }}
+          EVENT: ${{ github.event_name }}
+          TRIGGER: ${{ steps.trigger.outputs.trigger }}
+          RUN_TRIGGER: ${{ steps.status.outputs.run_trigger }}
+          RECLEARS: ${{ steps.revalidate.outputs.revalidate_reclears }}
+          RETRIES: ${{ steps.revalidate.outputs.revalidate_retries }}
+          FELL_BACK: ${{ steps.revalidate.outputs.revalidate_fallback_pages }}
+          REVALIDATE_OUTCOME: ${{ steps.revalidate.outcome }}
         run: |
           DBT_TEXT="not reached"
           [ -z "$DBT_SECONDS" ] || DBT_TEXT="$DBT_SECONDS s"
+          RECORDED="not recorded"
+          [ -z "$RUN_TRIGGER" ] || RECORDED="run row says $RUN_TRIGGER"
+          REVALIDATION="not reached"
+          case $REVALIDATE_OUTCOME in
+            failure|cancelled) REVALIDATION="$REVALIDATE_OUTCOME before it wrote its counts (timed out or stopped; see the step's log)" ;;
+          esac
+          if [ -n "$RECLEARS" ]; then
+            REVALIDATION="$RECLEARS re-clear(s), $RETRIES retried request(s)"
+            [ -z "$FELL_BACK" ] || REVALIDATION="$REVALIDATION; built from the fixtures or another date: $FELL_BACK"
+          fi
           {
             echo "## Daily pipeline: ${OUTCOME}"
             echo
             echo "| | |"
             echo "|---|---|"
+            echo "| Trigger | ${TRIGGER:-unknown} (event ${EVENT}; ${RECORDED}) |"
             echo "| Plan | ${MODE:-not reached} ${START:+$START to $END} (${DAYS:-?} dates) |"
             echo "| Run | ${RUN_ID:-none} ${RUN_STATUS:+($RUN_STATUS)} |"
             echo "| Rows written | store ${ROWS_STORE:-0}, department ${ROWS_DEPARTMENT:-0}, flags ${ROWS_FLAGS:-0} |"
             echo "| Macro refresh | ${MACRO:-not reached}${MACRO_STREAK:+ (failures in a row: $MACRO_STREAK)} |"
             echo "| dbt build (incremental) | ${DBT_TEXT}${DBT_COUNTS:+ ($DBT_COUNTS)} |"
             echo "| Data through | ${THROUGH:-unknown} |"
+            echo "| Portal revalidation | ${REVALIDATION} |"
             if [ "$BUSY" = true ]; then
               echo "| Skipped | another grocery load held the run lock; nothing was loaded |"
             fi

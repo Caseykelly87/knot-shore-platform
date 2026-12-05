@@ -19,3 +19,4 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0013](0013-dbt-marts-are-the-serving-layer.md) | Every `/summary/*` endpoint reads a dbt mart, and says which source answered (partly supersedes 0011) |
 | [0014](0014-offline-mode-replays-captured-api-responses.md) | The portal's offline mode replays the API's captured responses (supersedes the offline half of 0004) |
 | [0015](0015-the-chain-is-data-not-code.md) | The chain is data, not code (accepted; implementation planned for a later release) |
+| [0016](0016-cloud-scheduler-dispatches-the-daily-run.md) | Cloud Scheduler dispatches the daily run at a fixed time; GitHub's cron stays as the backup |

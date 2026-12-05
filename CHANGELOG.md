@@ -101,8 +101,34 @@ pins are part of this repository, so a pin change is listed as a change.
   build.
 - The daily workflow's job summary shows the dbt build's duration and its
   pass, warning and error counts (in `workflows.patch`).
+- `scripts/setup_cloud_scheduler.sh`, which creates or updates the Cloud
+  Scheduler job that dispatches the daily workflow at 10:07 UTC with
+  `trigger=cloud-scheduler`, reading a fine-grained GitHub token from a
+  hidden prompt; decision record 0016 and the runbook section "The daily
+  trigger" (token settings, setup, how to check that GitHub received a
+  dispatch, rotation, pausing).
+- Each run names its trigger (`cloud-scheduler`, `github-schedule` or
+  `manual`): the workflow takes a `trigger` dispatch input, the
+  `daily_job.py trigger` command names it, the load passes it to the
+  ETL in `KS_RUN_TRIGGER` (and as `--trigger` where `run-daily` accepts
+  it), and the job summary shows it with the value the run row recorded.
+- `daily_job.py build-marts`, which runs the dbt build while holding the
+  ETL's run lock, waiting up to 600 s for a load that holds it; the
+  workflow and the compose rehearsal build through it.
+- The job summary's Portal revalidation row: re-clears, retried requests
+  and the pages that came back from the fixtures.
+- Acceptance checks the API's `/health` run history (`recent_runs` newest
+  first, the newest with trigger `compose-rehearsal`, `on_target` a
+  boolean) and that the rehearsal's trigger was recorded on the run row.
 
 ### Changed
+
+- The ETL, API and portal pins moved to their sprint 5 commits: COPY
+  loading, bounded detection history, vectorised band rules and the
+  `ops.pipeline_runs.trigger` column with `--trigger`/`KS_RUN_TRIGGER`
+  in the ETL; `recent_runs`, `on_target` and `target_data_through` on the
+  API's `/health`; trimmed offline row fixtures in the portal. The sim pin
+  and the five canonical files are unchanged.
 
 - The sim, ETL, API and portal pins moved to the commits that add the
   database load, the daily commands, the run lock, dbt on Postgres with
@@ -148,12 +174,33 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Fixed
 
+- `scripts/setup_cloud_scheduler.sh` turns gcloud's file logging (and
+  debug and HTTP output) off for every gcloud call, so the dispatch token
+  is no longer written to gcloud's log folder; it checks that the
+  workflow on `main` has the `trigger` input before anything else, and
+  `--run-now` exits 1 when the attempt failed. The runbook says how to
+  find and rotate a token an earlier version logged.
+- A malformed `KS_RUN_TRIGGER` is refused before the ETL runs;
+  `mark-failed` records the failure without it.
+
+- `scripts/check_schema_contract.py` reads a column a migration adds with
+  `ALTER TABLE ... ADD COLUMN` (one per statement) instead of refusing the
+  statement; any other `ALTER` still fails the check.
+- The daily job accepts the same trigger names as the ETL (1 to 32
+  lower-case letters, digits, hyphens or underscores).
+
 - The daily job retries no answer, 502 and 504 from the portal's
   revalidate route and from each warmed page with its backoff, instead
   of failing on the first 502 from a cold API. 503 and 401 still fail at
   once.
 - `/stores/1` and `/departments/1` are checked for their freshness in the
   acceptance run, not only for status 200.
+- A warmed page the portal built from its fixtures (a slow API) no
+  longer fails the revalidation step after two re-reads of the same
+  cached render: the job clears the portal's cache again and warms every
+  page again, for at most 210 s of waits.
+- A load started during the daily dbt build can no longer commit between
+  two marts' watermark reads, since the build holds the loads' run lock.
 
 ## [1.1.0] - 2026-11-29
 

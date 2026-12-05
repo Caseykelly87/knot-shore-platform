@@ -68,3 +68,62 @@ PageHtml = Callable[..., str]
 @pytest.fixture
 def html() -> PageHtml:
     return page_html
+
+
+class CachingPortal:
+    """The portal as the revalidation sees it (Next 14.2, the portal's
+    lib/upstream.ts and lib/page-data.ts): POST /api/revalidate clears the
+    data tag, which drops every cached page; a GET of a page that is not
+    cached renders it and caches the render, whether it came from the
+    database or, when the API was slow, from the portal's fixtures; a GET
+    of a cached page returns the cached render. The fallback render is
+    kept for 300 s, longer than any of the job's waits, so it is modelled
+    as kept until the next clear.
+
+    ``renders[path]`` lists what each successive render of a page shows
+    ("database" or "portal-fixture"), repeating the last; pages not listed
+    always render from the database. ``clear_answers`` scripts the
+    revalidate route's answers the same way."""
+
+    def __init__(self, base: str, through: str) -> None:
+        self.base = base
+        self.through = through
+        self.renders: dict[str, list[str]] = {}
+        self.clear_answers: list[Response] = []
+        self.cache: dict[str, str] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.render_count: dict[str, int] = {}
+
+    def __call__(
+        self, method: str, url: str, headers: dict[str, str] | None = None
+    ) -> Response:
+        self.calls.append((method, url))
+        path = url[len(self.base):] or "/"
+        if method == "POST" and path == "/api/revalidate":
+            answer = (self.clear_answers.pop(0) if len(self.clear_answers) > 1
+                      else self.clear_answers[0] if self.clear_answers
+                      else (200, {}, f'{{"revalidated": true, "data_through": "{self.through}"}}'))
+            if answer[0] == 200:
+                self.cache.clear()
+            return answer
+        if path not in self.cache:
+            queue = self.renders.get(path, ["database"])
+            source = queue.pop(0) if len(queue) > 1 else queue[0]
+            through = self.through if source == "database" else "2025-12-31"
+            self.cache[path] = page_html(source=source, through=through)
+            self.render_count[path] = self.render_count.get(path, 0) + 1
+        return 200, {}, self.cache[path]
+
+    def clears(self) -> int:
+        return sum(1 for m, u in self.calls if m == "POST")
+
+    def reads(self, path: str) -> int:
+        return sum(1 for m, u in self.calls if m == "GET" and u == self.base + path)
+
+
+@pytest.fixture
+def cached_portal(monkeypatch: pytest.MonkeyPatch) -> Iterator[CachingPortal]:
+    fake = CachingPortal("https://portal.example", "2026-01-03")
+    monkeypatch.setattr(daily_job, "_http", fake)
+    monkeypatch.setenv("REVALIDATE_SECRET", "test-token")
+    yield fake
