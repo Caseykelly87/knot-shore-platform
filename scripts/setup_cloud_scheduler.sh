@@ -36,12 +36,15 @@
 set +x
 set -euo pipefail
 
-# Git Bash rewrites arguments that look like Unix paths before it starts
-# a Windows program such as gcloud or Git for Windows' curl. That
-# rewriting is off here, so no argument is changed behind the script's
-# back, and every file path handed to curl or gcloud goes through
-# native_path instead.
-export MSYS_NO_PATHCONV=1
+# Git Bash converts arguments that look like Unix paths (they start
+# with /) when it starts a native Windows program. gcloud in Git Bash is
+# the SDK's bash wrapper, which passes its own /c/Users/... path to a
+# native python and needs that conversion, so it stays on: if the
+# owner's shell turned it off, it is turned back on here. Nothing the
+# script itself passes starts with /: every file path given to curl or
+# gcloud is already converted by native_path (C:/..., left alone by Git
+# Bash), and the URLs, headers and gcloud flags contain no such paths.
+unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
 
 # gcloud logs each command's arguments, the headers read from the flags
 # file included, to its log folder (~/.config/gcloud/logs, or
