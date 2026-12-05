@@ -20,6 +20,8 @@ TOKEN = "github_pat_11TESTONLY0000_abcdefghijklmnopqrstuvwxyz0123456789"
 
 GCLOUD = r'''#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG/gcloud"
+printf '%s|%s|%s\n' "${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-unset}" \
+  "${CLOUDSDK_CORE_VERBOSITY:-unset}" "${CLOUDSDK_CORE_LOG_HTTP:-unset}" >> "$STUB_LOG/gcloud-env"
 for arg in "$@"; do
   case $arg in
     --flags-file=*)
@@ -40,6 +42,7 @@ case "$*" in
   "scheduler jobs describe"*"value(timeZone)"*) echo Etc/UTC ;;
   "scheduler jobs describe"*"value(scheduleTime)"*) echo 2026-12-05T10:07:00Z ;;
   "scheduler jobs describe"*"value(lastAttemptTime)"*) echo 2026-12-04T12:00:00Z ;;
+  "scheduler jobs describe"*"value(status.code)"*) echo "${STUB_STATUS_CODE:-}" ;;
   "scheduler jobs describe"*) echo "" ;;
 esac
 exit 0
@@ -47,6 +50,13 @@ exit 0
 
 CURL = r'''#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG/curl"
+case "$*" in
+  *raw.githubusercontent.com*)
+    [ "${STUB_RAW_FAIL:-0}" = 1 ] && exit 22
+    printf 'on:\n  workflow_dispatch:\n    inputs:\n'
+    [ "${STUB_NO_TRIGGER_INPUT:-0}" = 1 ] || printf '      trigger:\n        default: manual\n'
+    exit 0 ;;
+esac
 prev=
 for arg in "$@"; do
   if [ "$prev" = -H ] && [ "${arg#@}" != "$arg" ]; then
@@ -195,3 +205,59 @@ def test_the_project_and_region_can_be_given(stubs: dict[str, str]) -> None:
     assert run(stubs, "--project", "other", "--location", "us-east1").returncode == 0
     flags = log(stubs, "flags-0.yaml")
     assert "--project: other" in flags and "--location: us-east1" in flags
+
+
+def test_gcloud_never_writes_a_log_file_nor_debug_output(stubs: dict[str, str]) -> None:
+    """gcloud logs every argument, the flags file's headers included, to
+    its log folder unless file logging is off; a debug verbosity or HTTP
+    logging from the owner's configuration would print them too."""
+    assert run(stubs, "--run-now", STUB_JOB_EXISTS="1").returncode == 0
+    lines = log(stubs, "gcloud-env").splitlines()
+    assert len(lines) == len(log(stubs, "gcloud").splitlines()) > 0
+    assert set(lines) == {"1|warning|false"}
+
+
+def test_a_shell_trace_does_not_print_the_token(stubs: dict[str, str]) -> None:
+    done = subprocess.run(["bash", "-x", str(SCRIPT)], input=TOKEN + "\n", text=True,
+                          capture_output=True, env=stubs, check=False)
+    assert done.returncode == 0, done.stderr
+    assert TOKEN not in done.stdout + done.stderr
+
+
+def test_the_flags_file_is_private_and_removed_when_gcloud_fails(
+    stubs: dict[str, str], tmp_path: Path
+) -> None:
+    failing = Path(stubs["PATH"].split(os.pathsep)[0]) / "gcloud"
+    text = failing.read_text(encoding="utf-8").replace(
+        'case "$*" in', 'case "$*" in\n  "scheduler jobs create"*) '
+        'stat -c %a "${flags%/*}" > "$STUB_LOG/dir-mode"; '
+        'stat -c %a "$flags" > "$STUB_LOG/file-mode"; exit 1 ;;', 1)
+    failing.write_text(text, encoding="utf-8")
+    done = run(stubs)
+    assert done.returncode != 0
+    assert log(stubs, "dir-mode").strip() == "700"
+    assert log(stubs, "file-mode").strip() == "600"
+    assert list(Path(stubs["TMPDIR"]).iterdir()) == []
+
+
+def test_a_workflow_on_main_without_the_trigger_input_stops_the_setup(
+    stubs: dict[str, str]
+) -> None:
+    done = run(stubs, STUB_NO_TRIGGER_INPUT="1")
+    assert done.returncode == 1
+    assert "no trigger input" in done.stderr and "main" in done.stderr
+    assert "create http" not in log(stubs, "gcloud")
+    raw = [c for c in log(stubs, "curl").splitlines() if "raw.githubusercontent.com" in c]
+    assert raw and all("auth-header" not in c for c in raw)
+
+
+def test_an_unreadable_workflow_on_main_is_a_warning(stubs: dict[str, str]) -> None:
+    done = run(stubs, STUB_RAW_FAIL="1")
+    assert done.returncode == 0, done.stderr
+    assert "could not read the workflow on main" in done.stderr
+
+
+def test_run_now_fails_when_the_attempt_failed(stubs: dict[str, str]) -> None:
+    done = run(stubs, "--run-now", STUB_STATUS_CODE="3")
+    assert done.returncode == 1
+    assert "the attempt failed" in done.stderr
