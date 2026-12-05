@@ -53,8 +53,12 @@ printf '%s\n' "$*" >> "$STUB_LOG/curl"
 case "$*" in
   *raw.githubusercontent.com*)
     [ "${STUB_RAW_FAIL:-0}" = 1 ] && exit 22
-    printf 'on:\n  workflow_dispatch:\n    inputs:\n'
-    [ "${STUB_NO_TRIGGER_INPUT:-0}" = 1 ] || printf '      trigger:\n        default: manual\n'
+    out=/dev/stdout; prev=
+    for arg in "$@"; do [ "$prev" = -o ] && out=$arg; prev=$arg; done
+    {
+      printf 'on:\n  workflow_dispatch:\n    inputs:\n'
+      [ "${STUB_NO_TRIGGER_INPUT:-0}" = 1 ] || printf '      trigger:\n        default: manual\n'
+    } > "$out"
     exit 0 ;;
 esac
 prev=
@@ -181,7 +185,7 @@ def test_a_wrong_token_stops_before_anything_changes(
     assert done.returncode == 1
     assert message in done.stderr
     assert "scheduler jobs" not in log(stubs, "gcloud")
-    assert log(stubs, "curl") == ""
+    assert "api.github.com" not in log(stubs, "curl")
 
 
 @pytest.mark.parametrize(("status", "message"),

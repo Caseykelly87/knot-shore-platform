@@ -13,19 +13,43 @@
 #   bash scripts/setup_cloud_scheduler.sh [--project ID] [--location REGION] [--run-now]
 #
 # It asks for the fine-grained GitHub token with a hidden prompt. The
-# token is never printed and never on a command line: gcloud reads it
-# from a flags file and curl from a header file, both in a private
-# temporary folder that is removed when the script ends. Run it again to
-# change the job or to rotate the token; it updates the job in place.
+# token ends up in one place, the scheduler job's Authorization header,
+# which anyone who can view the job's configuration in the project can
+# read. On the way it is never printed, never on a command line and never
+# in a log: gcloud reads it from a flags file and curl from a header
+# file, both in a private temporary folder (mode 700, files 600) that is
+# removed however the script ends, and gcloud's own file logging, which
+# would write every argument read from the flags file to its log folder,
+# is turned off for every gcloud call here. Run it again to change the
+# job or to rotate the token; it updates the job in place.
+#
+# Run it only once the workflow on main has the trigger input (the
+# platform release that adds Cloud Scheduler): GitHub refuses a dispatch
+# with an input the workflow does not declare (422). The script checks
+# main's workflow first and stops if the input is missing.
 #
 # --run-now  after the job is set up, run it once (one real dispatch, so
-#            one real pipeline run) to check the whole path.
+#            one real pipeline run) to check the whole path; exits 1 if
+#            the attempt failed.
+
+# A shell trace (bash -x) would print the token as commands expand it.
+set +x
 set -euo pipefail
 
 # Git Bash rewrites arguments that look like Unix paths before it starts
 # a Windows program such as gcloud. Nothing here should be rewritten; the
 # two files gcloud reads are passed as Windows paths (native_path).
 export MSYS_NO_PATHCONV=1
+
+# gcloud logs each command's arguments, the headers read from the flags
+# file included, to its log folder (~/.config/gcloud/logs, or
+# %APPDATA%\gcloud\logs on Windows) at debug level, and prints them to the
+# console at debug verbosity; HTTP logging would print the request. All
+# three are off for every gcloud call this script makes, whatever the
+# owner's gcloud configuration says.
+export CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1
+export CLOUDSDK_CORE_VERBOSITY=warning
+export CLOUDSDK_CORE_LOG_HTTP=false
 
 JOB=daily-pipeline-dispatch
 LOCATION=us-central1
@@ -35,6 +59,9 @@ REPO=Caseykelly87/knot-shore-platform
 WORKFLOW=daily-pipeline.yml
 DISPATCH_URL="https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW/dispatches"
 WORKFLOW_URL="https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW"
+# The workflow file on main, public, read without the token (a token with
+# only the Actions permission cannot read repository contents).
+WORKFLOW_FILE_URL="https://raw.githubusercontent.com/$REPO/main/.github/workflows/$WORKFLOW"
 SCHEDULE="7 10 * * *"
 TIME_ZONE=Etc/UTC
 API_VERSION=2022-11-28
@@ -84,10 +111,22 @@ fi
 [ -n "$PROJECT" ] || fail "no project: pass --project ID or run gcloud config set project ID"
 echo "Project $PROJECT, location $LOCATION, job $JOB"
 
+umask 077
 TMP=$(mktemp -d)
 chmod 700 "$TMP"
 trap 'rm -rf "$TMP"' EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
+
+# The dispatch sends the input trigger=cloud-scheduler; a workflow on
+# main that does not declare it makes GitHub answer 422 every day.
+echo "Checking that the workflow on main takes the trigger input"
+if curl -fsS --max-time 30 -o "$TMP/workflow.yml" "$WORKFLOW_FILE_URL"; then
+  grep -Eq '^      trigger:[[:space:]]*$' "$TMP/workflow.yml" \
+    || fail "the workflow on main has no trigger input yet, so GitHub would refuse every dispatch (422). Merge the platform release that adds it to main first (docs/runbook.md, The daily trigger)."
+  echo "  it does"
+else
+  echo "setup_cloud_scheduler: warning: could not read the workflow on main ($WORKFLOW_FILE_URL); make sure it has the trigger input before relying on the job" >&2
+fi
 
 TOKEN=
 read -rsp "Fine-grained GitHub token for $REPO (input hidden): " TOKEN
@@ -102,8 +141,7 @@ esac
 [[ $TOKEN =~ ^github_pat_[A-Za-z0-9_]+$ ]] || fail "the token has characters a GitHub token does not have"
 
 # The header for curl, and the job's settings for gcloud, both holding the
-# token, both only in the private folder.
-umask 077
+# token, both only in the private folder (umask 077 above).
 printf 'Authorization: Bearer %s\n' "$TOKEN" > "$TMP/auth-header"
 
 echo "Checking that the token can read the daily-pipeline workflow"
@@ -122,8 +160,9 @@ esac
 printf '{"ref":"main","inputs":{"trigger":"cloud-scheduler"}}' > "$TMP/body.json"
 
 # write_flags <headers flag>: the job's settings as a gcloud flags file.
-# create takes --headers; update takes --update-headers, which replaces
-# these four headers (the token included) and keeps nothing else.
+# create takes --headers; update takes --update-headers, which adds or
+# replaces these four headers (the token included) and keeps any other
+# header the job has (it has none but these).
 write_flags() {
   cat > "$TMP/flags.yaml" <<YAML
 --location: $LOCATION
@@ -182,6 +221,10 @@ if [ "$RUN_NOW" = true ]; then
   echo "Running the job once now"
   gcloud scheduler jobs run "$JOB" --location "$LOCATION" --project "$PROJECT"
   sleep 15
-  echo "Last attempt: $(show 'value(lastAttemptTime)'), result code $(show 'value(status.code)') (empty or 0 means GitHub accepted it)"
-  echo "Check https://github.com/$REPO/actions/workflows/$WORKFLOW for a run with event workflow_dispatch; its summary says Trigger cloud-scheduler."
+  code=$(show 'value(status.code)')
+  echo "Last attempt: $(show 'value(lastAttemptTime)'), result code ${code:-none} (none or 0 means GitHub accepted it)"
+  case ${code:-0} in
+    0) echo "Check https://github.com/$REPO/actions/workflows/$WORKFLOW for a run with event workflow_dispatch; its summary says Trigger cloud-scheduler." ;;
+    *) fail "the attempt failed (code $code); the HTTP status is in the job's log (docs/runbook.md, Check that GitHub received a dispatch)" ;;
+  esac
 fi
