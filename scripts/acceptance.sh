@@ -211,7 +211,8 @@ margin=$(printf '%s' "$clean" | py 'import json, sys; d = json.load(sys.stdin); 
 [ "${margin% *}" = 0 ] || fail "daily: gross_margin_band flagged ${margin% *} of ${margin#* } store-days the sim left clean in 2026-01-01..$DATA_THROUGH (are the thresholds in force from 2026-01-01 loaded?)"
 echo "  ok  no gross_margin_band flag on the ${margin#* } clean store-days of the rehearsal"
 trigger_line=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal trigger: //p' | tail -n 1 | tr -d '\r')
-[ -n "$trigger_line" ] || fail "daily: no 'rehearsal trigger' line in its log (the rehearsal checks the run row's trigger after its first load)"
+[ "$trigger_line" = "compose-rehearsal recorded on the run row" ] \
+  || fail "daily: the rehearsal's trigger line is '$trigger_line', expected 'compose-rehearsal recorded on the run row' (the pinned ETL records ops.pipeline_runs.trigger)"
 echo "  ok  trigger: $trigger_line"
 last_status=$(sql "SELECT status FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1" | tr -d '\r') || fail "database: could not read ops.pipeline_runs"
 [ "$last_status" = succeeded ] || fail "database: latest pipeline run is '$last_status', expected succeeded"
@@ -310,6 +311,36 @@ behind=$(curl -fsS --max-time 30 "$API/health" | py 'import json, sys; marts = j
   || fail "api /health: no grocery_pipeline.marts in the answer"
 [ -z "$behind" ] || fail "api /health: marts not readable and current: $behind (the read role lacks a grant, or the build did not reach them)"
 echo "  ok  every mart is readable and current on /health"
+# The run history on /health: the last runs newest first, the newest one
+# the rehearsal's (its loads name the trigger compose-rehearsal), and the
+# freshness target a boolean in database mode.
+runs=$(curl -fsS --max-time 30 "$API/health" | py '
+import json, sys
+want = sys.argv[1]
+g = json.load(sys.stdin)["grocery_pipeline"]
+runs = g["recent_runs"]
+target = g["on_target"]
+ids = [r["run_id"] for r in runs]
+newest = runs[0]["trigger"] if runs else None
+problems = []
+if not runs:
+    problems.append("recent_runs is empty")
+elif ids != sorted(ids, reverse=True):
+    problems.append(f"recent_runs not newest first: {ids}")
+elif newest != want:
+    problems.append(f"the newest run ({ids[0]}) has trigger {newest!r}, expected {want}")
+if not isinstance(target, bool):
+    problems.append(f"on_target is {target!r}, not a boolean")
+n = sum(r["trigger"] == want for r in runs)
+if problems:
+    print("; ".join(problems))
+else:
+    print(f"ok {len(runs)} runs newest first, {n} by {want}, on_target {str(target).lower()}")
+' compose-rehearsal | tr -d '\r') || fail "api /health: no grocery_pipeline.recent_runs or on_target in the answer"
+case $runs in
+  ok\ *) echo "  ok  api /health recent_runs: ${runs#ok }" ;;
+  *) fail "api /health: $runs" ;;
+esac
 # The same requests to the instance that cannot read the marts: the
 # figures must be equal. The rehearsal did this after each build; this
 # is the state the portal and the checks above saw.
