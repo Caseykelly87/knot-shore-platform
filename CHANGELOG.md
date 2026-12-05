@@ -101,6 +101,22 @@ pins are part of this repository, so a pin change is listed as a change.
   build.
 - The daily workflow's job summary shows the dbt build's duration and its
   pass, warning and error counts (in `workflows.patch`).
+- `scripts/setup_cloud_scheduler.sh`, which creates or updates the Cloud
+  Scheduler job that dispatches the daily workflow at 10:07 UTC with
+  `trigger=cloud-scheduler`, reading a fine-grained GitHub token from a
+  hidden prompt; decision record 0016 and the runbook section "The daily
+  trigger" (token settings, setup, how to check that GitHub received a
+  dispatch, rotation, pausing).
+- Each run names its trigger (`cloud-scheduler`, `github-schedule` or
+  `manual`): the workflow takes a `trigger` dispatch input, the
+  `daily_job.py trigger` command names it, the load passes it to the
+  ETL in `KS_RUN_TRIGGER` (and as `--trigger` where `run-daily` accepts
+  it), and the job summary shows it with the value the run row recorded.
+- `daily_job.py build-marts`, which runs the dbt build while holding the
+  ETL's run lock, waiting up to 600 s for a load that holds it; the
+  workflow and the compose rehearsal build through it.
+- The job summary's Portal revalidation row: re-clears, retried requests
+  and the pages that came back from the fixtures.
 
 ### Changed
 
@@ -154,6 +170,12 @@ pins are part of this repository, so a pin change is listed as a change.
   once.
 - `/stores/1` and `/departments/1` are checked for their freshness in the
   acceptance run, not only for status 200.
+- A warmed page the portal built from its fixtures (a slow API) no
+  longer fails the revalidation step after two re-reads of the same
+  cached render: the job clears the portal's cache again and warms every
+  page again, for at most 210 s of waits.
+- A load started during the daily dbt build can no longer commit between
+  two marts' watermark reads, since the build holds the loads' run lock.
 
 ## [1.1.0] - 2026-11-29
 

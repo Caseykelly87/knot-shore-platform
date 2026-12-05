@@ -402,23 +402,29 @@ one-repository-per-service layout, the one-shot compose run, the hosting
 and its costs, the daily pipeline's design, the simulator's economic
 fixture, dbt on Postgres, the 2026 threshold revision, dbt marts as the
 serving layer, the portal's offline mode replaying captured API
-responses, and the chain as data (accepted, not yet built).
+responses, the chain as data (accepted, not yet built), and the Cloud
+Scheduler dispatch of the daily run.
 
 ## The live pipeline
 
 The live system adds one simulated business day each day: a GitHub
-Actions schedule in this repository
+Actions workflow in this repository
 (`.github/workflows/daily-pipeline.yml`) runs the pinned sim and ETL
 against a Neon Postgres database, rebuilds the dbt marts, wakes the API
 on Cloud Run and asks the portal on Vercel to revalidate its cached
 pages. It runs only while the repository variable
 `LIVE_PIPELINE_ENABLED` is `true`. It has been in operation since
 2026-12-02; its first run loaded 2026-01-01 through 2026-12-01 (335
-dates) in about five minutes. It is scheduled twice a day, at 11:23 and
-15:47 UTC. GitHub starts scheduled runs on a best-effort basis and can
-drop one; because the job fills every missing date, the second run does
-the day's load if the first did not fire, and otherwise finds nothing to
-load and only refreshes the pages.
+dates) in about five minutes. A Google Cloud Scheduler job dispatches it
+at 10:07 UTC (`scripts/setup_cloud_scheduler.sh` sets the job up), and
+the workflow's own crons at 11:23 and 15:47 UTC are the backup, because
+GitHub starts scheduled runs on a best-effort basis and can start one
+hours late or drop it ([0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md)).
+Because the job fills every missing date, a later run does the day's
+load if the earlier one did not happen, and otherwise finds nothing to
+load and only refreshes the pages. Every run records what started it
+(`cloud-scheduler`, `github-schedule` or `manual`) in its job summary
+and in `ops.pipeline_runs.trigger`.
 
 - One transform path: the database load runs the same ingest,
   validation and detection code that writes the canonical files.
@@ -429,14 +435,20 @@ load and only refreshes the pages.
   load and records its own status. One or two failures in a row are a
   warning; when the last 3 runs that tried it all failed, the job fails
   after the portal's pages are refreshed.
-- The dbt build is incremental (no `--full-refresh`), and the job summary
-  shows how long it took and dbt's pass, warning and error counts.
+- The dbt build is incremental (no `--full-refresh`) and runs under the
+  ETL's run lock, so no load can commit between two marts' watermark
+  reads; the job summary shows how long it took and dbt's pass, warning
+  and error counts.
 - After the load and the dbt build, the job clears the portal's cached
   pages, requests each page the portal lists to warm (23, the
   drilldowns included), and fails unless the API's `/freshness` and
   every one of those pages show the database and the new date. No
   answer, 502 and 504 from the portal are retried with backoff, since a
-  cold API makes the portal answer 502.
+  cold API makes the portal answer 502. A page the portal built from its
+  fixtures stays cached for 300 seconds, so the job clears the cache
+  again and warms every page again (at most three re-clears, 210 seconds
+  of waits); the summary counts the re-clears and retries and names the
+  pages.
 - A failed step fails the job and leaves its run row `failed`. A run
   that finds another load in progress loads nothing and does not fail.
 - Detection thresholds are revised from 2026-01-01, because the
@@ -447,7 +459,8 @@ The job's steps are in `scripts/daily_job.py`, the same code the compose
 `daily` service runs. Setup, re-runs, backfills, failures, secret
 rotation and restores are in the [runbook](docs/runbook.md); the reasons
 are in decisions [0008](docs/decisions/0008-hosting-on-free-tiers.md) to
-[0012](docs/decisions/0012-dated-threshold-revision.md).
+[0012](docs/decisions/0012-dated-threshold-revision.md) and
+[0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md).
 
 ## Service repositories
 
@@ -494,7 +507,7 @@ contracts moves the pins together.
 | `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the portal's copy of the API's `openapi.json` equals the API's, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and the marts' dbt contracts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
 | `readme-guard` | This README's rule names, counts, window and about links, the compose and Dockerfile windows, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
 | `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database) | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
-| `daily-pipeline` | Not a check: the live system's daily load, scheduled at 11:23 and 15:47 UTC, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
+| `daily-pipeline` | Not a check: the live system's daily load, dispatched at 10:07 UTC by Cloud Scheduler with crons at 11:23 and 15:47 UTC as the backup, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`.
