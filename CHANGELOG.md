@@ -181,6 +181,10 @@ pins are part of this repository, so a pin change is listed as a change.
   instead of ending the script silently, "could not reach
   api.github.com" names curl's exit code and error, and Git Bash's path
   conversion is left on (gcloud's bash launcher needs it to start).
+- `setup_cloud_scheduler.sh --run-now` waits up to 90 s for Cloud
+  Scheduler's attempt before judging it, instead of reading the status
+  too early and reporting an accepted dispatch as failed; no attempt in
+  that time exits 3 and says the result is not known yet.
 
 - `scripts/setup_cloud_scheduler.sh` turns gcloud's file logging (and
   debug and HTTP output) off for every gcloud call, so the dispatch token

@@ -162,8 +162,12 @@ before changing anything), enables the Cloud Scheduler API if it is
 off, creates the job or updates it in place, and prints the job's
 state, its schedule and its next run. Add `--run-now` to send one
 dispatch straight away: that starts a real run, which loads any missing
-dates and otherwise only refreshes the pages; the script exits 1 if
-that attempt failed.
+dates and otherwise only refreshes the pages. The script then waits up
+to 90 seconds for Cloud Scheduler to make the attempt (it is not
+immediate) and reads its result: accepted (exit 0), failed with a code
+(exit 1, see "Check that GitHub received a dispatch"), or no attempt
+yet within the 90 seconds (exit 3: the job is set up and the result is
+simply not known yet; check it a minute later the same way).
 
 On the way to the job the token is never printed, never on a command
 line and never in a log. gcloud reads it from a settings file and curl
