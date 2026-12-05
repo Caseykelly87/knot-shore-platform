@@ -178,8 +178,9 @@ pins are part of this repository, so a pin change is listed as a change.
   every file path given to curl and gcloud is converted with `cygpath -m`
   (Git for Windows' curl could not open the `/tmp` paths), a failing
   default-project lookup prints gcloud's error and suggests `--project`
-  instead of ending the script silently, and "could not reach
-  api.github.com" names curl's exit code and error.
+  instead of ending the script silently, "could not reach
+  api.github.com" names curl's exit code and error, and Git Bash's path
+  conversion is left on (gcloud's bash launcher needs it to start).
 
 - `scripts/setup_cloud_scheduler.sh` turns gcloud's file logging (and
   debug and HTTP output) off for every gcloud call, so the dispatch token

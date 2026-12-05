@@ -144,8 +144,9 @@ Without `--project` it uses gcloud's default project; if gcloud has
 none, or cannot read its configuration, the script prints gcloud's
 error and stops, and `--project knot-shore` (or `gcloud config set
 project knot-shore`) is the fix. Under Git Bash it gives curl and gcloud
-their file paths in Windows form (`cygpath -m`), since both are native
-Windows programs there. If a check fails with "could not reach
+their file paths in Windows form (`cygpath -m`), which both read, and it
+leaves Git Bash's own path conversion on (it unsets `MSYS_NO_PATHCONV` if
+your shell sets it), because gcloud's launcher there needs it. If a check fails with "could not reach
 api.github.com", the message carries curl's exit code and error line
 (for example 6, the name did not resolve, or 7, no connection: check
 the network or a proxy).
