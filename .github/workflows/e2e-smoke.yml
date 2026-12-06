@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out repository with submodules
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           fetch-depth: 1
