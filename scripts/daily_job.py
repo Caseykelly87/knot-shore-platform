@@ -113,13 +113,14 @@ def yesterday() -> date:
     return datetime.now(BUSINESS_TIMEZONE).date() - timedelta(days=1)
 
 
-def _engine() -> Any:
+def _engine(connect_args: dict[str, object] | None = None) -> Any:
     sys.path.insert(0, str(ETL_DIR))
     from sqlalchemy import create_engine  # noqa: PLC0415
     from src.db import database_url_from_env  # noqa: PLC0415
 
+    extra = {"connect_args": connect_args} if connect_args else {}
     try:
-        return create_engine(database_url_from_env())
+        return create_engine(database_url_from_env(), **extra)
     except Exception as exc:  # DatabaseUrlError names only the scheme
         raise JobError(str(exc)) from None
 
@@ -431,6 +432,17 @@ def cmd_replace(args: argparse.Namespace) -> int:
 # to BUILD_LOCK_WAIT_SECONDS.
 BUILD_LOCK_WAIT_SECONDS = 600
 BUILD_LOCK_POLL_SECONDS = 10
+# The lock's session is idle for the whole build. libpq's TCP keepalives
+# (probe after 30 s of quiet, every 10 s, give up after 3 misses) keep a
+# quiet connection from being dropped by the network on the way and
+# notice a dead one within a minute, instead of after the system default
+# of two hours.
+LOCK_KEEPALIVES: dict[str, object] = {
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+}
 
 
 def _run_lock_key() -> int:
@@ -447,7 +459,7 @@ class _RunLock:
 
     def __init__(self, key: int) -> None:
         self.key = key
-        self.engine = _engine()
+        self.engine = _engine(LOCK_KEEPALIVES)
         self.conn: Any = None
 
     def _scalar(self, sql: str) -> Any:
@@ -515,10 +527,22 @@ def cmd_build_marts(args: argparse.Namespace) -> int:
     finally:
         try:
             if locked:
-                lock.unlock()
-                print("build-marts: released the grocery run lock", flush=True)
+                _release(lock)
         finally:
             lock.close()
+
+
+def _release(lock: Any) -> None:
+    """Release the run lock. A failure here does not decide the build's
+    result: it means the session was lost, and the server releases a
+    session's locks when the session ends, as close() then makes sure."""
+    try:
+        lock.unlock()
+    except JobError as exc:
+        print(f"build-marts: warning: could not release the grocery run lock ({exc}); "
+              "it is released when the session closes", file=sys.stderr, flush=True)
+        return
+    print("build-marts: released the grocery run lock", flush=True)
 
 
 COUNTS_SQL = (
