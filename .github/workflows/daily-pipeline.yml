@@ -103,7 +103,7 @@ jobs:
           for name in FRED_API_KEY BLS_API_KEY; do
             [ -n "${!name}" ] || echo "::warning::$name is not set; the macro refresh will fail and be recorded as failed, the grocery load is not affected"
           done
-          [ -n "$KS_READ_ROLE" ] || echo "::warning::KS_READ_ROLE is not set; dbt will not grant the marts to the API's role, and the API will compute department figures from the landing tables"
+          [ -n "$KS_READ_ROLE" ] || echo "::warning::KS_READ_ROLE is not set; dbt will not grant the marts to the API's role, and the API will compute all summary figures from the landing tables"
           python3 - <<'PY'
           import os
           from urllib.parse import unquote, urlsplit
@@ -115,7 +115,7 @@ jobs:
           PY
 
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -137,7 +137,7 @@ jobs:
         run: git submodule update --init services/sim-engine services/etl
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip

@@ -50,6 +50,12 @@ bash scripts/acceptance.sh
 
 The first three cover `scripts/` and its unit tests in `tests/`, with
 the settings in `pyproject.toml`; the tests need no network or database.
+The setup script's tests run it with bash: on Windows they use Git for
+Windows' `usr\bin\bash.exe` (never System32's `bash.exe`) and skip, saying
+where they looked, when there is none. They hand the script stand-ins for
+curl, gcloud and cygpath through `KS_CURL_BIN`, `KS_GCLOUD_BIN` and
+`KS_CYGPATH_BIN`, and give it a PATH with no curl or gcloud on it, so they
+cannot reach GitHub or Google.
 The last command needs Docker with Compose v2 and takes several minutes. It
 removes this project's containers and volumes, the database volume included,
 when it starts and when it finishes.

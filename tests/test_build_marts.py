@@ -20,9 +20,10 @@ class FakeLock:
     """The run lock as a second session sees it: busy for the first
     ``busy`` tries, then free. Records what happened, in order."""
 
-    def __init__(self, events: list[str], busy: int = 0) -> None:
+    def __init__(self, events: list[str], busy: int = 0, unlock_fails: bool = False) -> None:
         self.events = events
         self.busy = busy
+        self.unlock_fails = unlock_fails
 
     def try_lock(self) -> bool:
         if self.busy:
@@ -33,6 +34,9 @@ class FakeLock:
         return True
 
     def unlock(self) -> None:
+        if self.unlock_fails:  # the idle session was dropped during the build
+            self.events.append("unlock failed")
+            raise daily_job.JobError("run lock query failed (OperationalError)")
         self.events.append("unlocked")
 
     def close(self) -> None:
@@ -118,3 +122,57 @@ def test_a_dbt_interpreter_that_does_not_exist_is_a_job_error(
     monkeypatch.setattr(daily_job, "ETL_DIR", tmp_path)
     with pytest.raises(daily_job.JobError, match="could not start /no/such/python"):
         daily_job._dbt_build("/no/such/python")
+
+
+def test_a_failed_unlock_after_a_successful_build_is_only_a_warning(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The marts are built. If the lock's session was dropped meanwhile,
+    the server has already released the lock, and closing the session
+    releases it in any case, so the job must not fail."""
+    use(monkeypatch, FakeLock(events, unlock_fails=True))
+    assert build() == 0
+    assert events[-2:] == ["unlock failed", "closed"]
+    err = capsys.readouterr().err
+    assert "warning" in err and "run lock query failed (OperationalError)" in err
+
+
+def test_a_failed_unlock_after_a_failed_build_keeps_the_builds_error(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    use(monkeypatch, FakeLock(events, unlock_fails=True), dbt_exit=1)
+    assert build() == daily_job.EXIT_FAILED
+    assert events[-1] == "closed"
+    assert "dbt build exited 1" in capsys.readouterr().err
+
+
+def test_the_lock_session_notices_a_dropped_connection_within_two_minutes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock's session sits idle for the whole dbt build. libpq's TCP
+    keepalives keep a quiet connection from being dropped along the way
+    and make a dead one fail within idle + interval * count seconds,
+    instead of after the system default of two hours or more."""
+    made: list[tuple[str, dict]] = []
+
+    def create_engine(url: str, **kwargs: object) -> object:
+        made.append((url, kwargs))
+        return object()
+
+    sqlalchemy = types.ModuleType("sqlalchemy")
+    sqlalchemy.create_engine = create_engine  # type: ignore[attr-defined]
+    db = types.ModuleType("src.db")
+    db.database_url_from_env = lambda: "postgresql+psycopg2://h/db"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sqlalchemy", sqlalchemy)
+    monkeypatch.setitem(sys.modules, "src.db", db)
+    monkeypatch.setattr(daily_job, "ETL_DIR", Path("/nowhere"))
+
+    daily_job._RunLock(1234)
+
+    assert len(made) == 1
+    args = made[0][1]["connect_args"]
+    assert args["keepalives"] == 1
+    assert args["keepalives_idle"] + args["keepalives_interval"] * args["keepalives_count"] <= 120
+
