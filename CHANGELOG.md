@@ -181,6 +181,10 @@ pins are part of this repository, so a pin change is listed as a change.
   these at LF-only stand-ins and run with no curl or gcloud on PATH and
   an unroutable proxy, and they use Git Bash's own bash on Windows or
   skip with a reason.
+- The dbt build's run-lock session uses TCP keepalives, and an unlock
+  that fails after a good build is a warning instead of a failed run
+  (the lost session's lock is already released). A failed build's own
+  error is no longer replaced by a failed unlock.
 - `scripts/setup_cloud_scheduler.sh` works under Git Bash on Windows:
   every file path given to curl and gcloud is converted with `cygpath -m`
   (Git for Windows' curl could not open the `/tmp` paths), a failing
