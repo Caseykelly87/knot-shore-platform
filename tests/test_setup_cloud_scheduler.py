@@ -136,6 +136,24 @@ printf '%s' "${STUB_HTTP_STATUS:-200}"
 
 SLEEP = '#!/bin/sh\necho "$*" >> "$STUB_LOG/sleep"\n'
 
+# Programs the script may reach the network with. None of them may be on
+# the PATH the tests give the script: curl and gcloud come only from the
+# stand-ins named by KS_CURL_BIN and KS_GCLOUD_BIN, so a call that does
+# not go through those settings fails instead of reaching GitHub or
+# Google. Windows ships a real curl.exe in System32, and Git for Windows
+# another in mingw64/bin, so both folders are left out on Windows.
+NETWORK_PROGRAMS = ("curl", "gcloud", "wget")
+# What the script and the stand-ins run besides those. A folder left out
+# for holding curl may also hold these (/usr/bin on Linux): they are
+# linked into a folder of their own.
+TOOLS = ("bash", "cat", "chmod", "cp", "grep", "ls", "mktemp", "rm", "sed", "stat", "tr")
+# A second barrier: a curl or gcloud that somehow ran anyway would send
+# its request to this proxy, an address reserved for documentation
+# (RFC 5737) that no network routes.
+UNROUTABLE_PROXY = "http://192.0.2.1:9"
+PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")
+
+
 def windows_bash_candidates(exec_path: str | None, environ: Mapping[str, str],
                             on_path: str | None,
                             exists: Callable[[str], bool]) -> list[str]:
@@ -209,6 +227,41 @@ def find_bash() -> tuple[str | None, str]:
 BASH, NO_BASH_REASON = find_bash()
 
 
+def holds_network_program(folder: str) -> bool:
+    return any((Path(folder) / f"{name}{ext}").exists()
+               for name in NETWORK_PROGRAMS for ext in ("", ".exe", ".cmd", ".bat"))
+
+
+def offline_path(first: Path, tools: Path) -> str:
+    """A PATH with the given folder first, then the folders of the current
+    PATH (and bash's own) that hold no network program, then a folder of
+    links to the TOOLS found only in the folders left out. Last, so that
+    a wrapper earlier on PATH that hands over to the next program of the
+    same name still finds one."""
+    assert BASH is not None
+    folders = [str(Path(BASH).parent), *os.environ.get("PATH", "").split(os.pathsep)]
+    keep: list[str] = []
+    dropped: list[str] = []
+    for folder in folders:
+        if folder and folder not in keep + dropped:
+            (dropped if holds_network_program(folder) else keep).append(folder)
+    tools.mkdir()
+    for tool in TOOLS:
+        source = shutil.which(tool, path=os.pathsep.join(dropped))
+        if source is not None:
+            try:
+                (tools / Path(source).name).symlink_to(source)
+            except OSError:
+                pass  # fine if a kept folder has it, checked below
+    path = os.pathsep.join([str(first), *keep, str(tools)])
+    for tool in TOOLS:
+        if shutil.which(tool, path=path) is None:
+            pytest.skip(f"{tool} is not available without curl beside it")
+    for name in NETWORK_PROGRAMS:
+        assert shutil.which(name, path=path) is None, f"{name} is on the test PATH"
+    return path
+
+
 def write_stand_in(path: Path, text: str) -> None:
     """LF line endings on every platform: Python would write CRLF on
     Windows, and bash reads the CR as part of each line."""
@@ -220,16 +273,28 @@ def write_stand_in(path: Path, text: str) -> None:
 def stubs(tmp_path: Path) -> dict[str, str]:
     if BASH is None:
         pytest.skip(NO_BASH_REASON)
-    bin_dir = tmp_path / "bin"
+    bin_dir = tmp_path / "bin"  # on PATH: only the sleep stand-in
+    stand_ins = tmp_path / "stand-ins"  # never on PATH
     log = tmp_path / "log"
-    bin_dir.mkdir()
-    log.mkdir()
-    for name, text in (("gcloud", GCLOUD), ("curl", CURL), ("sleep", SLEEP)):
-        write_stand_in(bin_dir / name, text)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("STUB_")}
-    env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", STUB_LOG=str(log),
-               STUB_PROJECT="knot-shore", TMPDIR=str(tmp_path / "tmp"))
-    (tmp_path / "tmp").mkdir()
+    for folder in (bin_dir, stand_ins, log, tmp_path / "tmp"):
+        folder.mkdir()
+    write_stand_in(bin_dir / "sleep", SLEEP)
+    write_stand_in(stand_ins / "gcloud", GCLOUD)
+    write_stand_in(stand_ins / "curl", CURL)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("STUB_", "KS_")) and k.upper() not in (*PROXY_VARS, "NO_PROXY")}
+    env.update(PATH=offline_path(bin_dir, tmp_path / "tools"), STUB_LOG=str(log),
+               STUB_PROJECT="knot-shore", TMPDIR=str(tmp_path / "tmp"),
+               KS_CURL_BIN=(stand_ins / "curl").as_posix(),
+               KS_GCLOUD_BIN=(stand_ins / "gcloud").as_posix(),
+               # Absent unless a test writes it: no cygpath, as on Linux.
+               KS_CYGPATH_BIN=(stand_ins / "cygpath").as_posix())
+    # Windows reads environment names in any case; elsewhere curl reads
+    # the lower-case names (and only those for http).
+    for name in PROXY_VARS:
+        env[name] = UNROUTABLE_PROXY
+        if os.name != "nt":
+            env[name.lower()] = UNROUTABLE_PROXY
     return env
 
 
@@ -373,7 +438,7 @@ def test_a_shell_trace_does_not_print_the_token(stubs: dict[str, str]) -> None:
 def test_the_flags_file_is_private_and_removed_when_gcloud_fails(
     stubs: dict[str, str], tmp_path: Path
 ) -> None:
-    failing = Path(stubs["PATH"].split(os.pathsep)[0]) / "gcloud"
+    failing = Path(stubs["KS_GCLOUD_BIN"])
     text = failing.read_text(encoding="utf-8").replace(
         'case "$*" in', 'case "$*" in\n  "scheduler jobs create"*) '
         'stat -c %a "${flags%/*}" > "$STUB_LOG/dir-mode"; '
@@ -452,7 +517,7 @@ printf 'W:%s\n' "$2"
 def windows(stubs: dict[str, str]) -> dict[str, str]:
     """Git Bash on Windows: cygpath exists, and curl and gcloud are native
     programs that cannot open /tmp/... paths."""
-    write_stand_in(Path(stubs["PATH"].split(os.pathsep)[0]) / "cygpath", CYGPATH)
+    write_stand_in(Path(stubs["KS_CYGPATH_BIN"]), CYGPATH)
     return {**stubs, "STUB_NATIVE": "1"}
 
 
@@ -471,8 +536,7 @@ def test_native_programs_get_paths_they_can_open(windows: dict[str, str]) -> Non
 
 def test_without_the_conversion_a_native_curl_fails_as_reported(windows: dict[str, str]) -> None:
     """The stand-ins reproduce the owner's errors when handed /tmp paths."""
-    bin_dir = Path(windows["PATH"].split(os.pathsep)[0])
-    write_stand_in(bin_dir / "cygpath", "#!/bin/sh\nprintf '%s\\n' \"$2\"\n")
+    write_stand_in(Path(windows["KS_CYGPATH_BIN"]), "#!/bin/sh\nprintf '%s\\n' \"$2\"\n")
     done = run(windows)
     assert done.returncode == 1
     assert "could not read the workflow on main" in done.stderr
@@ -510,9 +574,46 @@ def test_the_gcloud_wrapper_runs_with_git_bash_path_conversion_on(
     assert "scheduler jobs create http" in log(windows, "gcloud")
 
 
+def test_every_curl_and_gcloud_call_reaches_a_stand_in(stubs: dict[str, str]) -> None:
+    """The tests must never reach GitHub or Google. A full run, --run-now
+    included, sends each of its curl and gcloud calls to the stand-ins
+    (which record them), with no curl or gcloud on PATH and every proxy
+    variable pointing at an address no network routes."""
+    for name in NETWORK_PROGRAMS:
+        assert shutil.which(name, path=stubs["PATH"]) is None
+    assert all(stubs[name] == UNROUTABLE_PROXY for name in PROXY_VARS)
+    done = run(stubs, "--run-now")
+    assert done.returncode == 0, done.stderr
+    curl = log(stubs, "curl").splitlines()
+    assert len(curl) == 2, curl
+    assert curl[0].endswith("https://raw.githubusercontent.com/Caseykelly87/knot-shore-platform"
+                            "/main/.github/workflows/daily-pipeline.yml")
+    assert curl[1].endswith("https://api.github.com/repos/Caseykelly87/knot-shore-platform"
+                            "/actions/workflows/daily-pipeline.yml")
+    gcloud = log(stubs, "gcloud").splitlines()
+    assert gcloud[0] == "config get-value project"
+    assert any(c.startswith("services list --enabled") for c in gcloud)
+    assert any(c.startswith("scheduler jobs create http") for c in gcloud)
+    assert any(c.startswith("scheduler jobs run") for c in gcloud)
+
+
+@pytest.mark.parametrize(("setting", "program"),
+                         [("KS_CURL_BIN", "curl"), ("KS_GCLOUD_BIN", "gcloud")])
+def test_a_run_that_bypasses_a_stand_in_stops_before_any_request(
+    stubs: dict[str, str], setting: str, program: str
+) -> None:
+    """Without the setting the script looks for the real program on PATH,
+    and the tests' PATH has none: it stops at once and nothing is sent."""
+    env = {k: v for k, v in stubs.items() if k != setting}
+    done = run(env)
+    assert done.returncode == 1
+    assert f"{program} is not on PATH" in done.stderr
+    assert log(stubs, "curl") == "" and log(stubs, "gcloud") == ""
+
+
 def test_the_stand_ins_have_unix_line_endings(stubs: dict[str, str]) -> None:
-    for name in ("curl", "gcloud", "sleep"):
-        path = Path(stubs["PATH"].split(os.pathsep)[0]) / name
+    for path in (Path(stubs["KS_CURL_BIN"]), Path(stubs["KS_GCLOUD_BIN"]),
+                 Path(stubs["PATH"].split(os.pathsep)[0]) / "sleep"):
         assert b"\r" not in path.read_bytes(), path
 
 
