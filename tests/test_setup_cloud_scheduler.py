@@ -25,7 +25,7 @@ GCLOUD = r'''#!/usr/bin/env bash
 # cannot open it.
 if [ "${STUB_NATIVE:-0}" = 1 ] \
     && { [ -n "${MSYS_NO_PATHCONV:-}" ] || [ "${MSYS2_ARG_CONV_EXCL:-}" = "*" ]; }; then
-  sdk='C:\\c\\Users\\Casey\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk'
+  sdk='C:\\c\\Users\\owner\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk'
   echo "c:\\python312\\python.exe: can't open file '$sdk\\lib\\gcloud.py':" \
     "[Errno 2] No such file or directory" >&2
   exit 2
