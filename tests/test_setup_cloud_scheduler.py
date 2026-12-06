@@ -11,7 +11,8 @@ import os
 import re
 import shutil
 import subprocess
-from pathlib import Path
+from collections.abc import Callable, Mapping
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -135,23 +136,96 @@ printf '%s' "${STUB_HTTP_STATUS:-200}"
 
 SLEEP = '#!/bin/sh\necho "$*" >> "$STUB_LOG/sleep"\n'
 
-# The bash on PATH, by full path. On Windows a bare "bash" given to
-# subprocess resolves to System32's WSL launcher before PATH is searched.
-BASH = shutil.which("bash")
+def windows_bash_candidates(exec_path: str | None, environ: Mapping[str, str],
+                            on_path: str | None,
+                            exists: Callable[[str], bool]) -> list[str]:
+    """Where Git Bash's bash.exe may be, most likely first. Always the
+    bash in Git's usr/bin: Git's bin/bash.exe is a launcher that puts
+    mingw64/bin, which holds a real curl.exe, at the front of PATH, and
+    System32's bash.exe is the WSL launcher, which runs a Linux bash that
+    cannot read Windows paths."""
+    def usr_bin_bash(root: PureWindowsPath) -> str:
+        return str(root / "usr" / "bin" / "bash.exe")
+
+    found: list[str] = []
+    if exec_path:  # <git>/mingw64/libexec/git-core
+        git_core = PureWindowsPath(exec_path)
+        if len(git_core.parents) > 3:
+            found.append(usr_bin_bash(git_core.parents[2]))
+    for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        if environ.get(var):
+            found.append(usr_bin_bash(PureWindowsPath(environ[var], "Git")))
+    if environ.get("LOCALAPPDATA"):
+        found.append(usr_bin_bash(PureWindowsPath(environ["LOCALAPPDATA"], "Programs", "Git")))
+    if on_path:
+        bash = PureWindowsPath(on_path)
+        system_root = PureWindowsPath(environ.get("SystemRoot", r"C:\Windows"))
+        lowered = str(bash).lower()
+        if not lowered.startswith(str(system_root).lower()) and "windowsapps" not in lowered:
+            inner = usr_bin_bash(bash.parent.parent)
+            found.append(inner if bash.parent.name.lower() == "bin" and exists(inner)
+                         else str(bash))
+    unique: list[str] = []
+    for path in found:
+        if path.lower() not in (seen.lower() for seen in unique):
+            unique.append(path)
+    return unique
+
+
+def find_bash() -> tuple[str | None, str]:
+    """A bash that starts and runs a command, by full path, or None and the
+    reason. On Windows a bare "bash" given to subprocess resolves to
+    System32's WSL launcher before PATH is searched."""
+    if os.name == "nt":
+        exec_path = None
+        git = shutil.which("git")
+        if git:
+            try:
+                exec_path = subprocess.run([git, "--exec-path"], capture_output=True, text=True,
+                                           timeout=15, check=False).stdout.strip() or None
+            except (OSError, subprocess.SubprocessError):
+                exec_path = None
+        candidates = windows_bash_candidates(exec_path, os.environ, shutil.which("bash"),
+                                             os.path.exists)
+    else:
+        candidates = [path for path in (shutil.which("bash"),) if path]
+    for candidate in candidates:
+        if not os.path.exists(candidate):
+            continue
+        try:
+            probe = subprocess.run([candidate, "-c", "printf ok"], capture_output=True,
+                                   text=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0 and probe.stdout == "ok":
+            return candidate, ""
+    tried = ", ".join(candidates) or "nothing found"
+    hint = ""
+    if os.name == "nt":
+        hint = " (install Git for Windows; System32's bash.exe is never used)"
+    return None, f"no usable bash: tried {tried}{hint}"
+
+
+BASH, NO_BASH_REASON = find_bash()
+
+
+def write_stand_in(path: Path, text: str) -> None:
+    """LF line endings on every platform: Python would write CRLF on
+    Windows, and bash reads the CR as part of each line."""
+    path.write_text(text, encoding="utf-8", newline="\n")
+    path.chmod(0o755)
 
 
 @pytest.fixture
 def stubs(tmp_path: Path) -> dict[str, str]:
     if BASH is None:
-        pytest.skip("bash is not available")
+        pytest.skip(NO_BASH_REASON)
     bin_dir = tmp_path / "bin"
     log = tmp_path / "log"
     bin_dir.mkdir()
     log.mkdir()
     for name, text in (("gcloud", GCLOUD), ("curl", CURL), ("sleep", SLEEP)):
-        path = bin_dir / name
-        path.write_text(text, encoding="utf-8")
-        path.chmod(0o755)
+        write_stand_in(bin_dir / name, text)
     env = {k: v for k, v in os.environ.items() if not k.startswith("STUB_")}
     env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", STUB_LOG=str(log),
                STUB_PROJECT="knot-shore", TMPDIR=str(tmp_path / "tmp"))
@@ -162,7 +236,7 @@ def stubs(tmp_path: Path) -> dict[str, str]:
 def run(env: dict[str, str], *args: str, token: str = TOKEN,
         **extra: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([str(BASH), str(SCRIPT), *args], input=token + "\n", text=True,
-                          capture_output=True, env={**env, **extra}, check=False)
+                          capture_output=True, env={**env, **extra}, check=False, timeout=120)
 
 
 def log(env: dict[str, str], name: str) -> str:
@@ -291,7 +365,7 @@ def test_gcloud_never_writes_a_log_file_nor_debug_output(stubs: dict[str, str]) 
 
 def test_a_shell_trace_does_not_print_the_token(stubs: dict[str, str]) -> None:
     done = subprocess.run([str(BASH), "-x", str(SCRIPT)], input=TOKEN + "\n", text=True,
-                          capture_output=True, env=stubs, check=False)
+                          capture_output=True, env=stubs, check=False, timeout=120)
     assert done.returncode == 0, done.stderr
     assert TOKEN not in done.stdout + done.stderr
 
@@ -304,7 +378,7 @@ def test_the_flags_file_is_private_and_removed_when_gcloud_fails(
         'case "$*" in', 'case "$*" in\n  "scheduler jobs create"*) '
         'stat -c %a "${flags%/*}" > "$STUB_LOG/dir-mode"; '
         'stat -c %a "$flags" > "$STUB_LOG/file-mode"; exit 1 ;;', 1)
-    failing.write_text(text, encoding="utf-8")
+    write_stand_in(failing, text)
     done = run(stubs)
     assert done.returncode != 0
     assert log(stubs, "dir-mode").strip() == "700"
@@ -378,9 +452,7 @@ printf 'W:%s\n' "$2"
 def windows(stubs: dict[str, str]) -> dict[str, str]:
     """Git Bash on Windows: cygpath exists, and curl and gcloud are native
     programs that cannot open /tmp/... paths."""
-    path = Path(stubs["PATH"].split(os.pathsep)[0]) / "cygpath"
-    path.write_text(CYGPATH, encoding="utf-8")
-    path.chmod(0o755)
+    write_stand_in(Path(stubs["PATH"].split(os.pathsep)[0]) / "cygpath", CYGPATH)
     return {**stubs, "STUB_NATIVE": "1"}
 
 
@@ -400,7 +472,7 @@ def test_native_programs_get_paths_they_can_open(windows: dict[str, str]) -> Non
 def test_without_the_conversion_a_native_curl_fails_as_reported(windows: dict[str, str]) -> None:
     """The stand-ins reproduce the owner's errors when handed /tmp paths."""
     bin_dir = Path(windows["PATH"].split(os.pathsep)[0])
-    (bin_dir / "cygpath").write_text("#!/bin/sh\nprintf '%s\\n' \"$2\"\n", encoding="utf-8")
+    write_stand_in(bin_dir / "cygpath", "#!/bin/sh\nprintf '%s\\n' \"$2\"\n")
     done = run(windows)
     assert done.returncode == 1
     assert "could not read the workflow on main" in done.stderr
@@ -436,3 +508,25 @@ def test_the_gcloud_wrapper_runs_with_git_bash_path_conversion_on(
     assert done.returncode == 0, done.stderr
     assert "can't open file" not in done.stderr
     assert "scheduler jobs create http" in log(windows, "gcloud")
+
+
+def test_the_stand_ins_have_unix_line_endings(stubs: dict[str, str]) -> None:
+    for name in ("curl", "gcloud", "sleep"):
+        path = Path(stubs["PATH"].split(os.pathsep)[0]) / name
+        assert b"\r" not in path.read_bytes(), path
+
+
+def test_git_bash_is_found_and_system32_bash_is_never_used() -> None:
+    environ = {"ProgramFiles": r"C:\Program Files", "SystemRoot": r"C:\Windows",
+               "LOCALAPPDATA": r"C:\Users\someone\AppData\Local"}
+    found = windows_bash_candidates(
+        r"C:/Program Files/Git/mingw64/libexec/git-core", environ,
+        r"C:\Windows\System32\bash.exe", lambda _: True)
+    assert found == [r"C:\Program Files\Git\usr\bin\bash.exe",
+                     r"C:\Users\someone\AppData\Local\Programs\Git\usr\bin\bash.exe"]
+    # Git's bin\bash.exe launcher on PATH: its usr\bin\bash.exe instead.
+    assert windows_bash_candidates(None, {}, r"D:\Tools\Git\bin\bash.exe",
+                                   lambda _: True) == [r"D:\Tools\Git\usr\bin\bash.exe"]
+    assert windows_bash_candidates(
+        None, {}, r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps\bash.exe",
+        lambda _: True) == []
