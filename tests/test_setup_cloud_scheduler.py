@@ -631,3 +631,13 @@ def test_git_bash_is_found_and_system32_bash_is_never_used() -> None:
     assert windows_bash_candidates(
         None, {}, r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps\bash.exe",
         lambda _: True) == []
+
+
+def test_a_setting_that_names_a_missing_program_is_reported_by_name(
+    stubs: dict[str, str], tmp_path: Path
+) -> None:
+    missing = (tmp_path / "no-such-curl").as_posix()
+    done = run(stubs, KS_CURL_BIN=missing)
+    assert done.returncode == 1
+    assert f"KS_CURL_BIN names {missing}, which cannot be run" in done.stderr
+    assert log(stubs, "gcloud") == ""
