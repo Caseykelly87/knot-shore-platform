@@ -591,13 +591,23 @@ def _run_lock_session(key: int) -> Any:
     return _RunLock(key)
 
 
+# dbt --vars for the build, as YAML or JSON. Only the compose stack's
+# short knot-shore mode sets it: its window holds a few weeks, and the
+# warehouse's published totals (expected_net_sales_by_chain) cover whole
+# years of a chain, so that mode replaces them. Production never sets it.
+DBT_VARS_ENV = "KS_DBT_VARS"
+
+
 def _dbt_build(dbt_python: str) -> int:
-    """``run_dbt.py build`` in the ETL's warehouse folder; dbt's output
-    goes straight to this process's output."""
+    """``run_dbt.py build`` in the ETL's warehouse folder, with
+    ``--vars $KS_DBT_VARS`` when that is set; dbt's output goes straight
+    to this process's output."""
+    command = [dbt_python, "run_dbt.py", "build"]
+    extra = os.environ.get(DBT_VARS_ENV, "").strip()
+    if extra:
+        command += ["--vars", extra]
     try:
-        return subprocess.run(
-            [dbt_python, "run_dbt.py", "build"], cwd=ETL_DIR / "warehouse", check=False,
-        ).returncode
+        return subprocess.run(command, cwd=ETL_DIR / "warehouse", check=False).returncode
     except OSError as exc:
         raise JobError(f"could not start {dbt_python} ({type(exc).__name__})") from None
 
