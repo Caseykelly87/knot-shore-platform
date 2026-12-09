@@ -19,6 +19,9 @@
 #    SIM_PYTHON (an interpreter with the sim installed) and ETL_PYTHON
 #    (one with the ETL's runtime pins) and takes about two to four
 #    minutes on two cores.
+#    The API's fixtures folder may also hold trade_area_profiles.csv, a
+#    copy of the ETL's config/profiles/trade_area_profiles.csv that orders
+#    trade areas in file mode; it must equal the ETL's file.
 # 2. The portal generates its API types from a copy of the API's OpenAPI
 #    document. Fail if the portal's copy differs from the API's file.
 #
@@ -37,6 +40,10 @@ esac
 etl=services/etl/data/processed/canonical
 api=services/api/app/fixtures
 files="store_daily_metrics.parquet department_daily_metrics.parquet anomaly_flags.parquet dim_stores.parquet detection_quality.json"
+# Copies of ETL files the API keeps beside its fixtures: name in the
+# fixtures folder, then the ETL's file.
+profiles_copy=trade_area_profiles.csv
+profiles_source=services/etl/config/profiles/trade_area_profiles.csv
 # The frozen window both copies were built from, and the seeds: training
 # 42, holdout 43.
 window_start=2024-01-01
@@ -62,16 +69,17 @@ fi
 # stripped. Parquet is binary and hashed as is.
 file_hash() {
   case "$1" in
-    *.json) sed 's/\r$//' "$1" | sha256sum ;;
+    *.json|*.csv) sed 's/\r$//' "$1" | sha256sum ;;
     *) sha256sum < "$1" ;;
   esac | cut -d' ' -f1
 }
 
 status=0
 
-# complete_set <label> <chain> <dir>: the five files, and nothing else.
+# complete_set <label> <chain> <dir> [allowed copy]: the five files, and
+# nothing else but the named copy.
 complete_set() {
-  local label=$1 chain=$2 dir=$3 f path ok=1
+  local label=$1 chain=$2 dir=$3 allowed=${4:-} f path ok=1
   for f in $files; do
     if [ ! -f "$dir/$f" ]; then
       echo "MISSING    $chain $f ($dir)"
@@ -79,20 +87,36 @@ complete_set() {
     fi
   done
   for path in "$dir"/*; do
-    case " $files " in
+    case " $files $allowed " in
       *" $(basename "$path") "*) ;;
       *) echo "UNEXPECTED $path"; ok=0 ;;
     esac
   done
   if [ "$ok" = 1 ]; then
-    echo "OK         $label ($chain): the five files, nothing else"
+    echo "OK         $label ($chain): the five files, nothing else${allowed:+ but $allowed}"
   else
     status=1
   fi
 }
 
 complete_set "ETL canonical files" "$etl_chain" "$etl"
-complete_set "API fixtures" "$api_chain" "$api"
+complete_set "API fixtures" "$api_chain" "$api" "$profiles_copy"
+
+if [ -f "$api/$profiles_copy" ]; then
+  if [ ! -f "$profiles_source" ]; then
+    echo "MISSING    $profiles_source (the API keeps a copy in $api)"
+    status=1
+  else
+    a=$(file_hash "$api/$profiles_copy")
+    b=$(file_hash "$profiles_source")
+    if [ "$a" = "$b" ]; then
+      echo "MATCH      $profiles_copy  $a"
+    else
+      echo "MISMATCH   $profiles_copy  api $a  etl $b"
+      status=1
+    fi
+  fi
+fi
 
 # build <chain> <rules file or ""> <dir>: both seeds' trees with the sim,
 # then the canonical files with the ETL into <dir>.
