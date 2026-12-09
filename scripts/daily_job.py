@@ -34,10 +34,11 @@ Commands::
     counts                                       row counts as one line
     clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
     warm --api-url URL                           wait for the API's /health
-    revalidate --portal-url URL [--through D]    clear the portal's cached pages, then
-                                                 render and check each page in PAGES_TO_WARM
+    revalidate --portal-url URL --api-url URL [--through D]
+                                                 clear the portal's cached pages, then render
+                                                 and check each page in the warm list
     verify --api-url URL --portal-url URL --through D [--run-id N]
-                                                 check the API and every page in PAGES_TO_WARM
+                                                 check the API and every page in the warm list
     macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
                                                  refresh failures in a row
     mark-failed --run-ids IDS --reason TEXT [--trigger NAME]
@@ -45,6 +46,10 @@ Commands::
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
 run lock (nothing was loaded; not a failure of this run).
+
+The warm list is read from the API at run time (``warm_list``): the five
+index and insight pages, then a drilldown for every store in
+``/summary/stores`` and every department in ``/summary/departments``.
 
 ``load``, ``replace`` and ``mark-failed`` take the run's trigger from
 ``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
@@ -65,12 +70,15 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 BUSINESS_TIMEZONE = ZoneInfo("America/Chicago")
@@ -808,12 +816,20 @@ class RevalidationLog:
         self.reclears = 0
         self.retries = 0
         self.fallback_pages: list[str] = []
+        self.pages: int | None = None
+        self._lock = threading.Lock()
+
+    def retried(self) -> None:
+        """Count one repeated request; pages are warmed from several threads."""
+        with self._lock:
+            self.retries += 1
 
     def write(self) -> None:
         _github_output({
             "revalidate_reclears": self.reclears,
             "revalidate_retries": self.retries,
             "revalidate_fallback_pages": " ".join(self.fallback_pages),
+            "revalidate_pages": "" if self.pages is None else self.pages,
         })
 
 
@@ -843,30 +859,40 @@ def _clear_portal(portal_url: str, secret: str, expected: date | None,
         if not retry or attempt == len(delays):
             raise JobError(message)
         print(f"revalidate: {message}, trying again in {delays[attempt]:g} s", flush=True)
-        log.retries += 1
+        log.retried()
         time.sleep(delays[attempt])
     raise JobError("revalidation did not succeed")
 
 
 def cmd_revalidate(args: argparse.Namespace) -> int:
-    """POST /api/revalidate with the secret as a bearer token, then render
-    and check every page in PAGES_TO_WARM. The route only clears the
-    portal's cache; it renders nothing. revalidate_decision says which
-    answers are waited out with the backoff (no answer, 502, 504, 409
-    run_in_progress) and which fail at once (401 and 503: the token or the
-    portal's setting is wrong; 409 upstream_serving_fixtures: the API is
-    not on its database). A page that renders from the portal's fixtures
-    or with another date is cached that way, so it leads to a re-clear and
-    a second pass over every page (RECLEAR_WAIT_BUDGET_SECONDS)."""
+    """POST /api/revalidate with the secret as a bearer token, read the
+    warm list from the API, then render and check every page on it. The
+    route only clears the portal's cache; it renders nothing.
+    revalidate_decision says which answers are waited out with the
+    backoff (no answer, 502, 504, 409 run_in_progress) and which fail at
+    once (401 and 503: the token or the portal's setting is wrong; 409
+    upstream_serving_fixtures: the API is not on its database). A page
+    that renders from the portal's fixtures or with another date is
+    cached that way, so it leads to a re-clear and a second pass over
+    every page (RECLEAR_WAIT_BUDGET_SECONDS). The list is read once, after
+    the first clear: the portal has just woken the API, and the data does
+    not change during the run."""
     secret = os.environ.get("REVALIDATE_SECRET")
     if not secret:
         raise JobError("REVALIDATE_SECRET is not set")
     log = RevalidationLog()
     try:
         through = _clear_portal(args.portal_url, secret, args.through, log)
+        pages = warm_list(args.api_url)
+        log.pages = len(pages)
+        stores = sum(p.startswith("/stores/") for p in pages)
+        departments = sum(p.startswith("/departments/") for p in pages)
+        print(f"revalidate: warming {len(pages)} pages ({len(INDEX_PAGES)} index pages, "
+              f"{stores} stores, {departments} departments) from the API's lists, the first "
+              f"alone, then {PAGE_CONCURRENCY} at a time", flush=True)
         waits = reclear_waits()
         while True:
-            wrong = warm_pages(args.portal_url, through, log)
+            wrong = warm_pages(args.portal_url, through, log, pages)
             if not wrong:
                 break
             for page in wrong:
@@ -898,38 +924,62 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
 # /about/detection-quality. Either carries data-source and data-through.
 FRESHNESS_ATTRS = re.compile(r'<[^>]*\sdata-source="[^"]*"[^>]*>')
 
-# The portal's prerendered data pages, as listed in PAGES_TO_WARM in the
-# portal's lib/warm-pages.ts: the five index and insight pages, then every
-# store and department drilldown. The revalidate route only clears the
-# cache; the caller renders these pages and checks what they were built
-# from. The scheduled workflow checks out only the sim and the ETL, so the
-# list is copied here, as literal strings; scripts/check_platform_readme.py
-# fails if this copy and the pinned portal's list differ.
-PAGES_TO_WARM = (
-    "/",
-    "/stores",
-    "/departments",
-    "/exceptions",
-    "/about/detection-quality",
-    "/stores/1",
-    "/stores/2",
-    "/stores/3",
-    "/stores/4",
-    "/stores/5",
-    "/stores/6",
-    "/stores/7",
-    "/stores/8",
-    "/departments/1",
-    "/departments/2",
-    "/departments/3",
-    "/departments/4",
-    "/departments/5",
-    "/departments/6",
-    "/departments/7",
-    "/departments/8",
-    "/departments/9",
-    "/departments/10",
-)
+# The pages a run warms and checks: these five index and insight pages,
+# then a drilldown for every store the API lists in /summary/stores and
+# every department in /summary/departments. The list is read from the API
+# at run time, never from the portal's build: a store that opened after
+# the portal's last build is listed by the API from its opening day, and
+# the portal renders its page on the first request. A store that has not
+# opened yet is in no list, so its page is neither warmed nor checked.
+INDEX_PAGES = ("/", "/stores", "/departments", "/exceptions", "/about/detection-quality")
+# Pages rendered at once after the first. Each store page makes about one
+# uncached API request (the store dimension is shared under the data tag),
+# so four renders keep the API, which runs one instance with a request
+# concurrency of 8 and a database pool of 2 plus 1 overflow, within its
+# limits; beyond four the renders were CPU-bound in a local measurement.
+PAGE_CONCURRENCY = 4
+
+
+def _ids(payload: dict, key: str, field: str, what: str) -> list[int]:
+    rows = payload.get(key)
+    if not isinstance(rows, list) or not rows:
+        raise JobError(f"{what} lists no {key}")
+    ids: set[int] = set()
+    for row in rows:
+        value = row.get(field) if isinstance(row, dict) else None
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise JobError(f"{what} has a row without an integer {field}")
+        ids.add(value)
+    return sorted(ids)
+
+
+def warm_list(api_url: str) -> tuple[str, ...]:
+    """The pages to warm and check, from the API's store and department
+    lists, store and department ids in ascending order."""
+    base = api_url.rstrip("/")
+    stores = _ids(_get_json(base + "/summary/stores", "the API's /summary/stores"),
+                  "stores", "store_id", "the API's /summary/stores")
+    departments = _ids(
+        _get_json(base + "/summary/departments", "the API's /summary/departments"),
+        "departments", "department_id", "the API's /summary/departments")
+    return (*INDEX_PAGES, *(f"/stores/{n}" for n in stores),
+            *(f"/departments/{n}" for n in departments))
+
+
+_Result = TypeVar("_Result")
+
+
+def _each_page(pages: Sequence[str], visit: Callable[[str], _Result]) -> list[_Result]:
+    """``visit`` every page: the first alone, since after a clear it wakes
+    the API and the database once, then the rest PAGE_CONCURRENCY at a
+    time. Results come back in the list's order."""
+    if not pages:
+        return []
+    first = visit(pages[0])
+    with ThreadPoolExecutor(max_workers=PAGE_CONCURRENCY) as pool:
+        return [first, *pool.map(visit, pages[1:])]
+
+
 PAGE_ATTEMPTS = 3
 
 
@@ -949,19 +999,21 @@ def _describe(status: int, attrs: dict[str, str]) -> str:
     return "no element with data-source"
 
 
-def warm_pages(portal_url: str, through: str, log: RevalidationLog) -> list[str]:
-    """Render every page in PAGES_TO_WARM once, right after a clear, and
+def warm_pages(portal_url: str, through: str, log: RevalidationLog,
+               pages: Sequence[str]) -> list[str]:
+    """Render every page in ``pages`` once, right after a clear, and
     return the pages that answered 200 but were not built from the
     database through ``through`` (each as "path (what it showed)"): the
     portal now caches that render, so trying the page again cannot help;
     the caller clears again. No answer, 502 or 504 is waited out with the
     job's backoff, and any other status gets PAGE_ATTEMPTS tries; a page
     that still answers an error, or has no element saying what it was
-    built from, fails the step."""
+    built from, fails the step. Each page's time, retries included, is
+    logged."""
     delays = _delays()
-    wrong: list[str] = []
-    broken: list[str] = []
-    for path in PAGES_TO_WARM:
+
+    def visit(path: str) -> tuple[str, int, dict[str, str]]:
+        started = time.monotonic()
         tries = 0
         for attempt in range(len(delays) + 1):
             status, attrs = _page_freshness(portal_url, path)
@@ -973,15 +1025,27 @@ def warm_pages(portal_url: str, through: str, log: RevalidationLog) -> list[str]
                 break
             print(f"page {path}: {_describe(status, attrs)}, trying again in "
                   f"{delays[attempt]:g} s", flush=True)
-            log.retries += 1
+            log.retried()
             time.sleep(delays[attempt])
+        elapsed = round((time.monotonic() - started) * 1000)
+        found = _describe(status, attrs)
+        if status == 200 and attrs.get("data-source") == "database" \
+                and attrs.get("data-through") == through:
+            print(f"page {path}: database through {through} ({elapsed} ms)", flush=True)
+        elif status == 200 and attrs:
+            print(f"page {path}: {found}, cached by the portal until the next clear "
+                  f"({elapsed} ms)", flush=True)
+        else:
+            print(f"page {path}: {found} ({elapsed} ms)", flush=True)
+        return path, status, attrs
+
+    wrong: list[str] = []
+    broken: list[str] = []
+    for path, status, attrs in _each_page(pages, visit):
         found = _describe(status, attrs)
         if status != 200 or not attrs:
             broken.append(f"{path} ({found})")
-        elif attrs.get("data-source") == "database" and attrs.get("data-through") == through:
-            print(f"page {path}: database through {through}")
-        else:
-            print(f"page {path}: {found}, cached by the portal until the next clear", flush=True)
+        elif not (attrs.get("data-source") == "database" and attrs.get("data-through") == through):
             wrong.append(f"{path} ({found})")
     if broken:
         raise JobError(f"portal pages not built from the database through {through}: "
@@ -989,30 +1053,35 @@ def warm_pages(portal_url: str, through: str, log: RevalidationLog) -> list[str]
     return wrong
 
 
-def check_pages(portal_url: str, through: str) -> None:
-    """GET every page in PAGES_TO_WARM; each must answer 200 and say it was
+def check_pages(portal_url: str, through: str, pages: Sequence[str]) -> None:
+    """GET every page in ``pages``; each must answer 200 and say it was
     built from the database through ``through``. No answer, 502 or 504 is
     waited out with the job's backoff; any other problem gets
-    PAGE_ATTEMPTS tries in all, then the step fails."""
+    PAGE_ATTEMPTS tries in all, then the step fails. The first page is
+    read alone, the rest PAGE_CONCURRENCY at a time."""
     delays = _delays()
-    problems: list[str] = []
-    for path in PAGES_TO_WARM:
+
+    def visit(path: str) -> str | None:
+        started = time.monotonic()
         tries = 0
         for attempt in range(len(delays) + 1):
             status, attrs = _page_freshness(portal_url, path)
             ok = (status == 200 and attrs.get("data-source") == "database"
                   and attrs.get("data-through") == through)
             if ok:
-                print(f"page {path}: database through {through}")
-                break
+                elapsed = round((time.monotonic() - started) * 1000)
+                print(f"page {path}: database through {through} ({elapsed} ms)", flush=True)
+                return None
             if status not in TRANSIENT_STATUSES:
                 tries += 1
             found = _describe(status, attrs)
             if attempt == len(delays) or tries == PAGE_ATTEMPTS:
-                problems.append(f"{path} ({found})")
-                break
+                return f"{path} ({found})"
             print(f"page {path}: {found}, trying again in {delays[attempt]:g} s", flush=True)
             time.sleep(delays[attempt])
+        return f"{path} (no answer)"
+
+    problems = [problem for problem in _each_page(pages, visit) if problem]
     if problems:
         raise JobError(f"portal pages not built from the database through {through}: "
                        + "; ".join(problems))
@@ -1034,8 +1103,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if last_run.get("status") != "succeeded":
         raise JobError(f"the API's last run is {last_run.get('status')!r}, expected 'succeeded'")
     print(f"verify: the API serves the database through {through} (run {last_run.get('run_id')})")
-    check_pages(args.portal_url, through)
-    print(f"verify: every warmed portal page shows the database through {through}")
+    pages = warm_list(args.api_url)
+    check_pages(args.portal_url, through, pages)
+    print(f"verify: all {len(pages)} pages the API lists show the database through {through}")
     return 0
 
 
@@ -1167,6 +1237,7 @@ def build_parser() -> argparse.ArgumentParser:
     warm.add_argument("--api-url", required=True)
     reval = sub.add_parser("revalidate")
     reval.add_argument("--portal-url", required=True)
+    reval.add_argument("--api-url", required=True)
     reval.add_argument("--through", type=_iso)
     verify = sub.add_parser("verify")
     verify.add_argument("--api-url", required=True)
