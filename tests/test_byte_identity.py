@@ -1,0 +1,170 @@
+"""check_byte_identity.sh compares each copy with the file it copies, like
+with like: the ETL commits the reference chain's canonical files and the
+API bundles the live chain's, so the two folders are different chains and
+are never compared with each other. Each set is compared with a fresh
+build of its own chain (``--rebuild``), here with stand-in sim and ETL
+interpreters that write files whose content names the chain and seed."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check_byte_identity.sh"
+FILES = ("store_daily_metrics.parquet", "department_daily_metrics.parquet",
+         "anomaly_flags.parquet", "dim_stores.parquet", "detection_quality.json")
+BASH = shutil.which("bash")
+pytestmark = pytest.mark.skipif(BASH is None, reason="needs bash")
+
+# Stand-in sim: init writes a manifest naming the chain and seed into the
+# output folder; backfill checks the window it was asked for.
+SIM = """#!/usr/bin/env bash
+set -e
+[ "$1" = -m ] && [ "$2" = knot_shore ] || exit 9
+cmd=$3; shift 3
+while [ $# -gt 0 ]; do
+  case $1 in
+    --chain) chain=$2; shift 2 ;;
+    --seed) seed=$2; shift 2 ;;
+    --output) out=$2; shift 2 ;;
+    --start-date) start=$2; shift 2 ;;
+    --days) days=$2; shift 2 ;;
+    *) exit 8 ;;
+  esac
+done
+mkdir -p "$out"
+case $cmd in
+  init) echo "$chain $seed" > "$out/manifest" ;;
+  backfill) [ "$start $days" = "2024-01-01 731" ] || exit 7 ;;
+  *) exit 6 ;;
+esac
+"""
+
+# Stand-in ETL: build_canonical_fixtures.py writes the five files, each
+# holding the training tree's chain and seed, the rules file it was
+# given (or "default") and the holdout tree's seed.
+ETL = """#!/usr/bin/env bash
+set -e
+[ "$1" = scripts/build_canonical_fixtures.py ] || exit 9
+shift
+rules=default
+while [ $# -gt 0 ]; do
+  case $1 in
+    --sim-output-root) train=$2; shift 2 ;;
+    --output-dir) out=$2; shift 2 ;;
+    --rules-path) rules=$2; shift 2 ;;
+    --training-seed|--holdout-seed) shift 2 ;;
+    --holdout-sim-output-root) holdout=$2; shift 2 ;;
+    *) exit 8 ;;
+  esac
+done
+mkdir -p "$out"
+holdout_seed=$(cut -d' ' -f2 "$holdout/manifest")
+for f in store_daily_metrics.parquet department_daily_metrics.parquet \\
+    anomaly_flags.parquet dim_stores.parquet detection_quality.json; do
+  printf '%s %s %s %s\\n' "$f" "$(cat "$train/manifest")" "$rules" "$holdout_seed" \\
+    > "$out/$f"
+done
+"""
+
+
+def content(name: str, chain: str, rules: str) -> str:
+    return f"{name} {chain} 42 {rules} 43\n"
+
+
+def repo(tmp_path: Path, api_chain: str = "knot-shore") -> Path:
+    """A platform checkout with the script and the submodule files it reads:
+    the ETL's reference-8 canonical files and the API's knot-shore fixtures,
+    each as the stand-ins would build them."""
+    root = tmp_path / "platform"
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy(SCRIPT, root / "scripts" / SCRIPT.name)
+    etl = root / "services" / "etl"
+    (etl / "data" / "processed" / "canonical").mkdir(parents=True)
+    (etl / "src").mkdir()
+    (etl / "src" / "grocery_load.py").write_text('CANONICAL_CHAIN_ID = "reference-8"\n')
+    rules = "config/chains/knot-shore/detection_rules.yaml"
+    (etl / "config" / "chains" / "knot-shore").mkdir(parents=True)
+    (etl / rules).write_text("rules: {}\n")
+    api = root / "services" / "api"
+    (api / "app" / "fixtures").mkdir(parents=True)
+    (api / "tests" / "contracts").mkdir(parents=True)
+    (api / "tests" / "contracts" / "etl_contract.json").write_text(json.dumps(
+        {"fixtures": {"chain_id": api_chain, "detection_rules": {"file": rules}}}))
+    for name in FILES:
+        (etl / "data" / "processed" / "canonical" / name).write_text(
+            content(name, "reference-8", "default"))
+        (api / "app" / "fixtures" / name).write_text(content(name, "knot-shore", rules))
+    (api / "openapi.json").write_text("{}\n")
+    (root / "services" / "portal" / "openapi").mkdir(parents=True)
+    (root / "services" / "portal" / "openapi" / "economic-data-api.json").write_text("{}\n")
+    return root
+
+
+def run(root: Path, *args: str, stand_ins: bool = True) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("SIM_PYTHON", "ETL_PYTHON")}
+    if stand_ins:
+        bin_dir = root.parent / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for name, body in (("sim-python", SIM), ("etl-python", ETL)):
+            path = bin_dir / name
+            path.write_text(body, newline="\n")
+            path.chmod(0o755)
+        env |= {"SIM_PYTHON": str(bin_dir / "sim-python"),
+                "ETL_PYTHON": str(bin_dir / "etl-python")}
+    assert BASH is not None
+    return subprocess.run([BASH, str(root / "scripts" / SCRIPT.name), *args], env=env,
+                          text=True, capture_output=True, timeout=120, check=False)
+
+
+def test_the_two_chains_files_are_not_compared_with_each_other(tmp_path: Path) -> None:
+    done = run(repo(tmp_path), stand_ins=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "MISMATCH" not in done.stdout
+    assert "ETL canonical files (reference-8): the five files" in done.stdout
+    assert "API fixtures (knot-shore): the five files" in done.stdout
+    assert "MATCH      openapi.json" in done.stdout
+
+
+def test_a_file_outside_the_set_still_fails(tmp_path: Path) -> None:
+    root = repo(tmp_path)
+    (root / "services" / "api" / "app" / "fixtures" / "extra.parquet").write_text("x")
+    done = run(root, stand_ins=False)
+    assert done.returncode == 1
+    assert "UNEXPECTED" in done.stdout and "extra.parquet" in done.stdout
+
+
+def test_a_missing_file_still_fails(tmp_path: Path) -> None:
+    root = repo(tmp_path)
+    (root / "services" / "etl" / "data" / "processed" / "canonical" / "dim_stores.parquet").unlink()
+    done = run(root, stand_ins=False)
+    assert done.returncode == 1
+    assert "MISSING    reference-8 dim_stores.parquet" in done.stdout
+
+
+def test_rebuild_compares_each_chain_with_its_own_copy(tmp_path: Path) -> None:
+    done = run(repo(tmp_path), "--rebuild")
+    assert done.returncode == 0, done.stdout + done.stderr
+    for name in FILES:
+        assert f"MATCH      reference-8 {name} (rebuilt = ETL" in done.stdout
+        assert f"MATCH      knot-shore {name} (rebuilt = API" in done.stdout
+
+
+def test_rebuild_names_the_chain_and_file_that_differ(tmp_path: Path) -> None:
+    root = repo(tmp_path)
+    (root / "services" / "api" / "app" / "fixtures" / "anomaly_flags.parquet").write_text("old")
+    done = run(root, "--rebuild")
+    assert done.returncode == 1
+    assert "MISMATCH   knot-shore anomaly_flags.parquet" in done.stdout
+    assert "MATCH      reference-8 anomaly_flags.parquet" in done.stdout
+
+
+def test_rebuild_needs_both_interpreters(tmp_path: Path) -> None:
+    done = run(repo(tmp_path), "--rebuild", stand_ins=False)
+    assert done.returncode == 2
+    assert "SIM_PYTHON" in done.stderr and "ETL_PYTHON" in done.stderr
