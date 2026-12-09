@@ -222,7 +222,8 @@ def test_status_reports_the_chain_the_database_holds(
         if "information_schema.columns" in sql:
             return [{"present": 1}]
         if "SELECT chain_id" in sql:
-            return [{"chain_id": "knot-shore", "run_id": 9}]
+            return [{"chain_id": "knot-shore", "run_id": 9, "status": "succeeded",
+                     "business_date_from": None}]
         if "FROM ops.pipeline_runs" in sql:
             return [{"run_id": 9, "status": "succeeded", "macro_status": None,
                      "business_date_from": None, "business_date_to": None, "rows_store": 25,

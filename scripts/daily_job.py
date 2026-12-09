@@ -366,9 +366,9 @@ def _chain(args: argparse.Namespace) -> str:
 
 def chain_problem(wanted: str, recorded: str | None, *, has_rows: bool) -> str | None:
     """Why loading ``wanted`` into a database would be wrong, or None.
-    ``recorded`` is the chain of the latest successful run that named
-    one (the ETL's rule); ``has_rows`` whether the landing tables hold
-    any store rows."""
+    ``recorded`` is the chain the runs recorded (``latest_recorded_chain``,
+    the ETL's rule); ``has_rows`` whether the landing tables hold any
+    store rows."""
     advice = (f"Point the job at a database for {wanted}, or set {CHAIN_ENV} to the chain "
               "the database holds (docs/runbook.md, Switching the live chain).")
     if recorded is not None and recorded != wanted:
@@ -389,18 +389,28 @@ def _has_chain_column() -> bool:
     ))
 
 
+def latest_recorded_chain(
+    runs: list[dict[str, object]],
+) -> tuple[str | None, int | None]:
+    """The chain the database holds by the ETL's rule (``loaded_chain_id``):
+    that of the latest run naming one that succeeded or committed dates
+    (run-daily keeps the dates it loaded before a failure; a refused run
+    commits none). ``runs`` are the runs naming a chain, newest first.
+    (None, None) when none counts."""
+    for run_row in runs:
+        if run_row["status"] == "succeeded" or run_row["business_date_from"] is not None:
+            return str(run_row["chain_id"]), int(str(run_row["run_id"]))
+    return None, None
+
+
 def _recorded_chain() -> tuple[str | None, int | None]:
-    """The chain the database holds by the ETL's rule: the latest
-    successful run that named one; (None, None) when none did."""
+    """The chain the database's runs recorded; (None, None) when none did."""
     if not _has_chain_column():
         return None, None
-    rows = _query(
-        "SELECT chain_id, run_id FROM ops.pipeline_runs WHERE status = 'succeeded' "
-        "AND chain_id IS NOT NULL ORDER BY run_id DESC LIMIT 1"
-    )
-    if not rows:
-        return None, None
-    return str(rows[0]["chain_id"]), int(rows[0]["run_id"])
+    return latest_recorded_chain(_query(
+        "SELECT chain_id, run_id, status, business_date_from FROM ops.pipeline_runs "
+        "WHERE chain_id IS NOT NULL ORDER BY run_id DESC"
+    ))
 
 
 def cmd_chain_check(args: argparse.Namespace) -> int:
