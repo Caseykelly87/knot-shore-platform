@@ -444,11 +444,13 @@ only): it loads every date after the branch's last one.
 Do this in a quiet hour, after the day's run. The portal serves its
 bundled knot-shore pages while the API is between revisions.
 
-1. **agent:** pause the job and set its chain:
+1. **agent:** if the branch is behind yesterday, run step 3's command
+   with `-f target=cutover` only, and wait for it. This must come
+   before the pause: the workflow skips every run, a cutover run too,
+   while `LIVE_PIPELINE_ENABLED` is not `true`.
+2. **agent:** pause the job and set its chain:
    `gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform`,
    then `gh variable set KS_CHAIN --env production --body knot-shore --repo Caseykelly87/knot-shore-platform`.
-2. **agent:** if the branch is behind yesterday, run step 3's command
-   with `-f target=cutover` only, and wait for it.
 3. **owner:** GitHub environment `production`: set `DATABASE_URL_DIRECT`
    to the branch's direct URL. Secret Manager, `DATABASE_URL`: add a new
    version with the branch's pooled read-only URL. Note the number of
