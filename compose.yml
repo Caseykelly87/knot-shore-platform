@@ -36,6 +36,21 @@
 # build, or a mart that disagrees with the landing tables, stops the
 # stack before a day is loaded or a page warmed. scripts/acceptance.sh
 # checks every exit code and then the stack's answers.
+#
+# The chain and the dates come from settings in the shell that runs
+# compose, with the reference run as the default:
+#
+#   KS_CHAIN              the chain the sim generates and the job loads
+#                         (default reference-8; production loads knot-shore)
+#   KS_WINDOW_START       first date of the frozen window (2024-01-01)
+#   KS_WINDOW_DAYS        its length in days (731)
+#   KS_WINDOW_END         its last date (2025-12-31), stated, not derived
+#   KS_REHEARSAL_THROUGH  the daily rehearsal's last date (2026-01-03)
+#   KS_DBT_VARS           extra dbt --vars for every build (none)
+#
+# scripts/acceptance.sh sets them for its short knot-shore mode
+# (--chain knot-shore): six weeks of knot-shore, then three rehearsal
+# dates across store 25's opening on 2026-04-13.
 
 # Local-only settings. Postgres is reachable only on the compose network
 # (no host port), and this user and password exist only so the containers
@@ -105,6 +120,12 @@ services:
       dockerfile: ../../docker/sim-engine.Dockerfile
     volumes:
       - sim-output:/data/sim-output
+    # The image's command reads these, with the same defaults.
+    environment: &chain-window
+      KS_CHAIN: ${KS_CHAIN:-reference-8}
+      KS_WINDOW_START: ${KS_WINDOW_START:-2024-01-01}
+      KS_WINDOW_DAYS: ${KS_WINDOW_DAYS:-731}
+      KS_WINDOW_END: ${KS_WINDOW_END:-2025-12-31}
 
   # The same image run on seed 43 into its own volume, over the same
   # window. The ETL scores this tree with the thresholds fitted on seed 42
@@ -116,12 +137,15 @@ services:
       dockerfile: ../../docker/sim-engine.Dockerfile
     volumes:
       - sim-output-seed43:/data/sim-output-seed43
+    environment: *chain-window
     command:
       - sh
       - -c
       - >-
-        python -m knot_shore init --seed 43 --output /data/sim-output-seed43
-        && python -m knot_shore backfill --seed 43 --start-date 2024-01-01 --days 731 --output /data/sim-output-seed43
+        python -m knot_shore init --chain "$$KS_CHAIN" --seed 43 --output /data/sim-output-seed43
+        && python -m knot_shore backfill --chain "$$KS_CHAIN" --seed 43
+        --start-date "$${KS_WINDOW_START:-2024-01-01}" --days "$${KS_WINDOW_DAYS:-731}"
+        --output /data/sim-output-seed43
 
   etl:
     build:
@@ -132,6 +156,7 @@ services:
       - sim-output-seed43:/data/sim-output-seed43:ro
       - canonical:/data/canonical
     environment:
+      <<: *chain-window
       DATABASE_URL: *local-database-url
     depends_on:
       postgres:
@@ -177,7 +202,11 @@ services:
       LANDING_API_URL: http://api-landing:8000
       PORTAL_URL: http://portal:3000
       REVALIDATE_SECRET: *local-revalidate-secret
-      REHEARSAL_THROUGH: "2026-01-03"
+      REHEARSAL_THROUGH: ${KS_REHEARSAL_THROUGH:-2026-01-03}
+      # The chain the job generates and checks the database holds, as
+      # the workflow's KS_CHAIN.
+      KS_CHAIN: ${KS_CHAIN:-reference-8}
+      KS_DBT_VARS: ${KS_DBT_VARS:-}
       # dbt grants SELECT on the marts to this role on every build.
       KS_READ_ROLE: ks_reader
     volumes:
@@ -204,6 +233,14 @@ services:
       DATABASE_URL: *local-database-url
       # dbt grants SELECT on the marts to this role on every build.
       KS_READ_ROLE: ks_reader
+      KS_DBT_VARS: ${KS_DBT_VARS:-}
+    # The image's build, with KS_DBT_VARS as dbt --vars when it is set.
+    command:
+      - sh
+      - -c
+      - >-
+        if [ -n "$$KS_DBT_VARS" ]; then exec python run_dbt.py build --vars "$$KS_DBT_VARS";
+        else exec python run_dbt.py build; fi
     depends_on:
       etl:
         condition: service_completed_successfully
@@ -224,7 +261,7 @@ services:
   frozen-window-checks:
     image: python:3.12-slim
     environment:
-      FROZEN_THROUGH: "2025-12-31"
+      FROZEN_THROUGH: ${KS_WINDOW_END:-2025-12-31}
     volumes:
       - ./scripts:/platform-scripts:ro
       - ./services/api/scripts:/api-scripts:ro

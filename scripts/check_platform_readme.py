@@ -9,10 +9,13 @@ from a number typed into this script:
 2. Canonical counts: the flag total and the store-day row count in the
    ETL's committed ``detection_quality.json`` appear in the README.
 3. Date window: the sim CLI's default backfill window (end date and day
-   count in ``cli.py``) appears in the README, both the sim Dockerfile
-   and the holdout sim run in ``compose.yml`` generate exactly that
-   window, and the ETL Dockerfile loads exactly that window into the
-   database.
+   count in ``cli.py``) appears in the README, and it is the default
+   window of the stack: the sim Dockerfile and the holdout sim run in
+   ``compose.yml`` generate it unless ``KS_WINDOW_START`` and
+   ``KS_WINDOW_DAYS`` say otherwise, ``compose.yml`` defaults all three
+   window settings to it, and the ETL Dockerfile loads it into the
+   database unless ``KS_WINDOW_START`` and ``KS_WINDOW_END`` say
+   otherwise.
 4. API paths: every ``*_PATH`` setting the API reads for a grocery file
    is set in ``compose.yml``.
 5. About pages: every ``/about/<page>`` the README links exists as a
@@ -107,15 +110,23 @@ def check_window(readme: str, failures: list[str]) -> None:
     for text in (start_date.isoformat(), end_date.isoformat()):
         if text not in readme:
             failures.append(f"[window] README does not state the sim window date {text}")
-    dockerfile = _read(SIM_DOCKERFILE)
-    wanted = f"--start-date {start_date.isoformat()} --days {day_count}"
-    if wanted not in dockerfile:
+    start, last = start_date.isoformat(), end_date.isoformat()
+    wanted = (f'--start-date "${{KS_WINDOW_START:-{start}}}" '
+              f'--days "${{KS_WINDOW_DAYS:-{day_count}}}"')
+    if wanted not in _read(SIM_DOCKERFILE):
         failures.append(f"[window] sim-engine.Dockerfile does not run backfill {wanted}")
-    if wanted not in _read(COMPOSE):
+    compose = _read(COMPOSE)
+    holdout = wanted.replace("${", "$${")
+    if holdout not in compose:
         failures.append(
-            f"[window] the holdout sim run in compose.yml does not run backfill {wanted}"
+            f"[window] the holdout sim run in compose.yml does not run backfill {holdout}"
         )
-    load = f"--start {start_date.isoformat()} --end {end_date.isoformat()}"
+    for name, value in (("KS_WINDOW_START", start), ("KS_WINDOW_DAYS", day_count),
+                        ("KS_WINDOW_END", last)):
+        setting = f"{name}: ${{{name}:-{value}}}"
+        if setting not in compose:
+            failures.append(f"[window] compose.yml does not default {setting}")
+    load = f'--start "${{KS_WINDOW_START:-{start}}}" --end "${{KS_WINDOW_END:-{last}}}"'
     if load not in _read(ETL_DOCKERFILE):
         failures.append(f"[window] etl.Dockerfile does not load {load} into the database")
 
