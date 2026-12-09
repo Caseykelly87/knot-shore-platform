@@ -296,25 +296,48 @@ us-central1`) and delete the token in GitHub.
 This release moves every service to the chain as data. The ETL's
 revision 0005 renames `grocery.dim_stores.address` and its first dbt
 build drops `marts.exception_list.source_load_id`, both of which the
-API before this release reads. So:
+API before this release reads.
 
-1. Deploy the API release first (its repository's `main`, Deploy
-   workflow). It serves today's database unchanged: until the new ETL's
-   first build it answers the dashboard and store summaries from the
-   landing tables and `/health` says `served_from: landing`.
+The API and portal releases also change their offline copies: the API's
+bundled fixtures and the portal's snapshots hold the knot-shore chain,
+while the live database holds reference-8 until the switch. In between,
+a page the portal renders while the API or its database is unreachable
+shows knot-shore (24 stores in the snapshots) beside cached reference-8
+pages (8 stores); the page's freshness line says it came from the
+fixtures. To keep that window to hours, do the releases and the switch
+on one day, in this order, starting after the day's last scheduled run
+(15:47 UTC) has finished:
+
+1. Deploy the API release (its repository's `main`, Deploy workflow).
+   It serves today's database unchanged: until the new ETL's first
+   build it answers the dashboard and store summaries from the landing
+   tables and `/health` says `served_from: landing`.
 2. Deploy the portal release (Vercel). It reads the API's new store
    fields and falls back to the old ones.
-3. Before merging this platform release, set `KS_CHAIN` to `reference-8`
-   in the GitHub environment `production`: the live database holds the
-   reference chain, and with `KS_CHAIN` unset the job would stop at
-   "Check the database holds the chain". Then merge. The next run
-   migrates to 0005, loads reference-8 and records the chain on its run
-   row; `/health` shows `chain_id: reference-8`.
-4. Switch the live chain as below, when convenient.
+3. Set `KS_CHAIN` to `reference-8` in the GitHub environment
+   `production` (`gh variable set KS_CHAIN --env production --body
+   reference-8 --repo Caseykelly87/knot-shore-platform`), then merge
+   this platform release and run the job once with no dates
+   (`gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform`).
+   The run migrates to 0005 and passes the chain check (its summary's
+   Chain row ends `(chain check success)`). A run that loads a date
+   records the chain on its run row, and from then on the summary says
+   `database holds reference-8` and `/health` shows `chain_id:
+   reference-8`; on a day the scheduled runs already loaded, this run
+   has nothing to load and both still show no chain, which the job reads
+   as reference-8. The migration runs before the chain check, so if
+   `KS_CHAIN` was left unset the run stops after migrating, and the API
+   shows no street for the stores until a run succeeds: set it and run
+   again.
+4. Switch the live chain, steps 1 to 6 below. The longest step is the
+   backfill (step 3); see the rehearsal times there.
 
 The new API must be deployed before any ETL build on the new schema:
 the ETL release ships only through this repository's pins, so step 1
-before step 3 is the whole rule.
+before step 3 is the whole rule. If the switch cannot be finished the
+same day, the mixed offline state above lasts until it is; nothing else
+is affected, and the switch can be resumed at the step where it
+stopped.
 
 ## Switching the live chain
 
