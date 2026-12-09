@@ -38,8 +38,10 @@ pins are part of this repository, so a pin change is listed as a change.
 - A `cutover` target for a manual run of the daily workflow (workflow
   patch): it loads and builds the database of the GitHub environment
   `cutover` and touches nothing live. The runbook's "Switching the live
-  chain" and decision record 0017 describe the cut-over that uses it,
-  and "Release order for the chain-aware release" the order of deploys.
+  chain" and decision record 0017 describe the cut-over that uses it:
+  the live API is pinned to its secret version first, so the switch and
+  the rollback are each one traffic move. "Release order for the
+  chain-aware release" puts the releases and the switch on one day.
 - `KS_DBT_VARS`, passed to the dbt build as `--vars` when set; only the
   short knot-shore mode sets it.
 
