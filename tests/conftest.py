@@ -3,12 +3,37 @@ place of urllib, and no real waiting between attempts."""
 
 from __future__ import annotations
 
+import json
+import threading
 from collections.abc import Callable, Iterator
 
 import daily_job
 import pytest
 
 Response = tuple[int, dict[str, str], str]
+
+API = "https://api.example"
+# The pages a run warms for a chain of eight stores and ten departments:
+# the five index and insight pages, then each drilldown the API lists.
+STORE_IDS = tuple(range(1, 9))
+DEPARTMENT_IDS = tuple(range(1, 11))
+PAGES = (
+    *daily_job.INDEX_PAGES,
+    *(f"/stores/{n}" for n in STORE_IDS),
+    *(f"/departments/{n}" for n in DEPARTMENT_IDS),
+)
+
+
+def list_answers(store_ids: tuple[int, ...] = STORE_IDS,
+                 department_ids: tuple[int, ...] = DEPARTMENT_IDS) -> dict[str, Response]:
+    """The API's /summary/stores and /summary/departments, as much of each
+    as the warm list reads."""
+    stores = {"stores": [{"store_id": n, "store_name": f"Store {n}"} for n in store_ids]}
+    departments = {"departments": [{"department_id": n} for n in department_ids]}
+    return {
+        API + "/summary/stores": (200, {}, json.dumps(stores)),
+        API + "/summary/departments": (200, {}, json.dumps(departments)),
+    }
 
 
 class FakeHttp:
@@ -18,6 +43,7 @@ class FakeHttp:
     def __init__(self) -> None:
         self.script: dict[str, list[Response]] = {}
         self.calls: list[tuple[str, str]] = []
+        self.lock = threading.Lock()
 
     def on(self, url: str, *responses: Response) -> None:
         self.script[url] = list(responses)
@@ -25,11 +51,12 @@ class FakeHttp:
     def __call__(
         self, method: str, url: str, headers: dict[str, str] | None = None
     ) -> Response:
-        self.calls.append((method, url))
-        answers = self.script.get(url)
-        if not answers:
-            return 0, {}, "URLError"
-        return answers.pop(0) if len(answers) > 1 else answers[0]
+        with self.lock:
+            self.calls.append((method, url))
+            answers = self.script.get(url)
+            if not answers:
+                return 0, {}, "URLError"
+            return answers.pop(0) if len(answers) > 1 else answers[0]
 
     def count(self, url: str) -> int:
         return sum(1 for _, called in self.calls if called == url)
@@ -93,11 +120,19 @@ class CachingPortal:
         self.cache: dict[str, str] = {}
         self.calls: list[tuple[str, str]] = []
         self.render_count: dict[str, int] = {}
+        self.api = list_answers()
+        self.lock = threading.Lock()
 
     def __call__(
         self, method: str, url: str, headers: dict[str, str] | None = None
     ) -> Response:
+        with self.lock:
+            return self._answer(method, url)
+
+    def _answer(self, method: str, url: str) -> Response:
         self.calls.append((method, url))
+        if url in self.api:
+            return self.api[url]
         path = url[len(self.base):] or "/"
         if method == "POST" and path == "/api/revalidate":
             answer = (self.clear_answers.pop(0) if len(self.clear_answers) > 1

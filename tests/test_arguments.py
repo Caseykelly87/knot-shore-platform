@@ -39,7 +39,8 @@ def test_a_date_that_is_not_iso_is_refused_before_anything_runs(
         ["load", "--through", "2026-01-03"],  # no --output
         ["replace", "--output", "out", "--start", "2026-01-01"],  # no --end
         ["generate", "--start", "2026-01-01", "--end", "2026-01-03"],  # no --output
-        ["revalidate"],  # no --portal-url
+        ["revalidate", "--api-url", "a"],  # no --portal-url
+        ["revalidate", "--portal-url", "p"],  # no --api-url
         ["verify", "--api-url", "a", "--portal-url", "p"],  # no --through
         ["mark-failed"],  # no --reason
         [],  # no command

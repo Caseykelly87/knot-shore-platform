@@ -12,7 +12,7 @@ import json
 
 import daily_job
 import pytest
-from conftest import FakeHttp, PageHtml
+from conftest import API, PAGES, FakeHttp, PageHtml, list_answers
 
 PORTAL = "https://portal.example"
 REVALIDATE = PORTAL + "/api/revalidate"
@@ -33,13 +33,15 @@ def portal(
     http: FakeHttp, html: PageHtml, monkeypatch: pytest.MonkeyPatch
 ) -> FakeHttp:
     monkeypatch.setenv("REVALIDATE_SECRET", "test-token")
-    for path in daily_job.PAGES_TO_WARM:
+    for path in PAGES:
         http.on(PORTAL + path, (200, {}, html()))
+    for url, answer in list_answers().items():
+        http.on(url, answer)
     return http
 
 
 def revalidate() -> int:
-    args = argparse.Namespace(portal_url=PORTAL, through=daily_job._iso(THROUGH))
+    args = argparse.Namespace(portal_url=PORTAL, api_url=API, through=daily_job._iso(THROUGH))
     return daily_job.cmd_revalidate(args)
 
 
@@ -125,7 +127,7 @@ def test_a_page_behind_a_cold_api_is_retried_with_the_whole_backoff(
     # Three 502s would use up a page's three tries for other problems.
     portal.on(PORTAL + "/stores/3", (502, {}, ""), (502, {}, ""), (504, {}, ""),
               (200, {}, html()))
-    daily_job.check_pages(PORTAL, THROUGH)
+    daily_job.check_pages(PORTAL, THROUGH, PAGES)
     assert portal.count(PORTAL + "/stores/3") == 4
     assert sleeps == [5, 10, 20]
 
@@ -135,7 +137,7 @@ def test_a_page_that_keeps_answering_504_fails_after_the_whole_backoff(
 ) -> None:
     portal.on(PORTAL + "/departments/2", (504, {}, ""))
     with pytest.raises(daily_job.JobError, match="/departments/2 \\(status 504\\)"):
-        daily_job.check_pages(PORTAL, THROUGH)
+        daily_job.check_pages(PORTAL, THROUGH, PAGES)
     assert portal.count(PORTAL + "/departments/2") == len(DEFAULT_BACKOFF) + 1
 
 
@@ -144,5 +146,5 @@ def test_a_fixture_page_still_gets_three_tries_after_a_gateway_error(
 ) -> None:
     portal.on(PORTAL + "/", (502, {}, ""), *[(200, {}, html(source="portal-fixture"))] * 3)
     with pytest.raises(daily_job.JobError, match="data-source='portal-fixture'"):
-        daily_job.check_pages(PORTAL, THROUGH)
+        daily_job.check_pages(PORTAL, THROUGH, PAGES)
     assert portal.count(PORTAL + "/") == 4
