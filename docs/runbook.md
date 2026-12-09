@@ -74,8 +74,13 @@ touched. Scheduled and Cloud Scheduler runs always use `production`.
 4. **API.** Follow `docs/deploy.md` in the API repository. Its secret
    `DATABASE_URL` is the pooled URL of the read-only role. The API
    repository's default branch must be `main`, or its Deploy workflow is
-   never registered. After you replace the secret, deploy a new Cloud
-   Run revision: a running revision keeps the value it started with.
+   never registered. The Deploy workflow passes the secret to Cloud Run
+   as `DATABASE_URL:latest`, which Cloud Run reads each time an instance
+   starts. The API scales to zero, so a new version of the secret
+   reaches it at its next cold start, whatever revision is serving; run
+   the Deploy workflow to make that immediate. A revision deployed with
+   a version number instead (as during "Switching the live chain")
+   keeps that version until it is replaced.
 5. **Portal.** In the Vercel project set `API_MODE` to `online`,
    `API_BASE_URL` to the API's address and `REVALIDATE_SECRET` to a long
    random value (for example from `openssl rand -hex 32`), then redeploy
@@ -725,8 +730,12 @@ the workflow once with no dates to prove it.
 - `DATABASE_URL_DIRECT`: reset the owner role's password in Neon and
   update the GitHub secret.
 - `DATABASE_URL` (API): reset the read-only role's password in Neon,
-  add a new version of the secret in Secret Manager and deploy a new
-  Cloud Run revision so it is read.
+  add a new version of the secret in Secret Manager, then run the API's
+  Deploy workflow (Actions, Deploy, Run workflow, from `main`) so the
+  serving revision reads `latest` now rather than at its next cold
+  start. Not during a switch of the live chain: then the API is pinned
+  to a version number, and the switch's own steps say which version
+  serves.
 - `FRED_API_KEY`, `BLS_API_KEY`: issue a new key with the provider and
   update the GitHub secret.
 - `REVALIDATE_SECRET`: generate a new value, set it in Vercel and
