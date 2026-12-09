@@ -13,12 +13,17 @@ Every command reads ``DATABASE_URL``. Two more settings locate the code:
 ``SIM_PYTHON``
     An interpreter with the simulation engine installed (default:
     ``python3``).
+``KS_CHAIN``
+    The chain to generate and load (``reference-8``, ``knot-shore``):
+    ``generate`` and ``chain-check`` read it unless ``--chain`` is given.
 
 Commands::
 
     migrate                                      alembic upgrade head
+    chain-check [--chain C]                      stop unless the database holds chain C
     plan [--through D | --start D --end D]       which dates to load (JSON)
-    generate --start D --end D --output DIR      run the sim into a fresh folder
+    generate --start D --end D --output DIR [--chain C]
+                                                 run the sim for chain C into a fresh folder
     trigger --event NAME [--requested NAME]      name what started this run
     load --output DIR --through D [--with-macro] [--trigger NAME]
                                                  run-daily (gap-fill)
@@ -44,7 +49,7 @@ run lock (nothing was loaded; not a failure of this run).
 ``load``, ``replace`` and ``mark-failed`` take the run's trigger from
 ``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
 
-``trigger``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
+``trigger``, ``chain-check``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
 ``macro-check`` and ``mark-failed`` also write their results as
 ``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
 prints the database URL, any part of it or the revalidation secret;
@@ -69,7 +74,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 BUSINESS_TIMEZONE = ZoneInfo("America/Chicago")
-SEED = 42
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ETL_DIR = Path(os.environ.get("ETL_DIR") or REPO_ROOT / "services" / "etl").resolve()
 SIM_PYTHON = os.environ.get("SIM_PYTHON") or "python3"
@@ -77,6 +81,16 @@ SIM_PYTHON = os.environ.get("SIM_PYTHON") or "python3"
 # daily load must use the bundled economic fixture, so it is removed from
 # the sim's environment.
 SIM_DATABASE_ENV = "KNOT_SHORE_DB_URL"
+
+# The chain is data: the sim reads its stores, their open dates and the
+# seed from the chain's file, and the ETL reads the chain from the sim's
+# manifest. The job takes the chain's id from this one setting.
+CHAIN_ENV = "KS_CHAIN"
+# The sim's and the ETL's rule for a chain id (ops.pipeline_runs.chain_id).
+CHAIN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+# The chain every load wrote before runs recorded their chain (the ETL's
+# CANONICAL_CHAIN_ID): the database's first history is the reference chain.
+UNRECORDED_CHAIN = "reference-8"
 
 
 EXIT_FAILED = 1
@@ -283,6 +297,7 @@ def _date_folder(root: Path, day: date) -> Path:
 def cmd_generate(args: argparse.Namespace) -> int:
     if args.end < args.start:
         raise JobError(f"end {args.end} is before start {args.start}")
+    chain = _chain(args)
     out: Path = args.output
     if out.exists() and any(out.iterdir()):
         raise JobError(f"{out} is not empty: the sim must start from a fresh folder")
@@ -308,12 +323,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 f"end {args.end} is after {last}, the last date the sim's calendar supports"
             )
 
-    run("init", "--seed", str(SEED), "--output", str(out))
+    # The chain's file holds its seed, so none is passed here.
+    run("init", "--chain", chain, "--output", str(out))
     # run --date D writes D, the six days before it and the date a year
     # earlier, so one anchor every seven days covers the range.
     anchor = args.end
     while True:
-        run("run", "--seed", str(SEED), "--date", anchor.isoformat(), "--output", str(out))
+        run("run", "--chain", chain, "--date", anchor.isoformat(), "--output", str(out))
         if anchor - timedelta(days=6) <= args.start:
             break
         anchor -= timedelta(days=7)
@@ -324,7 +340,82 @@ def cmd_generate(args: argparse.Namespace) -> int:
     ]
     if missing:
         raise JobError(f"the sim did not write {len(missing)} date(s), first {missing[0]}")
-    print(f"generate: {args.start}..{args.end} written to {out}")
+    print(f"generate: {chain} {args.start}..{args.end} written to {out}")
+    return 0
+
+
+def _chain(args: argparse.Namespace) -> str:
+    """The chain to generate: ``--chain``, else KS_CHAIN."""
+    value = (getattr(args, "chain", None) or os.environ.get(CHAIN_ENV, "")).strip()
+    if not value:
+        raise JobError(f"{CHAIN_ENV} is not set: name the chain to generate and load "
+                       "(reference-8 or knot-shore)")
+    if not CHAIN_ID.fullmatch(value):
+        raise JobError(f"{CHAIN_ENV}={value!r} is not a chain id: lower-case letters, digits "
+                       "and hyphens, starting with a letter or digit")
+    return value
+
+
+def chain_problem(wanted: str, recorded: str | None, *, has_rows: bool) -> str | None:
+    """Why loading ``wanted`` into a database would be wrong, or None.
+    ``recorded`` is the chain of the latest successful run that named
+    one (the ETL's rule); ``has_rows`` whether the landing tables hold
+    any store rows."""
+    advice = (f"Point the job at a database for {wanted}, or set {CHAIN_ENV} to the chain "
+              "the database holds (docs/runbook.md, Switching the live chain).")
+    if recorded is not None and recorded != wanted:
+        return (f"the database holds the {recorded} chain and {CHAIN_ENV} is {wanted}: "
+                f"loading would mix two chains' store ids in one history. {advice}")
+    if recorded is None and has_rows and wanted != UNRECORDED_CHAIN:
+        return (f"the database holds grocery history loaded before runs recorded their "
+                f"chain, which is the {UNRECORDED_CHAIN} chain, and {CHAIN_ENV} is "
+                f"{wanted}. {advice}")
+    return None
+
+
+def _has_chain_column() -> bool:
+    """Whether ops.pipeline_runs has the ETL's chain_id column yet."""
+    return bool(_query(
+        "SELECT 1 AS present FROM information_schema.columns WHERE table_schema = 'ops' "
+        "AND table_name = 'pipeline_runs' AND column_name = 'chain_id'"
+    ))
+
+
+def _recorded_chain() -> tuple[str | None, int | None]:
+    """The chain the database holds by the ETL's rule: the latest
+    successful run that named one; (None, None) when none did."""
+    if not _has_chain_column():
+        return None, None
+    rows = _query(
+        "SELECT chain_id, run_id FROM ops.pipeline_runs WHERE status = 'succeeded' "
+        "AND chain_id IS NOT NULL ORDER BY run_id DESC LIMIT 1"
+    )
+    if not rows:
+        return None, None
+    return str(rows[0]["chain_id"]), int(rows[0]["run_id"])
+
+
+def cmd_chain_check(args: argparse.Namespace) -> int:
+    """Stop before anything is generated unless the database holds the
+    chain the job is set to load, or is empty."""
+    wanted = _chain(args)
+    recorded, run_id = _recorded_chain()
+    has_rows = bool(_query(
+        "SELECT EXISTS (SELECT 1 FROM grocery.store_daily_metrics) AS has_rows"
+    )[0]["has_rows"])
+    _github_output({"chain_id": wanted, "database_chain": recorded or ""})
+    problem = chain_problem(wanted, recorded, has_rows=has_rows)
+    if problem:
+        raise JobError(problem)
+    if recorded:
+        print(f"chain-check: {CHAIN_ENV} is {wanted}; the database holds {recorded} "
+              f"(recorded by run {run_id})")
+    elif has_rows:
+        print(f"chain-check: {CHAIN_ENV} is {wanted}; the database holds history loaded "
+              f"before runs recorded their chain, which is {UNRECORDED_CHAIN}")
+    else:
+        print(f"chain-check: {CHAIN_ENV} is {wanted}; the database has no grocery rows yet, "
+              f"so the first load records {wanted}")
     return 0
 
 
@@ -569,11 +660,13 @@ def cmd_status(_: argparse.Namespace) -> int:
         "FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1"
     )
     counts = dict(_query(COUNTS_SQL)[0])
+    chain = _recorded_chain()[0]
     last = None
     if runs:
         last = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in runs[0].items()}
     status = {
         "data_through": through.isoformat() if through else None,
+        "chain_id": chain,
         "last_run": last,
         "counts": counts,
     }
@@ -587,6 +680,7 @@ def cmd_status(_: argparse.Namespace) -> int:
         "rows_department": last["rows_department"] if last else None,
         "rows_flags": last["rows_flags"] if last else None,
         "run_trigger": last.get("trigger") if last else None,
+        "chain_id": chain,
     })
     return 0
 
@@ -1042,6 +1136,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="daily_job.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("migrate")
+    chain = sub.add_parser("chain-check")
     plan = sub.add_parser("plan")
     plan.add_argument("--through", type=_iso)
     plan.add_argument("--start", type=_iso)
@@ -1054,6 +1149,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--end", type=_iso, required=True)
     for p in (gen, load, rep):
         p.add_argument("--output", type=Path, required=True)
+    for p in (gen, chain):
+        p.add_argument("--chain", help=f"chain id (default: ${CHAIN_ENV})")
     load.add_argument("--through", type=_iso, required=True)
     for p in (load, rep):
         p.add_argument("--with-macro", action="store_true")
@@ -1092,7 +1189,7 @@ COMMANDS = {
     "replace": cmd_replace, "status": cmd_status, "counts": cmd_counts,
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
-    "trigger": cmd_trigger, "build-marts": cmd_build_marts,
+    "trigger": cmd_trigger, "build-marts": cmd_build_marts, "chain-check": cmd_chain_check,
 }
 
 

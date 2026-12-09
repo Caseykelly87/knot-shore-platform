@@ -204,7 +204,7 @@ def test_chain_check_reads_a_database_before_the_chain_column(
     args = daily_job.build_parser().parse_args(["chain-check"])
     with pytest.raises(daily_job.JobError, match="before runs recorded their chain"):
         daily_job.cmd_chain_check(args)
-    assert not any("chain_id FROM" in sql for sql in seen)
+    assert not any("SELECT chain_id" in sql for sql in seen)
 
 
 def test_status_reports_the_chain_the_database_holds(
@@ -220,7 +220,7 @@ def test_status_reports_the_chain_the_database_holds(
             return [{"d": date(2026, 4, 14)}]
         if "information_schema.columns" in sql:
             return [{"present": 1}]
-        if "chain_id FROM ops.pipeline_runs" in sql:
+        if "SELECT chain_id" in sql:
             return [{"chain_id": "knot-shore", "run_id": 9}]
         if "FROM ops.pipeline_runs" in sql:
             return [{"run_id": 9, "status": "succeeded", "macro_status": None,

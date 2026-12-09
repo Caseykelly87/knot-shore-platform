@@ -184,6 +184,8 @@ def test_status_reports_the_trigger_the_run_row_recorded(
             return [{"present": 1}]
         if "max(date)" in sql:
             return [{"d": date(2026, 1, 3)}]
+        if "SELECT chain_id" in sql:
+            return []
         if "FROM ops.pipeline_runs" in sql:
             assert "trigger" in sql
             return [{"run_id": 9, "status": "succeeded", "macro_status": "succeeded",
