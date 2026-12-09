@@ -21,6 +21,7 @@ merged.
 | `REVALIDATE_SECRET` | secret | GitHub environment `production`, and the portal's Vercel project | the job's revalidation call; the portal's revalidate route |
 | `API_BASE_URL`, `PORTAL_URL` | variables | GitHub environment `production` | the job's wake-up, revalidation and checks |
 | `KS_READ_ROLE` | variable | GitHub environment `production` | the dbt step: the API's read-only role, granted the marts on every build |
+| `KS_CHAIN` | variable | GitHub environment `production` (and `cutover` during a switch) | the chain the job generates and loads: `reference-8` or `knot-shore`; `knot-shore` when unset. The job stops before generating anything if the database holds another chain (see "Switching the live chain") |
 | `DATABASE_URL` | secret | Google Secret Manager, read by Cloud Run | the API (Neon pooled URL, read-only role) |
 | `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 5000) |
 | GitHub dispatch token | fine-grained personal access token | the `Authorization` header of the Cloud Scheduler job `daily-pipeline-dispatch` | the daily dispatch at 10:07 UTC (see "The daily trigger") |
@@ -28,6 +29,13 @@ merged.
 `LIVE_PIPELINE_ENABLED` must be a repository variable: GitHub decides
 whether to run a job before it loads the job's environment, so an
 environment variable is not visible to the job's `if`.
+
+A manual run may choose the environment `cutover` with the `target`
+input. That environment holds only `DATABASE_URL_DIRECT` (a Neon
+branch's direct URL), `KS_READ_ROLE` and `KS_CHAIN`; a cutover run
+migrates, loads and builds that database and skips the macro refresh,
+the wake-up, the revalidation and the checks, so nothing live is
+touched. Scheduled and Cloud Scheduler runs always use `production`.
 
 ## First-time setup
 
@@ -41,8 +49,12 @@ environment variable is not visible to the job's `if`.
 2. **Schema and seed.** From an ETL checkout on your machine, with the
    direct URL in `DATABASE_URL` for that shell only (never in a file in
    a repository), run `alembic upgrade head`, then
-   `python -m src.grocery_cli load-canonical`. That loads the frozen
-   window, 2024-01-01 to 2025-12-31. The job refuses an empty database.
+   `python -m src.grocery_cli load-canonical`. That loads the reference
+   chain's frozen window, 2024-01-01 to 2025-12-31; set `KS_CHAIN` to
+   `reference-8` in step 6. For the knot-shore chain, skip
+   `load-canonical` and, after step 6, run the workflow once with `start`
+   2024-01-01 and `end` yesterday: a run with dates loads them into an
+   empty database, while a run without dates refuses one.
 3. **The API's read-only role.** As the owner, grant it `USAGE` on the
    schemas `grocery`, `ops`, `raw` and `public_analytics` and `SELECT` on
    their tables, once: the migrations create them and nothing recreates
@@ -73,7 +85,7 @@ environment variable is not visible to the job's `if`.
    a POST to `/api/revalidate` with no token: it answers 401 when the
    secret is set and 503 when it is not.
 6. **GitHub.** In this repository, create the environment `production`
-   with the four secrets and three variables in the table above. Do not
+   with the four secrets and four variables in the table above. Do not
    add required reviewers to it: a scheduled run would wait for an
    approval nobody gives. Then set the repository variable
    `LIVE_PIPELINE_ENABLED` to `true`.
@@ -274,6 +286,230 @@ skipped, not failed. To remove the dispatch for good, delete the job
 (`gcloud scheduler jobs delete daily-pipeline-dispatch --location
 us-central1`) and delete the token in GitHub.
 
+## Release order for the chain-aware release
+
+This release moves every service to the chain as data. The ETL's
+revision 0005 renames `grocery.dim_stores.address` and its first dbt
+build drops `marts.exception_list.source_load_id`, both of which the
+API before this release reads. So:
+
+1. Deploy the API release first (its repository's `main`, Deploy
+   workflow). It serves today's database unchanged: until the new ETL's
+   first build it answers the dashboard and store summaries from the
+   landing tables and `/health` says `served_from: landing`.
+2. Deploy the portal release (Vercel). It reads the API's new store
+   fields and falls back to the old ones.
+3. Before merging this platform release, set `KS_CHAIN` to `reference-8`
+   in the GitHub environment `production`: the live database holds the
+   reference chain, and with `KS_CHAIN` unset the job would stop at
+   "Check the database holds the chain". Then merge. The next run
+   migrates to 0005, loads reference-8 and records the chain on its run
+   row; `/health` shows `chain_id: reference-8`.
+4. Switch the live chain as below, when convenient.
+
+The new API must be deployed before any ETL build on the new schema:
+the ETL release ships only through this repository's pins, so step 1
+before step 3 is the whole rule.
+
+## Switching the live chain
+
+The live database holds one chain's history. Moving to another (from
+`reference-8` to `knot-shore`) means building the new chain's whole
+history in a separate database, checking it through a second API
+revision that takes no traffic, and then pointing the job and the API
+at it. The old database stays untouched until the new one has run on
+its own for a week, so the switch can be undone by pointing the
+settings back ([0017](decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)).
+
+Who does what: steps marked **owner** handle a connection string or a
+password and are done by the owner in the Neon, GitHub or Google Cloud
+console. Steps marked **agent** pass only names, flags and non-secret
+values and can be run by the owner's terminal agent, signed in to `gh`
+and `gcloud` as the owner. No connection string passes through the
+agent: the backfill runs as a dispatch of this repository's workflow,
+which reads the branch's URL from a GitHub environment secret, rather
+than as a local command, which would need the URL in the shell running
+it.
+
+Times below are from a rehearsal on a local Postgres with the pinned
+services: generating knot-shore from 2024-01-01 to 2026-12-08 (154 sim
+runs) took 202 seconds, loading those 1,073 dates (24,580 store rows,
+245,566 department rows, 2,015 flags) 9 seconds, and the first dbt build
+14 seconds; the database was 74 MB. On a GitHub runner against Neon
+expect the load and the build to take longer, within the job's hour.
+
+### 1. Create the branch (owner, Neon console)
+
+1. Neon console, the project, Branches, New branch: parent the
+   production branch, from its current head, name `knot-shore`. The
+   branch gets a copy of the data and of the roles, with the same
+   passwords, and its own compute endpoint, so its connection strings
+   differ from production's only in the host.
+2. Copy two connection strings for the branch from Connect: the owner
+   role's direct (non-pooled) URL and the API's read-only role's pooled
+   URL, with `sslmode=require`, as in First-time setup.
+3. In the branch's SQL Editor (the branch selected, as the owner role),
+   clear the copied grocery history, run log and marts. This runs on the
+   branch only; check the branch name at the top of the editor first.
+
+   ```sql
+   BEGIN;
+   DO $$
+   DECLARE
+     landing text;
+   BEGIN
+     SELECT string_agg(format('%I.%I', schemaname, tablename), ', ')
+       INTO landing FROM pg_tables WHERE schemaname = 'grocery';
+     EXECUTE 'TRUNCATE ' || landing || ', ops.pipeline_runs';
+   END $$;
+   DO $$
+   DECLARE
+     mart record;
+   BEGIN
+     FOR mart IN SELECT tablename FROM pg_tables WHERE schemaname = 'marts' LOOP
+       EXECUTE format('DROP TABLE IF EXISTS marts.%I CASCADE', mart.tablename);
+     END LOOP;
+   END $$;
+   COMMIT;
+   SELECT (SELECT count(*) FROM grocery.store_daily_metrics) AS store_rows,
+          (SELECT count(*) FROM ops.pipeline_runs) AS runs,
+          (SELECT count(*) FROM pg_tables WHERE schemaname = 'marts') AS mart_tables;
+   ```
+
+   The last statement must print `0 | 0 | 0`. Why: the ETL refuses to
+   load a chain other than the one the database's runs recorded, and
+   the job refuses knot-shore on top of reference-8 history, so the
+   branch must start empty. The schemas, the macro series, the grants on
+   the landing tables and the default privileges on `marts` stay; dbt
+   creates the marts again and grants them to `KS_READ_ROLE`.
+
+### 2. Point a cutover environment at the branch
+
+1. **agent:** create the environment and its variables.
+
+   ```bash
+   gh api -X PUT repos/Caseykelly87/knot-shore-platform/environments/cutover
+   gh variable set KS_CHAIN --env cutover --body knot-shore --repo Caseykelly87/knot-shore-platform
+   gh variable set KS_READ_ROLE --env cutover --body "<the read-only role's name>" --repo Caseykelly87/knot-shore-platform
+   ```
+
+2. **owner:** GitHub, the repository, Settings, Environments, `cutover`,
+   add the secret `DATABASE_URL_DIRECT` with the branch's direct URL.
+
+### 3. Build the knot-shore history in the branch (agent)
+
+```bash
+gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform \
+  -f target=cutover -f start=2024-01-01 -f end=<yesterday in America/Chicago>
+```
+
+The run migrates the branch to the ETL's head, checks it holds no other
+chain (it is empty), generates knot-shore from 2024-01-01 through the end
+date, loads it in one transaction with `backfill`, and builds the marts.
+Its summary must say Environment `cutover`, Chain `KS_CHAIN knot-shore;
+database holds knot-shore`, and dbt `ERROR=0`. If a day has passed
+before the switch, run it again with no dates (`-f target=cutover`
+only): it loads every date after the branch's last one.
+
+### 4. Check the branch through a second API revision (agent, after one owner step)
+
+1. **owner:** Google Cloud console, Secret Manager, create the secret
+   `DATABASE_URL_CUTOVER` with the branch's pooled read-only URL.
+2. **agent:** let the API's runtime account read it, and deploy a
+   revision that reads it and takes no traffic.
+
+   ```bash
+   gcloud secrets add-iam-policy-binding DATABASE_URL_CUTOVER --project knot-shore \
+     --member "serviceAccount:<runtime account>" --role roles/secretmanager.secretAccessor
+   gcloud run services update economic-data-api --project knot-shore --region us-central1 \
+     --update-secrets DATABASE_URL=DATABASE_URL_CUTOVER:latest --no-traffic --tag cutover
+   gcloud run services describe economic-data-api --project knot-shore --region us-central1 \
+     --format 'value(status.traffic)'
+   ```
+
+   The last command lists the tag's URL, `https://cutover---<service host>`.
+3. **agent:** check it. `/health` must say `mode: database`,
+   `served_from: mart`, `chain_id: knot-shore` and the end date as
+   `data_through`; `/summary/stores` must list the stores open by then
+   (26 from 2026-10-19 to 2027-03-14) and `/summary/stores/<an unopened
+   id>` answer 404.
+
+   ```bash
+   curl -fsS https://cutover---<service host>/health | python3 -m json.tool | head -40
+   curl -fsS https://cutover---<service host>/summary/stores | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["stores"]))'
+   ```
+
+### 5. Switch production to the branch
+
+Do this in a quiet hour, after the day's run. The portal serves its
+bundled knot-shore pages while the API is between revisions.
+
+1. **agent:** pause the job and set its chain:
+   `gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform`,
+   then `gh variable set KS_CHAIN --env production --body knot-shore --repo Caseykelly87/knot-shore-platform`.
+2. **agent:** if the branch is behind yesterday, run step 3's command
+   with `-f target=cutover` only, and wait for it.
+3. **owner:** GitHub environment `production`: set `DATABASE_URL_DIRECT`
+   to the branch's direct URL. Secret Manager, `DATABASE_URL`: add a new
+   version with the branch's pooled read-only URL. Note the number of
+   the version it replaces (Versions tab); rollback uses it.
+4. **agent:** deploy a revision that reads the new version, send it all
+   traffic and drop the test tag.
+
+   ```bash
+   gcloud run services update economic-data-api --project knot-shore --region us-central1 \
+     --update-secrets DATABASE_URL=DATABASE_URL:latest
+   gcloud run services update-traffic economic-data-api --project knot-shore --region us-central1 \
+     --to-latest --remove-tags cutover
+   ```
+
+   A running revision keeps the secret value it started with, which is
+   why a new revision is deployed. Check `<API_BASE_URL>/health` as in
+   step 4: `chain_id: knot-shore`.
+5. **agent:** resume and run the job once:
+   `gh variable set LIVE_PIPELINE_ENABLED --body true --repo Caseykelly87/knot-shore-platform`,
+   then `gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform`.
+   Its summary must say Environment `production`, Chain `KS_CHAIN
+   knot-shore; database holds knot-shore`, and Portal revalidation with
+   the page count from the API's lists (41 while 26 stores are open).
+   The portal's `/stores` then lists the knot-shore stores.
+
+### Roll back
+
+Before the old branch is deleted, the switch is undone by pointing the
+settings back. The old branch was not written after the switch, so the
+job fills the reference-8 dates missed in between.
+
+1. **agent:** `gh variable set LIVE_PIPELINE_ENABLED --body false ...`,
+   then `gh variable set KS_CHAIN --env production --body reference-8 ...`.
+2. **owner:** GitHub environment `production`: `DATABASE_URL_DIRECT`
+   back to the old branch's direct URL. Secret Manager, `DATABASE_URL`:
+   add a new version with the old branch's pooled read-only URL (the
+   Deploy workflow reads `latest`, so the newest version must be the one
+   in use).
+3. **agent:** `gcloud run services update economic-data-api --project
+   knot-shore --region us-central1 --update-secrets
+   DATABASE_URL=DATABASE_URL:latest`, then
+   `gcloud run services update-traffic ... --to-latest`, and check
+   `/health` says `chain_id: reference-8` (or `null` if the old branch's
+   runs predate the chain column).
+4. **agent:** resume the job and run it once with no dates.
+
+### Clean up
+
+- Delete the test tag if step 5 did not, and the secret
+  `DATABASE_URL_CUTOVER` (`gcloud secrets delete DATABASE_URL_CUTOVER
+  --project knot-shore`), and the GitHub environment `cutover`
+  (`gh api -X DELETE repos/Caseykelly87/knot-shore-platform/environments/cutover`).
+- Delete the old branch only after seven daily runs in a row on the new
+  one succeeded with `chain_id: knot-shore` and `on_target: true` on
+  `/health`: until then it is the rollback. Neon's history window on the
+  Free plan is 6 hours, so it is no substitute. The old branch holds the
+  only copy of the reference chain's live run history; its grocery data
+  can be rebuilt from code (see "Restore from Neon history"). In the
+  Neon console, set the new branch as the project's default branch, then
+  delete the old one.
+
 ## Re-run a day
 
 Actions, daily-pipeline, Run workflow, with `start` and `end` both set
@@ -317,12 +553,13 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Check the settings | a secret or variable is missing | add it by the name in the error |
 | Name what triggered the run | a manual dispatch with a `trigger` input other than `manual` or `cloud-scheduler` | run it again with the input empty or `manual` |
 | Migrate the database | Neon unreachable, wrong URL, or a migration failed | check Neon's status and `DATABASE_URL_DIRECT`; a migration error names the revision |
+| Check the database holds the chain | the database holds another chain than the environment's `KS_CHAIN` (the error names both), or it holds history from before runs recorded a chain, which is `reference-8`, and `KS_CHAIN` is not | nothing was generated or loaded. Set `KS_CHAIN` in the environment to the chain the database holds, or point `DATABASE_URL_DIRECT` at the database built for the chain (see "Switching the live chain"); never load a second chain into one database |
 | Work out which dates | the database is empty, or a manual range is invalid | seed it (setup step 2), or fix the dates |
 | Generate the dates with the sim | the sim failed or skipped a date | the error names the first missing date; run the same `generate` locally |
 | Load the grocery data | validation, detection or the database failed | the run row's `detail` names the date and the error; fix, then run the workflow with no dates |
 | Build the dbt marts | a model or a data test failed; or "a grocery load held the grocery run lock for 600 s": the build runs under the ETL's run lock (so no load commits between two marts' watermark reads) and waited 10 minutes for another load that held it | the log names the test; for the lock, find the other load (a manual command or backfill) and run the workflow again once it ends; either way the data is loaded and the API still answers, from the landing tables (`served_from: landing`, see below). A warning "could not release the grocery run lock" after a good build is not a failure: the lock's session was lost, and the lock went with it |
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
-| Revalidate the portal and warm its pages | 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200 after its tries, or has no element saying what it was built from; or "portal pages not built from the database ... after 3 re-clear(s)": a page kept rendering from the portal's fixtures (or with another date) through three re-clears (see below) | the summary's Portal revalidation row names the pages and counts the re-clears and retried requests; for fixture pages check the API's latency and logs, then run the workflow with no dates |
+| Revalidate the portal and warm its pages | the API's `/summary/stores` or `/summary/departments` lists nothing, so there is no warm list; 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200 after its tries, or has no element saying what it was built from; or "portal pages not built from the database ... after 3 re-clear(s)": a page kept rendering from the portal's fixtures (or with another date) through three re-clears (see below) | the summary's Portal revalidation row names the pages and counts the re-clears and retried requests; for fixture pages check the API's latency and logs, then run the workflow with no dates |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
 | Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it | see "The macro refresh" below; nothing else needs fixing |
 
@@ -553,8 +790,9 @@ plan). To undo a bad load or a mistaken manual change inside it:
    date, rebuilds the marts and revalidates the portal.
 
 Outside the window, the grocery data can be rebuilt from code: on an
-empty database, setup step 2 and one run with no dates reproduce every
-value (only `load_id` differs), because the sim and the ETL are
-deterministic. The run history in
+empty database, one run with `start` 2024-01-01 and `end` yesterday
+(knot-shore), or setup step 2 and one run with no dates (reference-8),
+reproduces every value (only `load_id` differs), because the sim and the
+ETL are deterministic. The run history in
 `ops.pipeline_runs` and the macro series are not rebuilt that way; the
 next macro refresh reloads the series from FRED and BLS.
