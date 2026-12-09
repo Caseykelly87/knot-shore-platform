@@ -408,6 +408,16 @@ expect the load and the build to take longer, within the job's hour.
 
 2. **owner:** GitHub, the repository, Settings, Environments, `cutover`,
    add the secret `DATABASE_URL_DIRECT` with the branch's direct URL.
+3. **agent:** check the names are there (the commands print names, not
+   values): `KS_CHAIN` and `KS_READ_ROLE` as variables,
+   `DATABASE_URL_DIRECT` as the secret. Without `KS_READ_ROLE` the
+   build does not grant the marts to the API's role, and step 5.3 shows
+   `served_from: landing`.
+
+   ```bash
+   gh variable list --env cutover --repo Caseykelly87/knot-shore-platform
+   gh secret list --env cutover --repo Caseykelly87/knot-shore-platform
+   ```
 
 ### 3. Build the knot-shore history in the branch (agent)
 
@@ -423,6 +433,18 @@ Its summary must say Environment `cutover`, Chain `KS_CHAIN knot-shore;
 database holds knot-shore`, and dbt `ERROR=0`. If a day has passed
 before the switch, run it again with no dates (`-f target=cutover`
 only): it loads every date after the branch's last one.
+
+Every run of the workflow, production or cutover, is in one concurrency
+group. GitHub keeps one pending run per group and cancels the older
+pending one when another queues, so a cutover run waiting behind a
+running one is cancelled if a scheduled run queues after it. Dispatch a
+cutover run only when this shows no run in progress or queued, and not
+within an hour before 10:07, 11:23 or 15:47 UTC; if it still ends as
+cancelled, dispatch it again.
+
+```bash
+gh run list --workflow daily-pipeline.yml --repo Caseykelly87/knot-shore-platform --limit 3
+```
 
 ### 4. Pin the live API to the secret version it reads (agent)
 
