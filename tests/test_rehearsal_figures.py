@@ -123,3 +123,100 @@ def test_bump_without_a_store_takes_the_lowest_store_id_in_the_file(tmp_path: Pa
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines[1] == "2026-01-02,1,112240.59,111016.28,2779,12305.0,0.1108"
     assert lines[2] == ROWS[1]
+
+
+# A store that opens inside the rehearsal's dates must be absent from the
+# API and the portal before the load and present after it, and the trade
+# areas must count only the stores the API lists.
+
+DIM_STORES = (
+    "store_id,store_name,street,subdivision,city,zip,county_fips,trade_area_profile,sqft,"
+    "open_date,base_daily_revenue,close_date,region\n"
+    "1,A,,,,,,suburban-family,40000,2011-08-22,90000,,\n"
+    "24,B,,,,,,value-market,30000,2025-09-15,60000,,\n"
+    "25,C,,,,,,urban-dense,30000,2026-04-13,60000,,\n"
+    "26,D,,,,,,urban-dense,30000,2026-10-19,60000,,\n"
+)
+
+
+def test_openings_are_the_stores_whose_open_date_falls_in_the_range(tmp_path: Path) -> None:
+    (tmp_path / "dimensions").mkdir()
+    (tmp_path / "dimensions" / "dim_stores.csv").write_text(DIM_STORES, encoding="utf-8")
+    assert figures.openings(tmp_path, "2026-04-12", "2026-04-14") == [25]
+    assert figures.openings(tmp_path, "2026-01-01", "2026-01-03") == []
+    assert figures.openings(tmp_path, "2026-04-13", "2026-10-19") == [25, 26]
+
+
+class ChainApi:
+    """/summary/stores, /summary/stores/{id}, /summary/dashboard and /health
+    for a chain whose listed stores and trade-area counts are given."""
+
+    def __init__(self, listed: list[int], counts: list[int], chain: str = "knot-shore",
+                 source: str = "mart") -> None:
+        self.listed, self.counts, self.chain, self.source = listed, counts, chain, source
+
+    def __call__(self, url: str) -> tuple[int, Any]:
+        path = url.split("http://api", 1)[1]
+        if path == "/summary/stores":
+            return 200, {"stores": [{"store_id": n} for n in self.listed],
+                         "served_from": self.source}
+        if path.startswith("/summary/stores/"):
+            return (200, {"store": {}}) if int(path.rsplit("/", 1)[1]) in self.listed \
+                else (404, None)
+        if path == "/summary/dashboard":
+            return 200, {"trade_areas": [{"store_count": n} for n in self.counts],
+                         "served_from": self.source}
+        if path == "/health":
+            return 200, {"grocery_pipeline": {"chain_id": self.chain}}
+        raise AssertionError(url)
+
+
+def test_the_trade_areas_count_the_listed_stores() -> None:
+    line, problems = figures.trade_areas(ChainApi(list(range(1, 26)), [12, 7, 6]), "http://api")
+    assert problems == []
+    assert line == "25 stores listed, trade areas count 25 (served from mart)"
+
+
+def test_a_trade_area_count_that_includes_an_unopened_store_is_a_problem() -> None:
+    _, problems = figures.trade_areas(ChainApi(list(range(1, 25)), [12, 7, 6]), "http://api")
+    assert problems == ["trade areas count 25 stores, the API lists 24"]
+
+
+def test_the_chain_on_health_must_be_the_one_loaded() -> None:
+    assert figures.chain_problems(ChainApi([1], [1]), "http://api", "knot-shore") == []
+    assert figures.chain_problems(ChainApi([1], [1], chain="reference-8"), "http://api",
+                                  "knot-shore") == ["/health chain_id is 'reference-8', "
+                                                    "expected 'knot-shore'"]
+
+
+class Portal:
+    def __init__(self, pages: dict[str, tuple[int, str]]) -> None:
+        self.pages = pages
+
+    def __call__(self, url: str) -> tuple[int, str]:
+        return self.pages.get(url.split("http://portal", 1)[1], (404, ""))
+
+
+def test_a_store_not_open_yet_is_absent_everywhere() -> None:
+    problems = figures.store_problems(ChainApi(list(range(1, 25)), [24]), Portal({}),
+                                      "http://api", "http://portal", 25, present=False)
+    assert problems == []
+
+
+def test_a_store_listed_before_its_opening_is_a_problem() -> None:
+    problems = figures.store_problems(ChainApi(list(range(1, 26)), [25]), Portal({}),
+                                      "http://api", "http://portal", 25, present=False)
+    assert "/summary/stores lists store 25" in problems
+    assert "/summary/stores/25 answered 200, expected 404" in problems
+
+
+def test_an_opened_store_is_listed_and_its_page_is_from_the_database() -> None:
+    page = '<p data-source="database" data-through="2026-04-14">x</p>'
+    portal = Portal({"/stores/25": (200, page)})
+    assert figures.store_problems(ChainApi(list(range(1, 26)), [25]), portal, "http://api",
+                                  "http://portal", 25, present=True, through="2026-04-14") == []
+    stale = Portal({"/stores/25": (200, page.replace("database", "portal-fixture"))})
+    problems = figures.store_problems(ChainApi(list(range(1, 26)), [25]), stale, "http://api",
+                                      "http://portal", 25, present=True, through="2026-04-14")
+    assert problems == ["portal /stores/25 is not from the database through 2026-04-14: "
+                        "data-source='portal-fixture' data-through='2026-04-14'"]
