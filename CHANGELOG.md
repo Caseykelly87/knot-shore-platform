@@ -8,6 +8,71 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- `KS_CHAIN` chooses the chain everywhere in this repository. The compose
+  stack reads it with `KS_WINDOW_START`, `KS_WINDOW_DAYS`,
+  `KS_WINDOW_END`, `KS_REHEARSAL_THROUGH` and `KS_DBT_VARS` (defaults: the
+  reference-8 run as before); the daily job reads it from its GitHub
+  environment (`knot-shore` when unset) and passes `--chain` to every sim
+  command, with no seed: the chain file holds it.
+- `daily_job.py chain-check`, run before anything is generated: it stops
+  when the database holds another chain than `KS_CHAIN`, or holds
+  history from before runs recorded a chain (the reference chain) and
+  `KS_CHAIN` is another. `status` reports the database's chain.
+- `scripts/acceptance.sh --chain knot-shore`: six weeks of the live chain
+  (2026-03-01 to 2026-04-11) and a rehearsal across store 25's opening
+  on 2026-04-13, which checks the store is absent from the API and the
+  portal before the load and listed, warmed and built from the database
+  after it, that the trade areas count only the listed stores on both
+  API instances, that `/health` names the chain and that an unopened
+  store's page is a 404. The `e2e-smoke` workflow runs it after the
+  reference run (workflow patch).
+- `rehearsal_figures.py openings`, `store`, `trade-areas` and `chain`,
+  which the rehearsal uses for those checks in both modes.
+- `scripts/check_snapshots.sh` and `docker/snapshots/reference-8/manifest.json`:
+  the frozen-window check compares the stack's answers with the snapshot
+  manifest recorded for its chain and window (the portal's own for
+  knot-shore).
+- `check_byte_identity.sh --rebuild` builds both chains' canonical files
+  from the pinned sim and ETL and compares each with its committed copy;
+  the `byte-identity` workflow runs it as a second job (workflow patch).
+- A `cutover` target for a manual run of the daily workflow (workflow
+  patch): it loads and builds the database of the GitHub environment
+  `cutover` and touches nothing live. The runbook's "Switching the live
+  chain" and decision record 0017 describe the cut-over that uses it,
+  and "Release order for the chain-aware release" the order of deploys.
+- `KS_DBT_VARS`, passed to the dbt build as `--vars` when set; only the
+  short knot-shore mode sets it.
+
+### Changed
+
+- Pins: sim-engine 6cd5cab, etl 2be6147, api d8f9a77, portal 1093137,
+  the chain-aware releases of each service.
+- The pages the job warms and checks come from the API at run time: the
+  five index pages, every store in `/summary/stores` and every
+  department in `/summary/departments`. The copied list of 23 paths and
+  the README guard that held it equal to the portal's build list are
+  gone. The first page is requested alone, the rest four at a time, and
+  each page's time is logged; the revalidate step writes the page count
+  and needs `--api-url`. The step's limit is 20 minutes (14.4 minutes
+  worst case at 49 pages; the arithmetic is in the workflow).
+- The job summary shows the environment, `KS_CHAIN`, the chain the
+  database holds and the number of pages warmed (workflow patch).
+- `check_byte_identity.sh` no longer compares the ETL's canonical files
+  with the API's fixtures, which now hold different chains; without
+  options it checks that each set is complete.
+- `check_schema_contract.py` reads `ALTER TABLE ... RENAME COLUMN` (the
+  column keeps its place and type), passes over `UPDATE`, and reads
+  `marts.mart_builds` from the warehouse macro that creates it.
+- The sim and ETL images take the chain and window from the environment;
+  the ETL image gives the canonical build the chain's own rules file.
+  The README guard checks the default window in compose and both images.
+- Decision record 0015 (the chain is data) is implemented; 0004 and 0009
+  say where the warm list comes from.
+
+## [1.2.0] - 2026-12-06
+
+### Added
+
 - A `postgres` service (Postgres 16, named volume, healthcheck) with
   credentials that exist only on the compose network.
 - The ETL service migrates the database with Alembic and loads the seed-42
