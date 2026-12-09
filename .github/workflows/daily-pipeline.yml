@@ -15,6 +15,18 @@ name: daily-pipeline
 # of scripts/daily_job.py, which the compose stack's daily service also
 # runs. docs/runbook.md covers setup and what to do when a run fails.
 #
+# The chain is the variable KS_CHAIN of the run's environment (knot-shore
+# when unset). The sim generates that chain, the ETL takes its rules from
+# the sim's manifest, and the job stops before generating anything if the
+# database holds another chain. The page list comes from the API at run
+# time, so a store that opens later is warmed and checked from its
+# opening day.
+#
+# A manual run can target the environment cutover instead of production
+# (docs/runbook.md, Switching the live chain): the same load and dbt
+# build into the database that environment names, with no macro refresh
+# and nothing sent to the live API or portal.
+#
 # Three triggers start it, and each run records which one in its job
 # summary and in ops.pipeline_runs.trigger: a Google Cloud Scheduler job
 # that dispatches the workflow at 10:07 UTC with trigger=cloud-scheduler
@@ -50,6 +62,14 @@ on:
         required: false
         default: manual
         type: string
+      target:
+        description: "The GitHub environment whose database to load: production, or cutover while a new chain is built in a Neon branch."
+        required: false
+        default: production
+        type: choice
+        options:
+          - production
+          - cutover
 
 permissions:
   contents: read
@@ -64,9 +84,10 @@ jobs:
   load:
     if: vars.LIVE_PIPELINE_ENABLED == 'true'
     runs-on: ubuntu-latest
-    environment: production
+    # Scheduled runs have no inputs, so they always load production.
+    environment: ${{ inputs.target || 'production' }}
     # The long steps have their own limits (dbt build 10 minutes waiting
-    # for the run lock plus the build, revalidation 25, the check 10), so
+    # for the run lock plus the build, revalidation 20, the check 10), so
     # with setup, the load and the wake-up the job fits in an hour and a
     # stuck step fails with its own name before the job is cancelled.
     timeout-minutes: 60
@@ -76,6 +97,9 @@ jobs:
       ETL_PY: ${{ github.workspace }}/.venv-etl/bin/python
       DBT_PY: ${{ github.workspace }}/.venv-dbt/bin/python
       LOG_FORMAT: json
+      TARGET: ${{ inputs.target || 'production' }}
+      # The chain this environment loads; daily_job.py reads it.
+      KS_CHAIN: ${{ vars.KS_CHAIN || 'knot-shore' }}
     steps:
       # Every value that could appear in a log is masked before any step
       # uses it. GitHub masks each secret as a whole; the parts of the
@@ -92,17 +116,23 @@ jobs:
           PORTAL_URL: ${{ vars.PORTAL_URL }}
           KS_READ_ROLE: ${{ vars.KS_READ_ROLE }}
         run: |
+          # A cutover run loads and builds only: it needs the database.
+          needed="DATABASE_URL_DIRECT"
+          [ "$TARGET" != production ] || needed="$needed REVALIDATE_SECRET API_BASE_URL PORTAL_URL"
           missing=""
-          for name in DATABASE_URL_DIRECT REVALIDATE_SECRET API_BASE_URL PORTAL_URL; do
+          for name in $needed; do
             [ -n "${!name}" ] || missing="$missing $name"
           done
           if [ -n "$missing" ]; then
-            echo "::error::Not set in the production environment:$missing (see docs/runbook.md, First-time setup)"
+            echo "::error::Not set in the $TARGET environment:$missing (see docs/runbook.md, First-time setup)"
             exit 1
           fi
-          for name in FRED_API_KEY BLS_API_KEY; do
-            [ -n "${!name}" ] || echo "::warning::$name is not set; the macro refresh will fail and be recorded as failed, the grocery load is not affected"
-          done
+          echo "Environment $TARGET, chain $KS_CHAIN"
+          if [ "$TARGET" = production ]; then
+            for name in FRED_API_KEY BLS_API_KEY; do
+              [ -n "${!name}" ] || echo "::warning::$name is not set; the macro refresh will fail and be recorded as failed, the grocery load is not affected"
+            done
+          fi
           [ -n "$KS_READ_ROLE" ] || echo "::warning::KS_READ_ROLE is not set; dbt will not grant the marts to the API's role, and the API will compute all summary figures from the landing tables"
           python3 - <<'PY'
           import os
@@ -166,6 +196,17 @@ jobs:
         run: |
           "$ETL_PY" scripts/daily_job.py migrate
 
+      # The database must hold KS_CHAIN, or be empty: two chains' store ids
+      # overlap, so a load of another chain would mix their histories.
+      # History from before runs recorded a chain is reference-8.
+      - name: Check the database holds the chain
+        id: chain
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py chain-check
+
       - name: Work out which dates to load
         id: plan
         shell: bash
@@ -207,11 +248,15 @@ jobs:
           KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}
         run: |
           mkdir -p "$RUNNER_TEMP/sim-output"
+          # The macro series are production's; a cutover run leaves them
+          # as the new branch copied them.
+          macro=(--with-macro)
+          [ "$TARGET" = production ] || macro=()
           set +e
           if [ "$MODE" = replace ]; then
-            "$ETL_PY" scripts/daily_job.py replace --output "$RUNNER_TEMP/sim-output" --start "$START" --end "$END" --with-macro --trigger "$KS_RUN_TRIGGER"
+            "$ETL_PY" scripts/daily_job.py replace --output "$RUNNER_TEMP/sim-output" --start "$START" --end "$END" "${macro[@]}" --trigger "$KS_RUN_TRIGGER"
           else
-            "$ETL_PY" scripts/daily_job.py load --output "$RUNNER_TEMP/sim-output" --through "$THROUGH" --with-macro --trigger "$KS_RUN_TRIGGER"
+            "$ETL_PY" scripts/daily_job.py load --output "$RUNNER_TEMP/sim-output" --through "$THROUGH" "${macro[@]}" --trigger "$KS_RUN_TRIGGER"
           fi
           rc=$?
           set -e
@@ -268,7 +313,7 @@ jobs:
       # Cloud Run scales to zero, so the first request can take several
       # seconds; a 503 with Retry-After (database busy) is waited out.
       - name: Wake the API
-        if: steps.load.outputs.busy != 'true'
+        if: steps.load.outputs.busy != 'true' && env.TARGET == 'production'
         shell: bash
         env:
           API_BASE_URL: ${{ vars.API_BASE_URL }}
@@ -282,42 +327,51 @@ jobs:
       # backoff; 409 upstream_serving_fixtures means the API is not on its
       # database and the cached pages are kept; 401 and 503 mean the token
       # or the portal's settings are wrong. Those fail the job at once.
-      # After a 200 the step requests each of the 23 pages in the portal's
-      # PAGES_TO_WARM (copied in daily_job.py, guarded by the README
-      # guard), the drilldowns included. The portal caches a page it built
-      # from its fixtures (a slow API) for five minutes under the data
-      # tag, so such a page, or one with another date, makes the step
+      # After a 200 the step reads the warm list from the API: the five
+      # index and insight pages, then every store in /summary/stores and
+      # every department in /summary/departments (39 pages on the
+      # knot-shore frozen window, 41 at the end of 2026, 49 with all 34
+      # stores in 2030). It requests the first page alone, then the rest
+      # four at a time, logging each page's time. The portal caches a page
+      # it built from its fixtures (a slow API) for five minutes under the
+      # data tag, so such a page, or one with another date, makes the step
       # clear the portal again after a wait and warm every page again, for
       # at most 210 s of waits; it fails unless every page then says
       # data-source="database" and the new date. The summary shows the
-      # re-clears, the retried requests and the pages that fell back.
-      # Its own limit, from the bounded path: a pass renders 23 pages at
-      # up to about 8 s each (the portal's 7 s upstream budget plus the
-      # render), 184 s; a clear and up to three re-clears mean 4 passes,
-      # 736 s, plus 210 s of waits and 4 clears of up to 30 s each, 120 s:
-      # 1066 s, about 18 minutes. 25 minutes leaves room for slow renders;
-      # a portal that keeps timing out page after page (each page can wait
-      # out the job's whole backoff) fails here instead of using the job's
-      # hour.
+      # page count, the re-clears, the retried requests and the pages that
+      # fell back.
+      # Its own limit, from the bounded path at 49 pages, each up to about
+      # 8 s (the portal's 7 s upstream budget plus the render): the two
+      # list reads, up to 60 s each, 120 s; a pass renders the first page
+      # alone and the other 48 in 12 rounds of four, 8 + 96 = 104 s; a
+      # clear and up to three re-clears mean 4 passes, 416 s, plus 210 s
+      # of waits and 4 clears of up to 30 s each, 120 s: 866 s, about 14.4
+      # minutes. One page at a time, the same run would take 1,898 s plus
+      # the list reads, over the 25 minutes this step had. 20 minutes
+      # leaves room for slow renders; a portal that keeps timing out page
+      # after page (each page can wait out the job's whole backoff) fails
+      # here instead of using the job's hour.
       - name: Revalidate the portal and warm its pages
         id: revalidate
-        if: steps.load.outputs.busy != 'true'
-        timeout-minutes: 25
+        if: steps.load.outputs.busy != 'true' && env.TARGET == 'production'
+        timeout-minutes: 20
         shell: bash
         env:
           PORTAL_URL: ${{ vars.PORTAL_URL }}
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
           REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
           THROUGH: ${{ steps.status.outputs.data_through }}
         run: |
-          "$ETL_PY" scripts/daily_job.py revalidate --portal-url "$PORTAL_URL" --through "$THROUGH"
+          "$ETL_PY" scripts/daily_job.py revalidate --portal-url "$PORTAL_URL" --api-url "$API_BASE_URL" --through "$THROUGH"
 
       # The API's /freshness must name this run and the database's last
-      # date, and every warmed page must still say it was built from the
-      # database through that date (now served from the portal's cache).
-      # Cached pages answer at once, so one pass takes well under a
-      # minute; 10 minutes leaves room for the API's backoff on /freshness.
+      # date, and every page on the API's lists must still say it was
+      # built from the database through that date (now served from the
+      # portal's cache). Cached pages answer at once, so one pass, four at
+      # a time, takes well under a minute; 10 minutes leaves room for the
+      # API's backoff on /freshness (up to 195 s) and the two list reads.
       - name: Check that the API and the portal show the new data
-        if: steps.load.outputs.busy != 'true'
+        if: steps.load.outputs.busy != 'true' && env.TARGET == 'production'
         timeout-minutes: 10
         shell: bash
         env:
@@ -335,7 +389,7 @@ jobs:
       # runs that tried the refresh all failed, this fails the job.
       - name: Check the macro refresh
         id: macro
-        if: steps.load.outputs.busy != 'true'
+        if: steps.load.outputs.busy != 'true' && env.TARGET == 'production'
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
@@ -394,17 +448,21 @@ jobs:
           RETRIES: ${{ steps.revalidate.outputs.revalidate_retries }}
           FELL_BACK: ${{ steps.revalidate.outputs.revalidate_fallback_pages }}
           REVALIDATE_OUTCOME: ${{ steps.revalidate.outcome }}
+          PAGES: ${{ steps.revalidate.outputs.revalidate_pages }}
+          DATABASE_CHAIN: ${{ steps.status.outputs.chain_id }}
+          CHECKED_CHAIN: ${{ steps.chain.outcome }}
         run: |
           DBT_TEXT="not reached"
           [ -z "$DBT_SECONDS" ] || DBT_TEXT="$DBT_SECONDS s"
           RECORDED="not recorded"
           [ -z "$RUN_TRIGGER" ] || RECORDED="run row says $RUN_TRIGGER"
           REVALIDATION="not reached"
+          [ "$TARGET" = production ] || REVALIDATION="not run: the $TARGET environment's database serves no portal"
           case $REVALIDATE_OUTCOME in
             failure|cancelled) REVALIDATION="$REVALIDATE_OUTCOME before it wrote its counts (timed out or stopped; see the step's log)" ;;
           esac
           if [ -n "$RECLEARS" ]; then
-            REVALIDATION="$RECLEARS re-clear(s), $RETRIES retried request(s)"
+            REVALIDATION="${PAGES:-?} pages from the API's lists, $RECLEARS re-clear(s), $RETRIES retried request(s)"
             [ -z "$FELL_BACK" ] || REVALIDATION="$REVALIDATION; built from the fixtures or another date: $FELL_BACK"
           fi
           {
@@ -413,6 +471,8 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| Trigger | ${TRIGGER:-unknown} (event ${EVENT}; ${RECORDED}) |"
+            echo "| Environment | ${TARGET} |"
+            echo "| Chain | KS_CHAIN ${KS_CHAIN}; database holds ${DATABASE_CHAIN:-no recorded chain} (chain check ${CHECKED_CHAIN:-not reached}) |"
             echo "| Plan | ${MODE:-not reached} ${START:+$START to $END} (${DAYS:-?} dates) |"
             echo "| Run | ${RUN_ID:-none} ${RUN_STATUS:+($RUN_STATUS)} |"
             echo "| Rows written | store ${ROWS_STORE:-0}, department ${ROWS_DEPARTMENT:-0}, flags ${ROWS_FLAGS:-0} |"

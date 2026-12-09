@@ -2,9 +2,10 @@ name: e2e-smoke
 
 # Builds the images, runs the pipeline from empty volumes and checks the
 # database, the daily rehearsal, the served numbers, the detection
-# holdout, the portal's pages and the warehouse build. It is the same
-# script the README gives for a local run, so CI and a laptop check the
-# same things.
+# holdout, the portal's pages and the warehouse build, first for the
+# reference chain, then for a short window of the live knot-shore chain
+# that crosses a store's opening. It is the same script the README gives
+# for a local run, so CI and a laptop check the same things.
 on:
   push:
     branches: [dev, main]
@@ -24,8 +25,13 @@ jobs:
     # A cold build of every image (the daily image installs the sim and
     # the ETL again), the two sim runs, the ETL over both trees with the
     # database load, the rehearsal and the dbt build take about 12 to 18
-    # minutes; 45 caps a hung healthcheck or a container that never exits.
-    timeout-minutes: 45
+    # minutes for the reference chain. The knot-shore run reuses the
+    # built images and generates six weeks: outside Docker its one-shot
+    # steps took 14 s and its rehearsal 1 min 46 s, against 51 s and
+    # 3 min 48 s for the reference chain, so it adds its container
+    # start-up and a few minutes. 50 caps a hung healthcheck or a
+    # container that never exits.
+    timeout-minutes: 50
     steps:
       - name: Check out repository with submodules
         uses: actions/checkout@v7
@@ -36,6 +42,13 @@ jobs:
       # ubuntu-latest ships Docker Engine, the Compose v2 plugin and curl.
       # On failure the script prints container state and the last log
       # lines of every service before tearing the stack down.
-      - name: Run the acceptance script
+      - name: Run the acceptance script for the reference chain
         shell: bash
         run: bash scripts/acceptance.sh
+
+      # Store 25 opens inside the rehearsal's dates and is not in the
+      # portal's build: absent before the load, listed, warmed and checked
+      # after it.
+      - name: Run the acceptance script for a short knot-shore window
+        shell: bash
+        run: bash scripts/acceptance.sh --chain knot-shore

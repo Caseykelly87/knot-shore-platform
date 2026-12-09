@@ -1,9 +1,12 @@
 name: byte-identity
 
-# Static cross-repo checks between the pinned ETL and API: the API's
-# bundled fixtures must equal the ETL's canonical files, the constants
-# the API copies from the ETL must still match their source, and the
-# tables the API reads must match the ETL's migrations and marts.
+# Cross-repo checks between the pinned services. Static: both canonical
+# file sets are complete, the portal's OpenAPI copy equals the API's,
+# the constants the API copies from the ETL still match their source,
+# and the tables the API reads match the ETL's migrations and marts.
+# Rebuilt: the ETL commits the reference-8 chain's canonical files and
+# the API bundles the knot-shore chain's; each set must equal a fresh
+# build of its own chain from the pinned sim and ETL.
 on:
   push:
     branches: [dev, main]
@@ -28,7 +31,7 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Compare the five canonical files between ETL and API
+      - name: Check both canonical file sets and the OpenAPI copy
         shell: bash
         run: bash scripts/check_byte_identity.sh
 
@@ -42,3 +45,43 @@ jobs:
       - name: Check the API's read models against the ETL's migrations
         shell: bash
         run: python3 scripts/check_schema_contract.py
+
+  rebuild-canonical-files:
+    runs-on: ubuntu-latest
+    # Installing the sim and the ETL takes about a minute; generating both
+    # chains' two seeds and building their files took 119 s on two cores.
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository with submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            docker/requirements-sim-engine.txt
+            services/etl/requirements.txt
+
+      # The sim with the pins the canonical files were made with, and the
+      # ETL's runtime pins, as the daily workflow installs them.
+      - name: Install the sim and the ETL
+        shell: bash
+        run: |
+          python -m venv .venv-sim
+          .venv-sim/bin/pip install --disable-pip-version-check -q -e services/sim-engine -r docker/requirements-sim-engine.txt
+          python -m venv .venv-etl
+          .venv-etl/bin/pip install --disable-pip-version-check -q -r services/etl/requirements.txt
+
+      - name: Rebuild each chain's canonical files and compare them with its copy
+        shell: bash
+        env:
+          SIM_PYTHON: ${{ github.workspace }}/.venv-sim/bin/python
+          ETL_PYTHON: ${{ github.workspace }}/.venv-etl/bin/python
+          LOG_FORMAT: json
+        run: bash scripts/check_byte_identity.sh --rebuild
