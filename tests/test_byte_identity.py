@@ -168,3 +168,36 @@ def test_rebuild_needs_both_interpreters(tmp_path: Path) -> None:
     done = run(repo(tmp_path), "--rebuild", stand_ins=False)
     assert done.returncode == 2
     assert "SIM_PYTHON" in done.stderr and "ETL_PYTHON" in done.stderr
+
+
+def with_profiles(root: Path, api_copy: str = "profile,display_order\nsuburban-family,1\n",
+                  etl_file: str = "profile,display_order\nsuburban-family,1\n") -> Path:
+    """The API bundles a copy of the ETL's trade-area profiles file next to
+    its fixtures; it orders trade areas by it in file mode."""
+    profiles = root / "services" / "etl" / "config" / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "trade_area_profiles.csv").write_text(etl_file)
+    (root / "services" / "api" / "app" / "fixtures" / "trade_area_profiles.csv").write_text(
+        api_copy)
+    return root
+
+
+def test_the_apis_profiles_copy_is_allowed_and_compared_with_the_etls(tmp_path: Path) -> None:
+    done = run(with_profiles(repo(tmp_path)), stand_ins=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "UNEXPECTED" not in done.stdout
+    assert "MATCH      trade_area_profiles.csv" in done.stdout
+
+
+def test_a_profiles_copy_that_differs_from_the_etls_fails(tmp_path: Path) -> None:
+    root = with_profiles(repo(tmp_path), api_copy="profile,display_order\nsuburban-family,2\n")
+    done = run(root, stand_ins=False)
+    assert done.returncode == 1
+    assert "MISMATCH   trade_area_profiles.csv" in done.stdout
+
+
+def test_a_profiles_copy_with_windows_line_ends_still_matches(tmp_path: Path) -> None:
+    root = with_profiles(repo(tmp_path),
+                         api_copy="profile,display_order\r\nsuburban-family,1\r\n")
+    done = run(root, stand_ins=False)
+    assert done.returncode == 0, done.stdout + done.stderr
