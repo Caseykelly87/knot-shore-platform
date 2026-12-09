@@ -143,8 +143,8 @@ def test_another_recorded_chain_is_refused_naming_both() -> None:
 
 
 def test_history_from_before_runs_recorded_a_chain_is_the_reference_chain() -> None:
-    # Every load before ops.pipeline_runs.chain_id existed was reference-8,
-    # and the ETL lets any chain load on top of such a history.
+    # Every load before ops.pipeline_runs.chain_id existed was reference-8;
+    # the ETL reads such a history the same way.
     assert daily_job.chain_problem("reference-8", None, has_rows=True) is None
     problem = daily_job.chain_problem("knot-shore", None, has_rows=True)
     assert problem is not None
@@ -164,7 +164,8 @@ def recorded(monkeypatch: pytest.MonkeyPatch, chain: str | None, rows: bool,
         if "information_schema.columns" in sql:
             return [{"present": 1}] if column else []
         if "ops.pipeline_runs" in sql:
-            return [{"chain_id": chain, "run_id": 7}] if chain else []
+            return [{"chain_id": chain, "run_id": 7, "status": "succeeded",
+                     "business_date_from": None}] if chain else []
         if "grocery.store_daily_metrics" in sql:
             return [{"has_rows": rows}]
         raise AssertionError(sql)
@@ -232,3 +233,36 @@ def test_status_reports_the_chain_the_database_holds(
     monkeypatch.setattr(daily_job, "_query", query)
     assert daily_job.cmd_status(argparse.Namespace()) == 0
     assert "chain_id=knot-shore" in out.read_text().splitlines()
+
+
+def run_row(run_id: int, chain: str, status: str, loaded: bool) -> dict[str, object]:
+    return {"run_id": run_id, "chain_id": chain, "status": status,
+            "business_date_from": "2026-12-01" if loaded else None}
+
+
+def test_a_failed_run_that_committed_dates_names_the_chain() -> None:
+    # run-daily keeps the dates it loaded before a failure, so a first load
+    # that failed part-way leaves that chain's rows: the ETL counts it, and
+    # the job must too, or it would call those rows reference-8.
+    runs = [run_row(2, "knot-shore", "failed", loaded=True)]
+    assert daily_job.latest_recorded_chain(runs) == ("knot-shore", 2)
+
+
+def test_a_refused_run_does_not_name_the_chain() -> None:
+    # A run refused before loading names the chain it was given but wrote
+    # nothing, so the chain of the run before it still holds.
+    runs = [run_row(3, "knot-shore", "failed", loaded=False),
+            run_row(2, "reference-8", "succeeded", loaded=True)]
+    assert daily_job.latest_recorded_chain(runs) == ("reference-8", 2)
+
+
+def test_a_successful_run_names_the_chain_even_with_nothing_loaded() -> None:
+    runs = [run_row(4, "knot-shore", "succeeded", loaded=False),
+            run_row(3, "reference-8", "succeeded", loaded=True)]
+    assert daily_job.latest_recorded_chain(runs) == ("knot-shore", 4)
+
+
+def test_no_run_naming_a_chain_names_none() -> None:
+    assert daily_job.latest_recorded_chain([]) == (None, None)
+    assert daily_job.latest_recorded_chain(
+        [run_row(1, "knot-shore", "running", loaded=False)]) == (None, None)
