@@ -23,6 +23,7 @@ merged.
 | `KS_READ_ROLE` | variable | GitHub environment `production` | the dbt step: the API's read-only role, granted the marts on every build |
 | `KS_CHAIN` | variable | GitHub environment `production` (and `cutover` during a switch) | the chain the job generates and loads: `reference-8` or `knot-shore`; `knot-shore` when unset. The job stops before generating anything if the database holds another chain (see "Switching the live chain") |
 | `DATABASE_URL` | secret | Google Secret Manager, read by Cloud Run | the API (Neon pooled URL, read-only role) |
+| `DATABASE_URL_SECRET_VERSION` | variable | GitHub, the API repository | the version of `DATABASE_URL` the API's Deploy workflow deploys; `latest` when unset |
 | `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 5000) |
 | GitHub dispatch token | fine-grained personal access token | the `Authorization` header of the Cloud Scheduler job `daily-pipeline-dispatch` | the daily dispatch at 10:07 UTC (see "The daily trigger") |
 
@@ -74,13 +75,13 @@ touched. Scheduled and Cloud Scheduler runs always use `production`.
 4. **API.** Follow `docs/deploy.md` in the API repository. Its secret
    `DATABASE_URL` is the pooled URL of the read-only role. The API
    repository's default branch must be `main`, or its Deploy workflow is
-   never registered. The Deploy workflow passes the secret to Cloud Run
-   as `DATABASE_URL:latest`, which Cloud Run reads each time an instance
-   starts. The API scales to zero, so a new version of the secret
-   reaches it at its next cold start, whatever revision is serving; run
-   the Deploy workflow to make that immediate. A revision deployed with
-   a version number instead (as during "Switching the live chain")
-   keeps that version until it is replaced.
+   never registered. Set the API repository's variable
+   `DATABASE_URL_SECRET_VERSION` to the secret's version number: the
+   Deploy workflow passes `DATABASE_URL:<that version>` to Cloud Run, and
+   a revision reads exactly that version at every instance start. Left
+   unset, the workflow passes `latest`, which Cloud Run reads each time
+   an instance starts; the API scales to zero, so a new version of the
+   secret would reach it at its next cold start.
 5. **Portal.** In the Vercel project set `API_MODE` to `online`,
    `API_BASE_URL` to the API's address and `REVALIDATE_SECRET` to a long
    random value (for example from `openssl rand -hex 32`), then redeploy
@@ -308,10 +309,12 @@ fixtures. To keep that window to hours, do the releases and the switch
 on one day, in this order, starting after the day's last scheduled run
 (15:47 UTC) has finished:
 
-1. Deploy the API release (its repository's `main`, Deploy workflow).
-   It serves today's database unchanged: until the new ETL's first
-   build it answers the dashboard and store summaries from the landing
-   tables and `/health` says `served_from: landing`.
+1. Deploy the API release (its repository's `main`, Deploy workflow),
+   including its Deploy workflow change that reads the variable
+   `DATABASE_URL_SECRET_VERSION`. It serves today's database unchanged:
+   until the new ETL's first build it answers the dashboard and store
+   summaries from the landing tables and `/health` says
+   `served_from: landing`.
 2. Deploy the portal release (Vercel). It reads the API's new store
    fields and falls back to the old ones.
 3. Set `KS_CHAIN` to `reference-8` in the GitHub environment
@@ -350,12 +353,13 @@ its own for a week, so the switch can be undone by pointing the
 settings back ([0017](decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)).
 
 The API moves at one command. Before the switch it is pinned to the
-version number of `DATABASE_URL` it reads (step 4), so adding the new
+version number of `DATABASE_URL` it reads (step 4, through the API
+repository's variable `DATABASE_URL_SECRET_VERSION`), so adding the new
 database's version changes nothing live. The switch is the command that
 sends traffic to a revision deployed with the new version's number
 (step 6.5); the rollback sends it to a revision deployed with the old
-number. The API's Deploy workflow, which deploys `latest`, is turned
-off from step 4 until the switch is done.
+number. The variable always names the version the next Deploy run
+should read, so a later deploy keeps the API where the switch left it.
 
 Who does what: steps marked **owner** handle a connection string or a
 password and are done by the owner in the Neon, GitHub or Google Cloud
@@ -471,55 +475,66 @@ gh run list --workflow daily-pipeline.yml --repo Caseykelly87/knot-shore-platfor
 
 ### 4. Pin the live API to the secret version it reads (agent)
 
-The Deploy workflow gives the API `DATABASE_URL=DATABASE_URL:latest`.
-Cloud Run reads that when each instance starts, and the API scales to
-zero, so while it reads `latest`, adding a version of the secret moves
-the live API to the new database at its next cold start. This step
-removes that: it stops the API's deploys and pins the live API to the
-version number it reads today. From here on, a new version of
-`DATABASE_URL` changes nothing live; only step 6.5, which sends traffic
-to a revision deployed with the new version's number, moves the API.
-Do steps 4 to 6 on the same day.
+The API's Deploy workflow gives the service
+`DATABASE_URL=DATABASE_URL:<version>`, where the version is the API
+repository's variable `DATABASE_URL_SECRET_VERSION`, or `latest` while
+it is unset. Cloud Run reads the secret when each instance starts, and
+the API scales to zero, so with `latest` adding a version of the secret
+moves the live API at its next cold start. This step pins the version
+the API reads today. From here on, a new version of `DATABASE_URL`
+changes nothing live; only step 6.5, which sends traffic to a revision
+deployed with the new version's number, moves the API. Do steps 4 to 6
+on the same day.
 
-1. Stop the API's deploys until step 6.7. A Deploy run would deploy
-   `DATABASE_URL:latest` again, and after step 5 its revision would
-   take no traffic.
-
-   ```bash
-   gh workflow disable deploy.yml --repo Caseykelly87/economic-data-api
-   ```
-
-2. Find the version the API reads now. It prints a number; write it
-   down as N. Rollback uses it.
+1. Find the version the API reads now and write it down as N; rollback
+   uses it. It is the `key` of the `DATABASE_URL` entry the first
+   command prints, or, when that key is `latest`, the number the second
+   command prints.
 
    ```bash
+   gcloud run services describe economic-data-api --project knot-shore --region us-central1 \
+     --format 'yaml(spec.template.spec.containers[0].env)'
    gcloud secrets versions describe latest --secret DATABASE_URL --project knot-shore \
      --format 'value(name.basename())'
    ```
 
-3. Deploy a revision pinned to N, send it all traffic and check.
+2. Set the variable to N, run the Deploy workflow and wait for it. The
+   third command prints the id of the run the second one started (the
+   newest `workflow_dispatch` run) for the fourth.
 
    ```bash
-   gcloud run services update economic-data-api --project knot-shore --region us-central1 \
-     --update-secrets DATABASE_URL=DATABASE_URL:<N>
-   gcloud run services update-traffic economic-data-api --project knot-shore --region us-central1 \
-     --to-latest
+   gh variable set DATABASE_URL_SECRET_VERSION --repo Caseykelly87/economic-data-api --body <N>
+   gh workflow run deploy.yml --repo Caseykelly87/economic-data-api --ref main
+   gh run list --workflow deploy.yml --repo Caseykelly87/economic-data-api --limit 1 \
+     --json databaseId,event,createdAt
+   gh run watch <run id> --repo Caseykelly87/economic-data-api --exit-status
+   ```
+
+3. Check the serving revision.
+
+   ```bash
    gcloud run services describe economic-data-api --project knot-shore --region us-central1 \
      --format 'yaml(spec.template.spec.containers[0].env,status.traffic)'
    ```
 
    The `DATABASE_URL` entry must show `key: '<N>'`, and the traffic one
-   entry with `latestRevision: true` and `percent: 100`. Version N is
-   the value the API already reads, so `<API_BASE_URL>/health` still
+   entry with `latestRevision: true` and `percent: 100`. If the key is
+   `latest`, the API's Deploy workflow does not read the variable yet
+   (release step 1 deploys the version that does): stop here. Version N
+   is the value the API already reads, so `<API_BASE_URL>/health` still
    says `chain_id: reference-8`.
 
 ### 5. Check the branch through a second API revision (agent, after one owner step)
 
+From here until step 6.5, merge nothing to the API's `main`: the
+revision below takes no traffic, which holds all traffic on the step 4
+revision by name, so a Deploy run in between would add a revision that
+serves nothing and that 6.5 would send traffic to.
+
 1. **owner:** Google Cloud console, Secret Manager, create the secret
    `DATABASE_URL_CUTOVER` with the branch's pooled read-only URL.
 2. **agent:** let the API's runtime account read it, and deploy a
-   revision that reads it and takes no traffic. `--no-traffic` keeps
-   all traffic on the revision pinned in step 4.
+   revision that reads it and takes no traffic.
 
    ```bash
    gcloud secrets add-iam-policy-binding DATABASE_URL_CUTOVER --project knot-shore \
@@ -566,12 +581,14 @@ the crons at 11:23 and 15:47 UTC). Nothing live changes until 6.5;
      the number down. Rollback checks that nothing wrote the old branch
      after the switch.
 4. **agent:** find the new version's number (call it M; it must be
-   greater than N), deploy a revision that reads it with no traffic,
-   and check it as in step 5.3.
+   greater than N), set the API's variable to it so every later deploy
+   reads it, deploy a revision that reads it with no traffic, and check
+   it as in step 5.3.
 
    ```bash
    gcloud secrets versions describe latest --secret DATABASE_URL --project knot-shore \
      --format 'value(name.basename())'
+   gh variable set DATABASE_URL_SECRET_VERSION --repo Caseykelly87/economic-data-api --body <M>
    gcloud run services update economic-data-api --project knot-shore --region us-central1 \
      --update-secrets DATABASE_URL=DATABASE_URL:<M> --no-traffic --tag switch
    curl -fsS https://switch---<service host>/health | python3 -m json.tool | head -40
@@ -589,7 +606,9 @@ the crons at 11:23 and 15:47 UTC). Nothing live changes until 6.5;
      --to-latest --remove-tags cutover,switch
    ```
 
-   Check `<API_BASE_URL>/health`: `chain_id: knot-shore`.
+   Check `<API_BASE_URL>/health`: `chain_id: knot-shore`. Traffic now
+   follows the latest revision again, and a Deploy run reads M, so
+   merges to the API's `main` are safe from here.
 6. **agent:** at once, resume and run the job:
    `gh variable set LIVE_PIPELINE_ENABLED --body true --repo Caseykelly87/knot-shore-platform`,
    then `gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform`.
@@ -601,12 +620,6 @@ the crons at 11:23 and 15:47 UTC). Nothing live changes until 6.5;
    knot-shore; database holds knot-shore`, and Portal revalidation with
    the page count from the API's lists (41 while 26 stores are open).
    The portal's `/stores` then lists the knot-shore stores.
-7. **agent:** turn the API's deploys back on. `latest` is now M, the
-   version serving, so a Deploy run keeps the API on the branch.
-
-   ```bash
-   gh workflow enable deploy.yml --repo Caseykelly87/economic-data-api
-   ```
 
 From the switch until clean-up, nothing may write the old branch: its
 URL is in no setting, and the ETL must not be run by hand against it
@@ -616,11 +629,11 @@ history).
 ### Roll back
 
 Before the old branch is deleted, the switch is undone the same way it
-was made: by sending traffic to a revision pinned to version N. The job
-then fills the reference-8 dates missed in between.
+was made: the API's variable back to N, and traffic to a revision pinned
+to N. The job then fills the reference-8 dates missed in between. Merge
+nothing to the API's `main` from step 3 to step 4.
 
-1. **agent:** stop the API's deploys and the job, and set the chain back:
-   `gh workflow disable deploy.yml --repo Caseykelly87/economic-data-api`,
+1. **agent:** pause the job and set the chain back:
    `gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform`,
    then `gh variable set KS_CHAIN --env production --body reference-8 --repo Caseykelly87/knot-shore-platform`.
 2. **owner:**
@@ -632,9 +645,11 @@ then fills the reference-8 dates missed in between.
      the switch: look at `SELECT run_id, started_at, status, detail FROM
      ops.pipeline_runs WHERE run_id > <that number> ORDER BY run_id;`
      before going on.
-3. **agent:** deploy a revision pinned to N with no traffic and check it:
+3. **agent:** set the API's variable back to N, deploy a revision pinned
+   to N with no traffic and check it:
 
    ```bash
+   gh variable set DATABASE_URL_SECRET_VERSION --repo Caseykelly87/economic-data-api --body <N>
    gcloud run services update economic-data-api --project knot-shore --region us-central1 \
      --update-secrets DATABASE_URL=DATABASE_URL:<N> --no-traffic --tag rollback
    curl -fsS https://rollback---<service host>/health | python3 -m json.tool | head -40
@@ -653,18 +668,12 @@ then fills the reference-8 dates missed in between.
    gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform
    ```
 
-5. **owner:** Secret Manager, `DATABASE_URL`: add a new version with the
-   old branch's pooled read-only URL. `latest` is the most recently
-   created version, and it must name the value serving before the
-   Deploy workflow runs again. The API is pinned to N, so this changes
-   nothing live. Then **agent:**
-   `gh workflow enable deploy.yml --repo Caseykelly87/economic-data-api`.
-
 ### Clean up
 
 - Delete the test tags if step 6.5 did not (`gcloud run services
   update-traffic economic-data-api --project knot-shore --region
-  us-central1 --remove-tags cutover,switch`), the secret
+  us-central1 --remove-tags cutover,switch`; after a rollback, `rollback`
+  too), the secret
   `DATABASE_URL_CUTOVER` (`gcloud secrets delete DATABASE_URL_CUTOVER
   --project knot-shore`), and the GitHub environment `cutover`
   (`gh api -X DELETE repos/Caseykelly87/knot-shore-platform/environments/cutover`).
@@ -892,12 +901,11 @@ the workflow once with no dates to prove it.
 - `DATABASE_URL_DIRECT`: reset the owner role's password in Neon and
   update the GitHub secret.
 - `DATABASE_URL` (API): reset the read-only role's password in Neon,
-  add a new version of the secret in Secret Manager, then run the API's
-  Deploy workflow (Actions, Deploy, Run workflow, from `main`) so the
-  serving revision reads `latest` now rather than at its next cold
-  start. Not during a switch of the live chain: then the API is pinned
-  to a version number, and the switch's own steps say which version
-  serves.
+  add a new version of the secret in Secret Manager, set the API
+  repository's variable `DATABASE_URL_SECRET_VERSION` to its number and
+  run the API's Deploy workflow (Actions, Deploy, Run workflow, from
+  `main`). Not during a switch of the live chain, whose steps set the
+  variable themselves.
 - `FRED_API_KEY`, `BLS_API_KEY`: issue a new key with the provider and
   update the GitHub secret.
 - `REVALIDATE_SECRET`: generate a new value, set it in Vercel and
