@@ -47,7 +47,7 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine 6cd5cab, etl 2be6147, api d8f9a77, portal 1093137,
+- Pins: sim-engine 6cd5cab, etl 79c6e29, api 92211af, portal 37b7fe8,
   the chain-aware releases of each service.
 - The pages the job warms and checks come from the API at run time: the
   five index pages, every store in `/summary/stores` and every

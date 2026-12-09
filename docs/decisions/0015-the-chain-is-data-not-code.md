@@ -1,6 +1,6 @@
 # 0015. The chain is data, not code
 
-Status: accepted and implemented. The pins of the chain-aware release (sim 6cd5cab, ETL 2be6147, API d8f9a77, portal 1093137) carry it; the live database moves to the knot-shore chain as [0017](0017-switch-the-live-chain-through-a-rebuilt-branch.md) describes.
+Status: accepted and implemented. The pins of the chain-aware release (sim 6cd5cab, ETL 79c6e29, API 92211af, portal 37b7fe8) carry it; the live database moves to the knot-shore chain as [0017](0017-switch-the-live-chain-through-a-rebuilt-branch.md) describes.
 
 ## Context
 
