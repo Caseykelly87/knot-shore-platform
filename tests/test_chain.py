@@ -1,0 +1,234 @@
+"""The chain the job generates and loads comes from one setting,
+KS_CHAIN. The sim is told the chain on every command; the ETL reads it
+from the sim's manifest and picks that chain's detection rules itself, so
+the job never passes a rules file. Before anything is generated, the job
+compares KS_CHAIN with the chain the database holds and stops, naming
+both, when they differ: two chains' store ids overlap, so their rows
+would mix in one history."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import daily_job
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def no_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv(daily_job.CHAIN_ENV, raising=False)
+    monkeypatch.delenv(daily_job.TRIGGER_ENV, raising=False)
+
+
+class FakeSim:
+    """subprocess.run in place of the sim: records each command and writes
+    the date folders a ``run --date D`` writes (D and the six days before)."""
+
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "-c":  # the calendar probe
+            return subprocess.CompletedProcess(argv, 0, "2030-12-31\n")
+        cli = argv[3:]
+        self.commands.append(cli)
+        if cli[0] == "run":
+            out = Path(cli[cli.index("--output") + 1])
+            anchor = date.fromisoformat(cli[cli.index("--date") + 1])
+            for back in range(7):
+                day = date.fromordinal(anchor.toordinal() - back)
+                folder = out / "daily" / f"{day:%Y}" / f"{day:%m}" / f"{day:%d}"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "store_summary.csv").write_text("x\n")
+        return subprocess.CompletedProcess(argv, 0, "")
+
+
+def generate(tmp_path: Path, chain: str | None = None) -> argparse.Namespace:
+    argv = ["generate", "--start", "2026-04-12", "--end", "2026-04-14",
+            "--output", str(tmp_path / "sim")]
+    if chain:
+        argv += ["--chain", chain]
+    return daily_job.build_parser().parse_args(argv)
+
+
+def test_every_sim_command_names_the_chain_from_ks_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    assert daily_job.cmd_generate(generate(tmp_path)) == 0
+    assert [c[0] for c in sim.commands] == ["init", "run"]
+    for command in sim.commands:
+        assert command[command.index("--chain") + 1] == "knot-shore"
+        # The chain file holds the seed; the job does not pass another.
+        assert "--seed" not in command
+
+
+def test_the_chain_option_wins_over_the_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    assert daily_job.cmd_generate(generate(tmp_path, "reference-8")) == 0
+    assert all(c[c.index("--chain") + 1] == "reference-8" for c in sim.commands)
+
+
+def test_without_a_chain_nothing_is_generated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    with pytest.raises(daily_job.JobError, match="KS_CHAIN is not set"):
+        daily_job.cmd_generate(generate(tmp_path))
+    assert sim.commands == []
+
+
+@pytest.mark.parametrize("bad", ["Knot-Shore", "../chains/x", "-x", "a b"])
+def test_a_chain_that_is_not_a_chain_id_is_refused(
+    bad: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(daily_job.subprocess, "run", FakeSim())
+    monkeypatch.setenv(daily_job.CHAIN_ENV, bad)
+    with pytest.raises(daily_job.JobError, match="not a chain id"):
+        daily_job.cmd_generate(generate(tmp_path))
+
+
+class FakeEtl:
+    def __init__(self) -> None:
+        self.runs: list[tuple[str, ...]] = []
+
+    def __call__(self, *args: str, env: dict[str, str] | None = None
+                 ) -> subprocess.CompletedProcess[str]:
+        self.runs.append(args)
+        return subprocess.CompletedProcess(list(args), 0, "")
+
+
+@pytest.mark.parametrize("argv", [
+    ["load", "--output", "/tmp/sim", "--through", "2026-04-14"],
+    ["replace", "--output", "/tmp/sim", "--start", "2024-01-01", "--end", "2026-04-14"],
+])
+def test_the_etl_picks_the_chains_rules_from_the_manifest(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    etl = FakeEtl()
+    monkeypatch.setattr(daily_job, "_etl", etl)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    args = daily_job.build_parser().parse_args(argv)
+    assert daily_job.COMMANDS[args.command](args) == 0
+    assert etl.runs and all("--rules-path" not in run for run in etl.runs)
+
+
+# chain_problem(wanted, recorded, has_rows): the rule behind chain-check.
+
+
+def test_an_empty_database_takes_any_chain() -> None:
+    assert daily_job.chain_problem("knot-shore", None, has_rows=False) is None
+
+
+def test_the_chain_the_database_recorded_is_accepted() -> None:
+    assert daily_job.chain_problem("knot-shore", "knot-shore", has_rows=True) is None
+
+
+def test_another_recorded_chain_is_refused_naming_both() -> None:
+    problem = daily_job.chain_problem("knot-shore", "reference-8", has_rows=True)
+    assert problem is not None
+    assert "holds the reference-8 chain" in problem and "KS_CHAIN is knot-shore" in problem
+
+
+def test_history_from_before_runs_recorded_a_chain_is_the_reference_chain() -> None:
+    # Every load before ops.pipeline_runs.chain_id existed was reference-8,
+    # and the ETL lets any chain load on top of such a history.
+    assert daily_job.chain_problem("reference-8", None, has_rows=True) is None
+    problem = daily_job.chain_problem("knot-shore", None, has_rows=True)
+    assert problem is not None
+    assert "before runs recorded their chain" in problem
+    assert "reference-8" in problem
+
+
+def recorded(monkeypatch: pytest.MonkeyPatch, chain: str | None, rows: bool,
+             column: bool = True) -> list[str]:
+    """Stand-in database: the chain column (or not), the latest successful
+    run that named a chain, and whether the landing tables have rows."""
+    seen: list[str] = []
+
+    def query(sql: str, params: dict[str, object] | None = None, *,
+              write: bool = False) -> list[dict[str, object]]:
+        seen.append(sql)
+        if "information_schema.columns" in sql:
+            return [{"present": 1}] if column else []
+        if "ops.pipeline_runs" in sql:
+            return [{"chain_id": chain, "run_id": 7}] if chain else []
+        if "grocery.store_daily_metrics" in sql:
+            return [{"has_rows": rows}]
+        raise AssertionError(sql)
+
+    monkeypatch.setattr(daily_job, "_query", query)
+    return seen
+
+
+def test_chain_check_passes_and_reports_both_chains(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    out = tmp_path / "out"
+    out.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    recorded(monkeypatch, "knot-shore", rows=True)
+    args = daily_job.build_parser().parse_args(["chain-check"])
+    assert daily_job.cmd_chain_check(args) == 0
+    assert "knot-shore" in capsys.readouterr().out
+    lines = out.read_text().splitlines()
+    assert "chain_id=knot-shore" in lines and "database_chain=knot-shore" in lines
+
+
+def test_chain_check_stops_on_a_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    recorded(monkeypatch, "reference-8", rows=True)
+    args = daily_job.build_parser().parse_args(["chain-check"])
+    with pytest.raises(daily_job.JobError, match="holds the reference-8 chain"):
+        daily_job.cmd_chain_check(args)
+
+
+def test_chain_check_reads_a_database_before_the_chain_column(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    seen = recorded(monkeypatch, None, rows=True, column=False)
+    args = daily_job.build_parser().parse_args(["chain-check"])
+    with pytest.raises(daily_job.JobError, match="before runs recorded their chain"):
+        daily_job.cmd_chain_check(args)
+    assert not any("chain_id FROM" in sql for sql in seen)
+
+
+def test_status_reports_the_chain_the_database_holds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    out = tmp_path / "out"
+    out.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+
+    def query(sql: str, params: dict[str, object] | None = None, *,
+              write: bool = False) -> list[dict[str, object]]:
+        if "max(date)" in sql:
+            return [{"d": date(2026, 4, 14)}]
+        if "information_schema.columns" in sql:
+            return [{"present": 1}]
+        if "chain_id FROM ops.pipeline_runs" in sql:
+            return [{"chain_id": "knot-shore", "run_id": 9}]
+        if "FROM ops.pipeline_runs" in sql:
+            return [{"run_id": 9, "status": "succeeded", "macro_status": None,
+                     "business_date_from": None, "business_date_to": None, "rows_store": 25,
+                     "rows_department": 250, "rows_flags": 1, "started_at": None,
+                     "finished_at": None, "trigger": "manual", "chain_id": "knot-shore"}]
+        return [{"store": 1, "department": 2, "flags": 3}]
+
+    monkeypatch.setattr(daily_job, "_query", query)
+    assert daily_job.cmd_status(argparse.Namespace()) == 0
+    assert "chain_id=knot-shore" in out.read_text().splitlines()
