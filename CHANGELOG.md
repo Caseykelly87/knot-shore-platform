@@ -17,7 +17,9 @@ pins are part of this repository, so a pin change is listed as a change.
 - `daily_job.py chain-check`, run before anything is generated: it stops
   when the database holds another chain than `KS_CHAIN`, or holds
   history from before runs recorded a chain (the reference chain) and
-  `KS_CHAIN` is another. `status` reports the database's chain.
+  `KS_CHAIN` is another. The database's chain is the ETL's: that of the
+  latest run naming one that succeeded or committed dates. `status`
+  reports it.
 - `scripts/acceptance.sh --chain knot-shore`: six weeks of the live chain
   (2026-03-01 to 2026-04-11) and a rehearsal across store 25's opening
   on 2026-04-13, which checks the store is absent from the API and the
@@ -39,8 +41,9 @@ pins are part of this repository, so a pin change is listed as a change.
   patch): it loads and builds the database of the GitHub environment
   `cutover` and touches nothing live. The runbook's "Switching the live
   chain" and decision record 0017 describe the cut-over that uses it:
-  the live API is pinned to its secret version first, so the switch and
-  the rollback are each one traffic move. "Release order for the
+  the live API is pinned to its secret version first (the API
+  repository's variable `DATABASE_URL_SECRET_VERSION`), so the switch
+  and the rollback are each one traffic move. "Release order for the
   chain-aware release" puts the releases and the switch on one day.
 - `KS_DBT_VARS`, passed to the dbt build as `--vars` when set; only the
   short knot-shore mode sets it.
@@ -61,7 +64,9 @@ pins are part of this repository, so a pin change is listed as a change.
   database holds and the number of pages warmed (workflow patch).
 - `check_byte_identity.sh` no longer compares the ETL's canonical files
   with the API's fixtures, which now hold different chains; without
-  options it checks that each set is complete.
+  options it checks that each set is complete. The API's copy of the
+  ETL's `trade_area_profiles.csv` beside its fixtures is allowed and
+  must equal the ETL's file.
 - `check_schema_contract.py` reads `ALTER TABLE ... RENAME COLUMN` (the
   column keeps its place and type), passes over `UPDATE`, and reads
   `marts.mart_builds` from the warehouse macro that creates it.
