@@ -1,0 +1,164 @@
+{
+  "data_window": {
+    "end": "2025-12-31",
+    "start": "2024-01-01"
+  },
+  "department_ids": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10
+  ],
+  "description": "Responses of the API's /summary/* endpoints without freshness and served_from, written by scripts/export_summary_snapshots.py in economic-data-api.",
+  "files": [
+    {
+      "bytes": 79667,
+      "path": "summary/dashboard.json",
+      "request": "/summary/dashboard",
+      "sha256": "5cf61c47aaf8dddb5748524dc4be738be29726102849689b95733e3aa3665b68"
+    },
+    {
+      "bytes": 2387,
+      "path": "summary/departments.json",
+      "request": "/summary/departments",
+      "sha256": "d95a88c8aef0928d214a6ccc68db1be1bdc64de24f596d26914426cf3b6db3af"
+    },
+    {
+      "bytes": 53016,
+      "path": "summary/departments/1.json",
+      "request": "/summary/departments/1",
+      "sha256": "742c79b661545183e41c8cc64dbb587e4fac45baafd7df685a8188bb388cce17"
+    },
+    {
+      "bytes": 53003,
+      "path": "summary/departments/10.json",
+      "request": "/summary/departments/10",
+      "sha256": "92e252f8a19a294f5f60ef21440b759bc08c9515dc4e4822ff4fb530cc71f21d"
+    },
+    {
+      "bytes": 53084,
+      "path": "summary/departments/2.json",
+      "request": "/summary/departments/2",
+      "sha256": "ed7328a324278bfa4cf42ad4ccba109108f3bda974be128eec7fcc8ed2a0b465"
+    },
+    {
+      "bytes": 53009,
+      "path": "summary/departments/3.json",
+      "request": "/summary/departments/3",
+      "sha256": "ccfb6ccc77dfb92354dda9a1b28411a6e13bde312e3c6df2c4affdcf8860f6f8"
+    },
+    {
+      "bytes": 52995,
+      "path": "summary/departments/4.json",
+      "request": "/summary/departments/4",
+      "sha256": "5d6005514f48e594399602761ef12089aa1d993a286c63b8f1681d76a5470742"
+    },
+    {
+      "bytes": 53011,
+      "path": "summary/departments/5.json",
+      "request": "/summary/departments/5",
+      "sha256": "6ee68c68a46fc2b026c4743816fd3a7a4408c6691ebe6fec706491b2572c1dfe"
+    },
+    {
+      "bytes": 52999,
+      "path": "summary/departments/6.json",
+      "request": "/summary/departments/6",
+      "sha256": "9f9aad1b8d3d426dfb37e14d52053da17f540f22266f1c0592086ea6cd4f620d"
+    },
+    {
+      "bytes": 53759,
+      "path": "summary/departments/7.json",
+      "request": "/summary/departments/7",
+      "sha256": "298bfbc536fad5c2ff014015aeb81194be0284c67c98c230511e6f9cb4498ab1"
+    },
+    {
+      "bytes": 53007,
+      "path": "summary/departments/8.json",
+      "request": "/summary/departments/8",
+      "sha256": "90fb435bece8286c175d5096b6e0c0a6ac0caff816e0edf38dbda56cdbe39d64"
+    },
+    {
+      "bytes": 53007,
+      "path": "summary/departments/9.json",
+      "request": "/summary/departments/9",
+      "sha256": "0b1981a3141845161b65251b88d5ab9601b01af392e78701fed39c2f0a33fee4"
+    },
+    {
+      "bytes": 170880,
+      "path": "summary/exceptions.json",
+      "request": "/summary/exceptions",
+      "sha256": "5e1a2628359f8fac1cf1af38b5c4365c55258b19a12a2d03fe4d6a0dcc76d8b7"
+    },
+    {
+      "bytes": 4608,
+      "path": "summary/stores.json",
+      "request": "/summary/stores",
+      "sha256": "cec03401186e9a26125b7e171a76c822f5b092dbd433d916e7eedb1858ad6a99"
+    },
+    {
+      "bytes": 56512,
+      "path": "summary/stores/1.json",
+      "request": "/summary/stores/1",
+      "sha256": "1af3c821395b8d6ae40aae9ac02901a09e7428a9fa3f546ba7bc0b3ae50d1658"
+    },
+    {
+      "bytes": 63162,
+      "path": "summary/stores/2.json",
+      "request": "/summary/stores/2",
+      "sha256": "351233826c3c07de174106e0e14d942bba5dbefec2e4f1b9e15646b6cffb7c75"
+    },
+    {
+      "bytes": 59975,
+      "path": "summary/stores/3.json",
+      "request": "/summary/stores/3",
+      "sha256": "7e61416265fa786219120e70b6a98a2c37bb896410d1abc5a54738667426686a"
+    },
+    {
+      "bytes": 59238,
+      "path": "summary/stores/4.json",
+      "request": "/summary/stores/4",
+      "sha256": "04269c3a288aa58da06f3e76281fabd0daa72d01d41d46b63f6c0b6423144814"
+    },
+    {
+      "bytes": 55283,
+      "path": "summary/stores/5.json",
+      "request": "/summary/stores/5",
+      "sha256": "8d01abcd1d485defb421a0b0b5ec65d89a9384e14dfd97fb84365f55145f445e"
+    },
+    {
+      "bytes": 61999,
+      "path": "summary/stores/6.json",
+      "request": "/summary/stores/6",
+      "sha256": "a905f09164d917ee997c30f4e4f778bdbdef4531532ebb431b5b4b0346b93223"
+    },
+    {
+      "bytes": 69646,
+      "path": "summary/stores/7.json",
+      "request": "/summary/stores/7",
+      "sha256": "afb80e2ee7aa6269c968ac76ba1b72807ebeb9427652baf38385369bd66d59d1"
+    },
+    {
+      "bytes": 67384,
+      "path": "summary/stores/8.json",
+      "request": "/summary/stores/8",
+      "sha256": "ef28510a439c070ca1bb7366d6b1b59bc10766be673e390c95e09006eb0156f5"
+    }
+  ],
+  "format": 1,
+  "store_ids": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ]
+}

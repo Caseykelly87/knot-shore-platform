@@ -253,19 +253,25 @@ services:
   # 1. scripts/check_mart_matches_landing.py: every /summary request gives
   #    the same figures from the marts (api) and from the landing tables
   #    (api-landing).
-  # 2. The portal's committed snapshots (fixtures/api-snapshots) equal a
-  #    fresh export from this api, which is what offline mode replays.
-  # The portal's copy of the snapshot folder and the API's export script
-  # are mounted from the pinned submodules; the script needs only the
-  # standard library.
+  # 2. scripts/check_snapshots.sh: a fresh export of every /summary answer
+  #    from this api equals the snapshot manifest recorded for the chain
+  #    and window: the platform's for reference-8 (docker/snapshots), the
+  #    portal's committed snapshots for knot-shore, which are what its
+  #    offline mode replays. A window no manifest records is said so and
+  #    not compared.
+  # The API's export script and the portal's snapshot folder are mounted
+  # from the pinned submodules; both scripts need only the standard
+  # library.
   frozen-window-checks:
     image: python:3.12-slim
     environment:
+      <<: *chain-window
       FROZEN_THROUGH: ${KS_WINDOW_END:-2025-12-31}
     volumes:
       - ./scripts:/platform-scripts:ro
       - ./services/api/scripts:/api-scripts:ro
-      - ./services/portal/fixtures/api-snapshots:/snapshots:ro
+      - ./docker/snapshots:/platform-snapshots:ro
+      - ./services/portal/fixtures/api-snapshots:/portal-snapshots:ro
     command:
       - sh
       - -c
@@ -273,8 +279,7 @@ services:
         python /platform-scripts/check_mart_matches_landing.py
         --mart-url http://api:8000 --landing-url http://api-landing:8000
         --through "$$FROZEN_THROUGH" --label "frozen window"
-        && python /api-scripts/export_summary_snapshots.py
-        --out /snapshots --check --base-url http://api:8000
+        && sh /platform-scripts/check_snapshots.sh http://api:8000
     depends_on:
       warehouse:
         condition: service_completed_successfully
