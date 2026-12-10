@@ -47,6 +47,22 @@ pins are part of this repository, so a pin change is listed as a change.
   chain-aware release" puts the releases and the switch on one day.
 - `KS_DBT_VARS`, passed to the dbt build as `--vars` when set; only the
   short knot-shore mode sets it.
+- `KS_CHAIN` may name a chain folder (`chain.yaml`, plus
+  `detection_rules.yaml` for a trade-area profile of its own): the job
+  passes its absolute path to the sim, reads its id through the sim's
+  chain loader for `chain-check`, and gives the ETL its rules file.
+- `daily_job.py quiet-check`: a scheduled run with nothing to load,
+  while the API's `/health` says `on_target: true`, skips the dbt build
+  and the warm-up and still checks the pages (workflow patch).
+- An `alert` job in the daily workflow opens an issue, or comments on
+  the open one, when a run fails (workflow patch).
+- `scripts/setup_scheduler_alert.sh`: a Cloud Monitoring alert, set up
+  by the owner, that emails when an attempt of the Cloud Scheduler
+  dispatch fails (a disabled workflow, an expired token).
+- `scripts/acceptance.sh --chain knot-shore` runs the portal's live
+  schema test against the stack's API and fails on a skipped test; the
+  `e2e-smoke` workflow sets up Node 22 and pnpm for it (workflow patch).
+- A Windows job in the `scripts` workflow (workflow patch).
 
 ### Changed
 
@@ -75,6 +91,35 @@ pins are part of this repository, so a pin change is listed as a change.
   The README guard checks the default window in compose and both images.
 - Decision record 0015 (the chain is data) is implemented; 0004 and 0009
   say where the warm list comes from.
+- `daily_job.py generate` runs the sim's `backfill` once over the range
+  instead of `run` every seven days: 1,073 knot-shore dates take 2 sim
+  processes and 112 s on two cores, against 155 processes and 194 s,
+  with byte-identical files for every date.
+- A page the portal rendered from its fixtures is recovered on its own:
+  the job waits out the portal's 300 s fallback lifetime and reads that
+  page again, for at most two rounds, instead of clearing every page.
+  A page from the database with another date still leads to a re-clear.
+  The revalidate step writes its recovery rounds; its limit is 30
+  minutes, sized for 355 pages (workflow patch).
+- The daily workflow keeps one backup cron (11:23 UTC), restores the
+  sim, ETL and dbt environments from the Actions cache keyed on their
+  requirement files, and generates at least yesterday's date on a run
+  with nothing to load, so the load refreshes the store dimension
+  (workflow patch).
+- The `scripts` workflow also runs when any workflow file changes, since
+  its tests check the workflows (workflow patch).
+- Runbook: wait for runs in flight after pausing the job in the switch
+  and the rollback; set `DATABASE_URL_SECRET_VERSION` only after the
+  tagged revision checks out; alerts and dated reminders for the token
+  and the 60-day schedule limit; the mart currency rule reads
+  `marts.mart_builds`; the macro restore names USDA ERS.
+
+### Fixed
+
+- The shell-script tests run on Windows: one `find_bash` in
+  `tests/conftest.py` finds Git Bash (never System32's WSL launcher) and
+  puts its folder on PATH, and the byte-identity fixtures are written
+  with LF endings.
 
 ## [1.2.0] - 2026-12-06
 
