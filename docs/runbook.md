@@ -21,7 +21,7 @@ merged.
 | `REVALIDATE_SECRET` | secret | GitHub environment `production`, and the portal's Vercel project | the job's revalidation call; the portal's revalidate route |
 | `API_BASE_URL`, `PORTAL_URL` | variables | GitHub environment `production` | the job's wake-up, revalidation and checks |
 | `KS_READ_ROLE` | variable | GitHub environment `production` | the dbt step: the API's read-only role, granted the marts on every build |
-| `KS_CHAIN` | variable | GitHub environment `production` (and `cutover` during a switch) | the chain the job generates and loads: `reference-8` or `knot-shore`; `knot-shore` when unset. The job stops before generating anything if the database holds another chain (see "Switching the live chain") |
+| `KS_CHAIN` | variable | GitHub environment `production` (and `cutover` during a switch) | the chain the job generates and loads: `reference-8` or `knot-shore`, or the path, in the checkout, of a chain folder holding `chain.yaml` (and `detection_rules.yaml` for a chain with a trade-area profile of its own, which the job hands to the ETL); `knot-shore` when unset. The job stops before generating anything if the database holds another chain (see "Switching the live chain") |
 | `DATABASE_URL` | secret | Google Secret Manager, read by Cloud Run | the API (Neon pooled URL, read-only role) |
 | `DATABASE_URL_SECRET_VERSION` | variable | GitHub, the API repository | the version of `DATABASE_URL` the API's Deploy workflow deploys; `latest` when unset |
 | `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 5000) |
@@ -114,8 +114,18 @@ summary (the Trigger row) and in `ops.pipeline_runs.trigger`:
 | Trigger | What starts it | When |
 |---|---|---|
 | `cloud-scheduler` | the Cloud Scheduler job `daily-pipeline-dispatch` (region `us-central1`), which sends GitHub's `workflow_dispatch` request with the input `trigger=cloud-scheduler` | 10:07 UTC every day, retried up to 5 times within an hour if GitHub does not answer 2xx |
-| `github-schedule` | the workflow's own crons, the backup | 11:23 and 15:47 UTC, best effort; usually after the dispatched run, so they find nothing to load and only refresh the pages |
+| `github-schedule` | the workflow's own cron, the backup | 11:23 UTC, best effort; usually after the dispatched run, so it finds nothing to load |
 | `manual` | Actions, daily-pipeline, Run workflow (the `trigger` input defaults to `manual`) | when you run it |
+
+A scheduled run (`cloud-scheduler` or `github-schedule`) that finds
+nothing to load while the API's `/health` says `on_target: true` skips
+the dbt build and the warm-up: an earlier run built the marts and warmed
+the pages, and nothing has changed since. It still loads (an up-to-date
+run row and the macro refresh), still checks every page, and its summary
+says why it skipped (`daily_job.py quiet-check`). A manual run always
+does everything. Every run, with dates or without, generates at least
+yesterday's date, so the load refreshes the store dimension from the
+chain's places even when it has no date to load.
 
 The compose stack's rehearsal records `compose-rehearsal`, and a run
 started without a trigger (`load-canonical`, or a command run by hand
@@ -279,6 +289,11 @@ the old token in GitHub. If the token has already expired, the 10:07
 dispatch fails with 401 and the cron backup still loads the day; rotate
 the same way.
 
+The token was created about 2026-12-05 with 90 days, so it expires
+about 2027-03-05: rotate it in the week before, by 2027-02-26. GitHub
+emails the owner a week before a token expires; the dispatch alert
+("Alerts") reports the 401 if it expires anyway.
+
 ### Pause or remove the dispatch
 
 ```bash
@@ -307,7 +322,7 @@ shows knot-shore (24 stores in the snapshots) beside cached reference-8
 pages (8 stores); the page's freshness line says it came from the
 fixtures. To keep that window to hours, do the releases and the switch
 on one day, in this order, starting after the day's last scheduled run
-(15:47 UTC) has finished:
+(11:23 UTC) has finished:
 
 1. Deploy the API release (its repository's `main`, Deploy workflow),
    including its Deploy workflow change that reads the variable
@@ -330,8 +345,9 @@ on one day, in this order, starting after the day's last scheduled run
    has nothing to load and both still show no chain, which the job reads
    as reference-8. The migration runs before the chain check, so if
    `KS_CHAIN` was left unset the run stops after migrating, and the API
-   shows no street for the stores until a run succeeds: set it and run
-   again.
+   shows no street for the stores until the next run gets past the
+   chain check: set it and run again. Every run that gets that far
+   refreshes the store dimension, whether or not it loads a date.
 4. Switch the live chain, steps 1 to 6 below. The longest step is the
    backfill (step 3); see the rehearsal times there.
 
@@ -372,8 +388,8 @@ than as a local command, which would need the URL in the shell running
 it.
 
 Times below are from a rehearsal on a local Postgres with the pinned
-services: generating knot-shore from 2024-01-01 to 2026-12-08 (154 sim
-runs) took 202 seconds, loading those 1,073 dates (24,580 store rows,
+services: generating knot-shore from 2024-01-01 to 2026-12-08 in one sim
+process took 112 seconds on two cores, loading those 1,073 dates (24,580 store rows,
 245,566 department rows, 2,015 flags) 9 seconds, and the first dbt build
 14 seconds; the database was 74 MB. On a GitHub runner against Neon
 expect the load and the build to take longer, within the job's hour.
@@ -466,7 +482,7 @@ group. GitHub keeps one pending run per group and cancels the older
 pending one when another queues, so a cutover run waiting behind a
 running one is cancelled if a scheduled run queues after it. Dispatch a
 cutover run only when this shows no run in progress or queued, and not
-within an hour before 10:07, 11:23 or 15:47 UTC; if it still ends as
+within an hour before 10:07 or 11:23 UTC; if it still ends as
 cancelled, dispatch it again.
 
 ```bash
@@ -560,16 +576,28 @@ serves nothing and that 6.5 would send traffic to.
 ### 6. Switch production to the branch
 
 Start after the day's runs have finished (the dispatch at 10:07 UTC and
-the crons at 11:23 and 15:47 UTC). Nothing live changes until 6.5;
-6.5 and 6.6 go back to back.
+the cron at 11:23 UTC). Nothing live changes until 6.5; 6.5 and 6.6 go
+back to back.
 
 1. **agent:** if the branch is behind yesterday, run step 3's command
    with `-f target=cutover` only, and wait for it. This must come
    before the pause: the workflow skips every run, a cutover run too,
    while `LIVE_PIPELINE_ENABLED` is not `true`.
-2. **agent:** pause the job and set its chain:
-   `gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform`,
-   then `gh variable set KS_CHAIN --env production --body knot-shore --repo Caseykelly87/knot-shore-platform`.
+2. **agent:** pause the job, wait until no run is in flight, then set
+   its chain. The pause stops only runs that have not started: GitHub
+   has started a scheduled run hours after its cron time, and such a
+   run could still write the old branch after 6.3 records its last run.
+
+   ```bash
+   gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform
+   gh run list --workflow daily-pipeline.yml --repo Caseykelly87/knot-shore-platform --status in_progress
+   gh run list --workflow daily-pipeline.yml --repo Caseykelly87/knot-shore-platform --status queued
+   gh variable set KS_CHAIN --env production --body knot-shore --repo Caseykelly87/knot-shore-platform
+   ```
+
+   Run the third line only once both lists are empty; repeat them every
+   minute until they are (`gh run watch <id>` follows one run). A run
+   that starts after the pause is skipped.
 3. **owner:**
    - GitHub environment `production`: set `DATABASE_URL_DIRECT` to the
      branch's direct URL.
@@ -581,23 +609,25 @@ the crons at 11:23 and 15:47 UTC). Nothing live changes until 6.5;
      the number down. Rollback checks that nothing wrote the old branch
      after the switch.
 4. **agent:** find the new version's number (call it M; it must be
-   greater than N), set the API's variable to it so every later deploy
-   reads it, deploy a revision that reads it with no traffic, and check
-   it as in step 5.3.
+   greater than N), deploy a revision that reads it with no traffic,
+   check it as in step 5.3, and only then set the API's variable to M so
+   every later deploy reads it.
 
    ```bash
    gcloud secrets versions describe latest --secret DATABASE_URL --project knot-shore \
      --format 'value(name.basename())'
-   gh variable set DATABASE_URL_SECRET_VERSION --repo Caseykelly87/economic-data-api --body <M>
    gcloud run services update economic-data-api --project knot-shore --region us-central1 \
      --update-secrets DATABASE_URL=DATABASE_URL:<M> --no-traffic --tag switch
    curl -fsS https://switch---<service host>/health | python3 -m json.tool | head -40
+   gh variable set DATABASE_URL_SECRET_VERSION --repo Caseykelly87/economic-data-api --body <M>
    ```
 
    `/health` must say `chain_id: knot-shore` with yesterday as
-   `data_through`. If it does not, version M holds another URL than
-   `DATABASE_URL_CUTOVER`: the owner adds a corrected version and this
-   step is repeated with its number. Nothing live has changed yet.
+   `data_through` before the variable is set. If it does not, version M
+   holds another URL than `DATABASE_URL_CUTOVER`: the owner adds a
+   corrected version and this step is repeated with its number. If the
+   switch stops here, the variable still names N, so a later Deploy run
+   keeps the API on the old branch. Nothing live has changed yet.
 5. **agent:** the switch. This command moves the live API to the
    branch, and it is the only one that does:
 
@@ -633,7 +663,9 @@ was made: the API's variable back to N, and traffic to a revision pinned
 to N. The job then fills the reference-8 dates missed in between. Merge
 nothing to the API's `main` from step 3 to step 4.
 
-1. **agent:** pause the job and set the chain back:
+1. **agent:** pause the job, wait until no run is in flight (the two
+   `gh run list` commands of 6.2 both print nothing), then set the chain
+   back:
    `gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform`,
    then `gh variable set KS_CHAIN --env production --body reference-8 --repo Caseykelly87/knot-shore-platform`.
 2. **owner:**
@@ -645,18 +677,18 @@ nothing to the API's `main` from step 3 to step 4.
      the switch: look at `SELECT run_id, started_at, status, detail FROM
      ops.pipeline_runs WHERE run_id > <that number> ORDER BY run_id;`
      before going on.
-3. **agent:** set the API's variable back to N, deploy a revision pinned
-   to N with no traffic and check it:
+3. **agent:** deploy a revision pinned to N with no traffic, check it,
+   then set the API's variable back to N:
 
    ```bash
-   gh variable set DATABASE_URL_SECRET_VERSION --repo Caseykelly87/economic-data-api --body <N>
    gcloud run services update economic-data-api --project knot-shore --region us-central1 \
      --update-secrets DATABASE_URL=DATABASE_URL:<N> --no-traffic --tag rollback
    curl -fsS https://rollback---<service host>/health | python3 -m json.tool | head -40
+   gh variable set DATABASE_URL_SECRET_VERSION --repo Caseykelly87/economic-data-api --body <N>
    ```
 
    `/health` must say `chain_id: reference-8` (or `null` if the old
-   branch's runs predate the chain column).
+   branch's runs predate the chain column) before the variable is set.
 4. **agent:** the rollback, then at once resume and run the job with no
    dates (it loads the missed dates and revalidates the portal; the
    portal mixes the chains until it has):
@@ -710,6 +742,45 @@ the last one. Later dates are not re-detected.
 - **A range already loaded:** run the workflow with `start` and `end`.
   It re-loads the range in one transaction, as above.
 
+## Alerts
+
+Three things tell the owner that the pipeline needs a look; none needs
+anyone to watch the Actions tab.
+
+- **A failed run** (any trigger, production or cutover): the workflow's
+  `alert` job opens an issue titled "Daily pipeline failed", or adds a
+  comment to the open one, with a link to the run. GitHub emails the
+  repository's watchers about a new issue and a new comment; the owner
+  watches the repository by default. Close the issue once fixed: the
+  next failure opens a new one. GitHub's own email for a failed run
+  also reaches the person who triggered it (for a dispatch, the token's
+  owner) if their notification settings allow it, but the issue does
+  not depend on that.
+- **A failed dispatch**: Cloud Scheduler's attempt is not 2xx, so no
+  run starts and the workflow cannot report it. 422 means GitHub
+  disabled the workflow (60 days without a commit, see "Re-enable a
+  paused schedule") or main lacks the trigger input; 401 or 403 means the
+  token expired or was revoked. The owner sets up a Cloud Monitoring
+  alert once, which emails at most once an hour:
+
+  ```bash
+  bash scripts/setup_scheduler_alert.sh --email <owner address> --project knot-shore
+  ```
+
+  `--email` creates the notification channel and needs gcloud's beta
+  component (`gcloud components install beta`); `--channel
+  projects/knot-shore/notificationChannels/<N>` uses one made in the
+  console instead. The policy is named "Daily pipeline dispatch failed"
+  and fires on any Cloud Scheduler log entry of severity ERROR for the
+  job `daily-pipeline-dispatch` in `us-central1`. The script prints a
+  `gcloud logging read` command; run it to see that the job's attempts
+  are logged under that resource. Run the script again to change the
+  channel; it updates the policy in place.
+- **Dates to remember**: the dispatch token expires about 2027-03-05
+  (rotate by 2027-02-26, "Rotate the token"), and the scheduled
+  workflow is disabled 60 days after the last commit on `main` ("Re-enable
+  a paused schedule" gives the command for the date).
+
 ## When a run fails
 
 The job fails loudly: the failing step has a red mark and an error line,
@@ -733,26 +804,27 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Migrate the database | Neon unreachable, wrong URL, or a migration failed | check Neon's status and `DATABASE_URL_DIRECT`; a migration error names the revision |
 | Check the database holds the chain | the database holds another chain than the environment's `KS_CHAIN` (the error names both), or it holds history from before runs recorded a chain, which is `reference-8`, and `KS_CHAIN` is not | nothing was generated or loaded. Set `KS_CHAIN` in the environment to the chain the database holds, or point `DATABASE_URL_DIRECT` at the database built for the chain (see "Switching the live chain"); never load a second chain into one database |
 | Work out which dates | the database is empty, or a manual range is invalid | seed it (setup step 2), or fix the dates |
-| Generate the dates with the sim | the sim failed or skipped a date | the error names the first missing date; run the same `generate` locally |
+| Generate the dates with the sim | the sim failed or skipped a date, or `KS_CHAIN` names a path that is not a chain folder | the error names the first missing date or the setting; run the same `generate` locally |
 | Load the grocery data | validation, detection or the database failed | the run row's `detail` names the date and the error; fix, then run the workflow with no dates |
 | Build the dbt marts | a model or a data test failed; or "a grocery load held the grocery run lock for 600 s": the build runs under the ETL's run lock (so no load commits between two marts' watermark reads) and waited 10 minutes for another load that held it | the log names the test; for the lock, find the other load (a manual command or backfill) and run the workflow again once it ends; either way the data is loaded and the API still answers, from the landing tables (`served_from: landing`, see below). A warning "could not release the grocery run lock" after a good build is not a failure: the lock's session was lost, and the lock went with it |
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
-| Revalidate the portal and warm its pages | the API's `/summary/stores` or `/summary/departments` lists nothing, so there is no warm list; 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200 after its tries, or has no element saying what it was built from; or "portal pages not built from the database ... after 3 re-clear(s)": a page kept rendering from the portal's fixtures (or with another date) through three re-clears (see below) | the summary's Portal revalidation row names the pages and counts the re-clears and retried requests; for fixture pages check the API's latency and logs, then run the workflow with no dates |
+| Revalidate the portal and warm its pages | the API's `/summary/stores` or `/summary/departments` lists nothing, so there is no warm list; 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200 after its tries, or has no element saying what it was built from; or "portal pages not built from the database ... after 2 recovery round(s)": a page kept rendering from the portal's fixtures through both recovery rounds; or "... after 3 re-clear(s)": a page kept showing the database with another date through three re-clears (see below) | the summary's Portal revalidation row names the pages and counts the recovery rounds, re-clears and retried requests; for fixture pages check the API's latency and logs, then run the workflow by hand with no dates |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
 | Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it | see "The macro refresh" below; nothing else needs fixing |
 
 ### No run appears
 
 The Cloud Scheduler job dispatches the workflow at 10:07 UTC (04:07 in
-Chicago in winter), and the workflow's own crons fire at 11:23 and 15:47
-UTC as the backup, because GitHub starts scheduled workflows on a
-best-effort basis and can start one late or drop it. A run after a
-successful one finds no dates to load, refreshes the pages and ends in
-under two minutes. If no run appears at the expected time:
+Chicago in winter), and the workflow's own cron fires at 11:23 UTC as
+the backup, because GitHub starts scheduled workflows on a best-effort
+basis and can start one late or drop it. A run after a successful one
+finds no dates to load, skips the build and the warm-up, checks the
+pages and ends in about a minute. If no run appears at the expected
+time:
 
 1. Check that GitHub received the 10:07 dispatch ("The daily trigger"
-   above), then the Actions tab for the later cron firings, allowing a
-   delay of an hour or so.
+   above), then the Actions tab for the cron firing, allowing a delay of
+   an hour or so.
 2. If it is still missing, run the workflow by hand with no dates
    (Actions, daily-pipeline, Run workflow). The data is filled from the
    last loaded date through yesterday, so nothing is lost by waiting.
@@ -762,18 +834,31 @@ under two minutes. If no run appears at the expected time:
 ### A page built from the fixtures during revalidation
 
 When the API is slow while the job warms a page, the portal builds that
-page from its bundled fixtures and caches it for 300 seconds under the
-same data tag as every other page, so reading it again only returns the
-cached fallback. The job therefore does not retry such a page on its
-own: it finishes the pass, waits (30 s, then 60 s, then 120 s, 210 s in
-all, `RECLEAR_WAIT_BUDGET_SECONDS` in `scripts/daily_job.py`), clears
-the portal's cache again (a re-clear, which also wakes the API through
-the route's `/freshness` check) and warms every page again, because a
-clear drops all of them. A page showing another date is treated the
-same way. Each re-clear is a line in the step's log naming the pages,
+page from its bundled fixtures and keeps it for 300 seconds; reading it
+again within that time returns the same page. The first request after
+the 300 seconds returns it once more and renders it again in the
+background, and the next request gets the new render. So the job
+finishes the pass, waits 315 seconds (`FALLBACK_RETRY_SECONDS` plus
+`RECOVERY_MARGIN_SECONDS` in `scripts/daily_job.py`), then reads only
+the pages that fell back, four times 10 seconds apart, until each shows
+the database and the new date: a recovery round. A page that falls back
+again gets a second round; after two the step fails. The other pages
+are not touched, so one slow render costs one page's render, not the
+whole list's. Each round is a line in the step's log naming the pages,
 and the summary's Portal revalidation row gives the counts, so a run
-that needed one re-clear is green but visible. If the pages are still
-wrong after the third re-clear, the step fails.
+that needed a round is green but visible.
+
+A page that shows the database with another date is different: the
+portal keeps it until the next clear, so waiting cannot help. The job
+clears the portal again (a re-clear) after a wait (30 s, then 60 s, then
+120 s, 210 s in all, `RECLEAR_WAIT_BUDGET_SECONDS`) and warms every page
+again, at most three times.
+
+The step's limit is 30 minutes, sized for the 355 pages of ten times
+today's stores at 8 seconds a page: the two list reads (120 s), one pass
+(the first page alone, then 354 in 89 rounds of four: 720 s) and two
+recovery rounds (315 s of waiting and 30 s between reads each: 690 s), 1,530 s in
+all. Today's 41 pages take a pass of about a minute.
 
 A run that finds another load holding the ETL's run lock (a manual
 command on a laptop, for example) is not a failure: the load step warns
@@ -831,11 +916,11 @@ that succeeds replaces the failed one as the last run.
 `grocery_pipeline.marts` lists `dashboard_summary`, `store_summary`,
 `department_summary`, `exception_list` and `dim_store`, each
 with `readable`, `current` and `data_through`. Every summary response
-also carries its own `served_from`. A mart is current when its smallest and
-largest `source_load_id` equal the newest load id in
-`grocery.store_daily_metrics`, so a date loaded again after the last build
-makes the marts not current, and the API answers that date from the
-landing tables until the next build.
+also carries its own `served_from`. A mart is current when its row in
+`marts.mart_builds`, which each dbt build writes, names the newest load
+id in `grocery.store_daily_metrics` as its `source_load_id`, so a date
+loaded again after the last build makes the marts not current, and the
+API answers that date from the landing tables until the next build.
 
 `landing` is expected between a load and the dbt build that follows it,
 and for up to 60 seconds after the build (the API keeps a landing answer
@@ -924,9 +1009,10 @@ static data pages re-render every hour from cached API results. The
 portal never serves the previous cached copy after the cache is cleared,
 which is why the revalidate route refuses while the API is down, serving
 fixtures or mid-run, and why the job requests and checks each page right
-after a revalidation, and clears the cache again when a page came back
-from the fixtures. To recover, fix the API, then run the workflow
-with no dates: it clears the cache and rebuilds every listed page.
+after a revalidation, and reads a page that came back from the fixtures
+again once the portal renders it anew. To recover, fix the API, then run
+the workflow by hand with no dates: it clears the cache and rebuilds
+every listed page.
 
 ## The simulator's calendar
 
@@ -939,8 +1025,9 @@ the simulator and a new pin.
 
 GitHub disables a public repository's scheduled workflows after 60 days
 without repository activity, and the daily job's own runs do not count
-as activity: it commits nothing. Nothing in this repository alerts when
-that happens. The signs are that the Actions tab shows daily-pipeline
+as activity: it commits nothing. The dispatch alert ("Alerts") emails
+the owner when it happens, since the dispatch then fails with 422. The
+other signs are that the Actions tab shows daily-pipeline
 as disabled and no new runs, the API's `/freshness` shows `stale: true`
 once the data is more than two days old, and the portal's freshness
 line says the data is stale.
@@ -950,7 +1037,12 @@ job's attempts fail too (its last attempt shows a code; the log shows
 GitHub's 422).
 
 To keep it running, push a commit or merge a pull request at least
-once every 60 days. To turn it back on: Actions, daily-pipeline, Enable
+once every 60 days. The next deadline is 60 days after the last commit
+on `main`:
+
+```bash
+date -d "$(git log -1 --format=%cs origin/main) + 60 days" +%F
+``` To turn it back on: Actions, daily-pipeline, Enable
 workflow (or `gh workflow enable daily-pipeline.yml`). Then run the
 workflow once with no dates; it loads every day missed while the
 schedule was off.
@@ -976,4 +1068,4 @@ empty database, one run with `start` 2024-01-01 and `end` yesterday
 reproduces every value (only `load_id` differs), because the sim and the
 ETL are deterministic. The run history in
 `ops.pipeline_runs` and the macro series are not rebuilt that way; the
-next macro refresh reloads the series from FRED and BLS.
+next macro refresh reloads the series from FRED, BLS and USDA ERS.
