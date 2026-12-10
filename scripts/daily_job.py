@@ -43,7 +43,7 @@ Commands::
                                                  and check each page in the warm list
     verify --api-url URL --portal-url URL --through D [--run-id N]
                                                  check the API and every page in the warm list
-    quiet-check --api-url URL --days N --trigger NAME
+    quiet-check --api-url URL --days N --trigger NAME [--run-id N]
                                                  whether a scheduled run with nothing to load
                                                  may skip the dbt build and the warm-up
     macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
@@ -1082,17 +1082,24 @@ def recover_pages(portal_url: str, through: str, log: RevalidationLog,
     return problems
 
 
-# A run that loads nothing changes neither the marts nor any page when the
-# API already serves the data through its freshness target (/health
-# grocery_pipeline.on_target): an earlier run built and warmed them. A
-# scheduled run (the Cloud Scheduler dispatch or the GitHub backup cron)
-# then skips the dbt build and the warm-up; the check of the pages still
-# runs. A run started by hand always does everything.
+# A run that loads nothing changes neither the marts nor any page when
+# the earlier runs left both up to date. A scheduled run (the Cloud
+# Scheduler dispatch or the GitHub backup cron) then skips the dbt build
+# and the warm-up; the check of the pages still runs. It reads all of it
+# from the API's /health (grocery_pipeline): on_target, so the data
+# reaches its freshness target; the run before this one in recent_runs
+# succeeded, so no dbt build or warm-up was left failed; and every mart
+# is current, that is, built from the newest load (marts.mart_builds,
+# as the API checks it). Anything else, a manual run included, means the
+# whole run: a backup after a run that loaded the day and then failed in
+# dbt or the warm-up must repair it.
 QUIET_TRIGGERS = ("github-schedule", "cloud-scheduler")
 
 
-def quiet_run(days: int | None, trigger: str, health: dict) -> tuple[bool, str]:
-    """Whether a run may skip the dbt build and the warm-up, and why."""
+def quiet_run(days: int | None, trigger: str, health: dict,
+              run_id: int | None) -> tuple[bool, str]:
+    """Whether a run may skip the dbt build and the warm-up, and why.
+    ``run_id`` is this run's own row, which /health lists first."""
     if days is None:
         return False, "the plan gave no date count"
     if days:
@@ -1103,18 +1110,36 @@ def quiet_run(days: int | None, trigger: str, health: dict) -> tuple[bool, str]:
     if pipeline.get("on_target") is not True:
         return False, (f"the API is not on its freshness target (on_target "
                        f"{pipeline.get('on_target')!r})")
-    return True, (f"nothing to load and the API serves the database through "
+    if run_id is None:
+        return False, "this run's id is unknown, so the run before it cannot be found"
+    earlier = [r for r in pipeline.get("recent_runs") or []
+               if isinstance(r, dict) and r.get("run_id") != run_id]
+    if not earlier:
+        return False, "the API lists no run before this one"
+    previous = earlier[0]
+    if previous.get("status") != "succeeded":
+        return False, (f"the run before this one, run {previous.get('run_id')}, is "
+                       f"{previous.get('status')!r}")
+    marts = pipeline.get("marts")
+    if not isinstance(marts, dict) or not marts:
+        return False, "the API reports no marts"
+    behind = sorted(name for name, mart in marts.items()
+                    if not (isinstance(mart, dict) and mart.get("current") is True))
+    if behind:
+        return False, f"marts not built from the newest load: {', '.join(behind)}"
+    return True, (f"nothing to load, run {previous.get('run_id')} succeeded, every mart "
+                  f"is current and the API serves the database through "
                   f"{pipeline.get('data_through')}, its target")
 
 
-def _day_count(value: str) -> int | None:
+def _optional_int(value: str) -> int | None:
     value = value.strip()
     if not value:
         return None
     try:
         return int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a day count, got {value!r}") from None
+        raise argparse.ArgumentTypeError(f"expected a whole number, got {value!r}") from None
 
 
 def cmd_quiet_check(args: argparse.Namespace) -> int:
@@ -1124,7 +1149,7 @@ def cmd_quiet_check(args: argparse.Namespace) -> int:
             health = _get_json(args.api_url.rstrip("/") + "/health", "the API's /health")
         except JobError as exc:
             print(f"quiet-check: {exc}; running the build and the warm-up", flush=True)
-    skip, reason = quiet_run(args.days, args.trigger, health)
+    skip, reason = quiet_run(args.days, args.trigger, health, args.run_id)
     print(f"quiet-check: {'skipping' if skip else 'running'} the dbt build and the "
           f"warm-up: {reason}")
     _github_output({"skip_build": "true" if skip else "false", "skip_reason": reason})
@@ -1475,8 +1500,10 @@ def build_parser() -> argparse.ArgumentParser:
     mark.add_argument("--trigger", type=_trigger_name)
     quiet = sub.add_parser("quiet-check")
     quiet.add_argument("--api-url", required=True)
-    quiet.add_argument("--days", type=_day_count, required=True)
+    quiet.add_argument("--days", type=_optional_int, required=True)
     quiet.add_argument("--trigger", default="")
+    quiet.add_argument("--run-id", type=_optional_int, default=None,
+                       help="this run's own run id (the status step's run_id)")
     trig = sub.add_parser("trigger")
     trig.add_argument("--event", required=True)
     trig.add_argument("--requested", default="")
