@@ -94,6 +94,33 @@ def test_the_whole_range_is_generated_by_one_sim_process(
     assert backfill[backfill.index("--days") + 1] == days
 
 
+def test_without_dates_only_the_store_dimension_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run with nothing to load: the sim's init alone writes the chain's
+    # stores, from which the ETL refreshes grocery.dim_stores.
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    args = daily_job.build_parser().parse_args(["generate", "--output", str(tmp_path / "sim")])
+    assert daily_job.cmd_generate(args) == 0
+    assert [c[0] for c in sim.commands] == ["init"]
+    assert sim.commands[0][sim.commands[0].index("--chain") + 1] == "knot-shore"
+
+
+def test_a_start_without_an_end_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    args = daily_job.build_parser().parse_args(
+        ["generate", "--start", "2026-04-12", "--output", str(tmp_path / "sim")])
+    with pytest.raises(daily_job.JobError, match="both start and end, or neither"):
+        daily_job.cmd_generate(args)
+    assert sim.commands == []
+
+
 def test_the_chain_option_wins_over_the_setting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
