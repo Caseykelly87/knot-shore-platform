@@ -14,8 +14,11 @@ Every command reads ``DATABASE_URL``. Two more settings locate the code:
     An interpreter with the simulation engine installed (default:
     ``python3``).
 ``KS_CHAIN``
-    The chain to generate and load (``reference-8``, ``knot-shore``):
-    ``generate`` and ``chain-check`` read it unless ``--chain`` is given.
+    The chain to generate and load: a chain the sim ships, by name
+    (``reference-8``, ``knot-shore``), or a folder holding a chain.yaml,
+    by path. ``generate`` and ``chain-check`` read it unless ``--chain``
+    is given; ``load`` and ``replace`` give the ETL a chain folder's own
+    ``detection_rules.yaml`` when it has one.
 
 Commands::
 
@@ -309,7 +312,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     out: Path = args.output
     if out.exists() and any(out.iterdir()):
         raise JobError(f"{out} is not empty: the sim must start from a fresh folder")
-    env = {k: v for k, v in os.environ.items() if k != SIM_DATABASE_ENV}
+    env = _sim_env()
     sim = [SIM_PYTHON, "-m", "knot_shore"]
 
     def run(*cli: str) -> None:
@@ -349,16 +352,80 @@ def cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _chain(args: argparse.Namespace) -> str:
-    """The chain to generate: ``--chain``, else KS_CHAIN."""
+def _chain_setting(args: argparse.Namespace) -> str:
+    """``--chain``, else KS_CHAIN, as given."""
     value = (getattr(args, "chain", None) or os.environ.get(CHAIN_ENV, "")).strip()
     if not value:
         raise JobError(f"{CHAIN_ENV} is not set: name the chain to generate and load "
-                       "(reference-8 or knot-shore)")
-    if not CHAIN_ID.fullmatch(value):
-        raise JobError(f"{CHAIN_ENV}={value!r} is not a chain id: lower-case letters, digits "
-                       "and hyphens, starting with a letter or digit")
+                       "(reference-8 or knot-shore, or the path of a chain folder)")
     return value
+
+
+def chain_folder(value: str) -> Path | None:
+    """The folder a chain setting names, resolved, or None when the
+    setting is a name. A value with a path separator, or starting with a
+    dot, is a path; it must name a folder holding chain.yaml. The folder
+    reaches the sim as one argument, never through a shell, and as an
+    absolute path, so it cannot be read as an option. A control
+    character is refused: the job writes the chain to $GITHUB_OUTPUT as
+    key=value lines, and a line break would start a key of its own."""
+    if not ("/" in value or "\\" in value or value.startswith(".")):
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise JobError(f"{CHAIN_ENV} holds a control character; give the chain folder's "
+                       "path on one line")
+    folder = Path(value).resolve()
+    if not (folder / "chain.yaml").is_file():
+        raise JobError(f"{CHAIN_ENV}={value!r} is not a folder holding chain.yaml")
+    return folder
+
+
+def _check_chain_id(value: str, source: str) -> str:
+    if not CHAIN_ID.fullmatch(value):
+        raise JobError(f"{source}={value!r} is not a chain id: lower-case letters, digits "
+                       "and hyphens, starting with a letter or digit, at most 64")
+    return value
+
+
+def _sim_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k != SIM_DATABASE_ENV}
+
+
+def _chain(args: argparse.Namespace) -> str:
+    """What the sim's --chain gets: the chain's name, or its folder's
+    absolute path."""
+    value = _chain_setting(args)
+    folder = chain_folder(value)
+    return str(folder) if folder else _check_chain_id(value, CHAIN_ENV)
+
+
+def _chain_id(args: argparse.Namespace) -> str:
+    """The id of the chain the setting names. For a folder the sim's own
+    loader reads and validates its chain.yaml."""
+    value = _chain_setting(args)
+    folder = chain_folder(value)
+    if folder is None:
+        return _check_chain_id(value, CHAIN_ENV)
+    probe = subprocess.run(
+        [SIM_PYTHON, "-c", "import sys; from knot_shore.chain import load_chain; "
+         "print(load_chain(sys.argv[1]).chain_id)", str(folder)],
+        env=_sim_env(), check=False, text=True, stdout=subprocess.PIPE,
+    )
+    if probe.returncode != 0:
+        raise JobError(f"the sim could not read the chain in {folder} "
+                       f"(exit {probe.returncode}; its message is above)")
+    return _check_chain_id(probe.stdout.strip(), f"the chain id in {folder / 'chain.yaml'}")
+
+
+def _chain_rules() -> list[str]:
+    """``--rules-path`` for the ETL when KS_CHAIN is a chain folder with
+    its own detection_rules.yaml; otherwise nothing, and the ETL picks
+    the rules from the sim's manifest."""
+    value = os.environ.get(CHAIN_ENV, "").strip()
+    folder = chain_folder(value) if value else None
+    if folder is None or not (folder / "detection_rules.yaml").is_file():
+        return []
+    return ["--rules-path", str(folder / "detection_rules.yaml")]
 
 
 def chain_problem(wanted: str, recorded: str | None, *, has_rows: bool) -> str | None:
@@ -413,7 +480,7 @@ def _recorded_chain() -> tuple[str | None, int | None]:
 def cmd_chain_check(args: argparse.Namespace) -> int:
     """Stop before anything is generated unless the database holds the
     chain the job is set to load, or is empty."""
-    wanted = _chain(args)
+    wanted = _chain_id(args)
     recorded, run_id = _recorded_chain()
     has_rows = bool(_query(
         "SELECT EXISTS (SELECT 1 FROM grocery.store_daily_metrics) AS has_rows"
@@ -511,7 +578,8 @@ def _load_with_trigger(command: str, args: argparse.Namespace, *cli: str) -> int
         if _etl_accepts(command, "--trigger"):
             extra = ["--trigger", trigger]
         print(f"{command}: trigger {trigger}", flush=True)
-    result = _etl("src.grocery_cli", command, *cli, *_macro(args), *extra, env=env)
+    result = _etl("src.grocery_cli", command, *cli, *_chain_rules(), *_macro(args), *extra,
+                  env=env)
     return _load_command(command, result)
 
 
