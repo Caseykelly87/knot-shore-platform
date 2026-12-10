@@ -103,9 +103,10 @@ pins are part of this repository, so a pin change is listed as a change.
   minutes, sized for 355 pages (workflow patch).
 - The daily workflow keeps one backup cron (11:23 UTC), restores the
   sim, ETL and dbt environments from the Actions cache keyed on their
-  requirement files, and generates at least yesterday's date on a run
-  with nothing to load, so the load refreshes the store dimension
-  (workflow patch).
+  requirement files, and runs the sim's `init` on a run with nothing to
+  load, so the ETL refreshes the store dimension (workflow patch).
+- `daily_job.py generate` without `--start` and `--end` writes only the
+  sim's dimension files (`init`).
 - The `scripts` workflow also runs when any workflow file changes, since
   its tests check the workflows (workflow patch).
 - Runbook: wait for runs in flight after pausing the job in the switch

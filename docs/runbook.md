@@ -123,9 +123,11 @@ the dbt build and the warm-up: an earlier run built the marts and warmed
 the pages, and nothing has changed since. It still loads (an up-to-date
 run row and the macro refresh), still checks every page, and its summary
 says why it skipped (`daily_job.py quiet-check`). A manual run always
-does everything. Every run, with dates or without, generates at least
-yesterday's date, so the load refreshes the store dimension from the
-chain's places even when it has no date to load.
+does everything. A run with no date to load still runs the sim's
+`init` (`daily_job.py generate` without dates), which writes the chain's
+stores, and the load refreshes `grocery.dim_stores` from them, so a
+change to the chain's places reaches the landing tables on the next run
+whether or not it loads a date.
 
 The compose stack's rehearsal records `compose-rehearsal`, and a run
 started without a trigger (`load-canonical`, or a command run by hand
