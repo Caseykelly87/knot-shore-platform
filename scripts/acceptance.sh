@@ -584,7 +584,12 @@ full=$(docker compose run --rm --no-deps -T warehouse sh -c \
   || { printf '%s\n' "$full" | tail -n 40; fail "warehouse: dbt build --full-refresh failed on the rehearsed database (see the dbt output above)"; }
 echo "  ok  dbt build --full-refresh: $(printf '%s\n' "$full" | grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' | tail -n 1 | tr -d '\r')"
 for t in $tables; do
-  differing=$(sql "SELECT count(*) FROM ((SELECT * FROM marts.$t EXCEPT ALL SELECT * FROM $scratch.$t) UNION ALL (SELECT * FROM $scratch.$t EXCEPT ALL SELECT * FROM marts.$t)) d" | tr -d '\r')
+  # mart_builds is the builds' record, not a figure table: each build
+  # stamps its own built_at. Compare what the API relies on, the load each
+  # mart was built from; every other column of every other mart in full.
+  cols='*'
+  [ "$t" = mart_builds ] && cols='mart_name, source_load_id'
+  differing=$(sql "SELECT count(*) FROM ((SELECT $cols FROM marts.$t EXCEPT ALL SELECT $cols FROM $scratch.$t) UNION ALL (SELECT $cols FROM $scratch.$t EXCEPT ALL SELECT $cols FROM marts.$t)) d" | tr -d '\r')
   [ "$differing" = 0 ] || fail "marts.$t: $differing rows differ between the incremental builds and --full-refresh (the incremental model drifted from its full definition)"
   count=$(sql "SELECT count(*) FROM marts.$t" | tr -d '\r')
   echo "  ok  marts.$t: incremental equals full refresh ($count rows)"
