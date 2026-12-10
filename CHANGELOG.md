@@ -66,8 +66,10 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine 6cd5cab, etl 79c6e29, api 92211af, portal 37b7fe8,
-  the chain-aware releases of each service.
+- Pins: sim-engine 7383edc, etl 58fef81, api a9f5cf8, portal ed4be59
+  (the sim's 64-character chain id and dependency lock; the ETL's
+  fourth-profile support and store-dimension refresh on every run; the
+  API's exceptions filters; the portal's paged exceptions page).
 - The pages the job warms and checks come from the API at run time: the
   five index pages, every store in `/summary/stores` and every
   department in `/summary/departments`. The copied list of 23 paths and
