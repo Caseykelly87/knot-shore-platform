@@ -11,10 +11,10 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 import pytest
+from conftest import BASH, NO_BASH_REASON, windows_bash_candidates
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "setup_cloud_scheduler.sh"
 TOKEN = "github_pat_11TESTONLY0000_abcdefghijklmnopqrstuvwxyz0123456789"
@@ -152,79 +152,6 @@ TOOLS = ("bash", "cat", "chmod", "cp", "grep", "ls", "mktemp", "rm", "sed", "sta
 # (RFC 5737) that no network routes.
 UNROUTABLE_PROXY = "http://192.0.2.1:9"
 PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")
-
-
-def windows_bash_candidates(exec_path: str | None, environ: Mapping[str, str],
-                            on_path: str | None,
-                            exists: Callable[[str], bool]) -> list[str]:
-    """Where Git Bash's bash.exe may be, most likely first. Always the
-    bash in Git's usr/bin: Git's bin/bash.exe is a launcher that puts
-    mingw64/bin, which holds a real curl.exe, at the front of PATH, and
-    System32's bash.exe is the WSL launcher, which runs a Linux bash that
-    cannot read Windows paths."""
-    def usr_bin_bash(root: PureWindowsPath) -> str:
-        return str(root / "usr" / "bin" / "bash.exe")
-
-    found: list[str] = []
-    if exec_path:  # <git>/mingw64/libexec/git-core
-        git_core = PureWindowsPath(exec_path)
-        if len(git_core.parents) > 3:
-            found.append(usr_bin_bash(git_core.parents[2]))
-    for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
-        if environ.get(var):
-            found.append(usr_bin_bash(PureWindowsPath(environ[var], "Git")))
-    if environ.get("LOCALAPPDATA"):
-        found.append(usr_bin_bash(PureWindowsPath(environ["LOCALAPPDATA"], "Programs", "Git")))
-    if on_path:
-        bash = PureWindowsPath(on_path)
-        system_root = PureWindowsPath(environ.get("SystemRoot", r"C:\Windows"))
-        lowered = str(bash).lower()
-        if not lowered.startswith(str(system_root).lower()) and "windowsapps" not in lowered:
-            inner = usr_bin_bash(bash.parent.parent)
-            found.append(inner if bash.parent.name.lower() == "bin" and exists(inner)
-                         else str(bash))
-    unique: list[str] = []
-    for path in found:
-        if path.lower() not in (seen.lower() for seen in unique):
-            unique.append(path)
-    return unique
-
-
-def find_bash() -> tuple[str | None, str]:
-    """A bash that starts and runs a command, by full path, or None and the
-    reason. On Windows a bare "bash" given to subprocess resolves to
-    System32's WSL launcher before PATH is searched."""
-    if os.name == "nt":
-        exec_path = None
-        git = shutil.which("git")
-        if git:
-            try:
-                exec_path = subprocess.run([git, "--exec-path"], capture_output=True, text=True,
-                                           timeout=15, check=False).stdout.strip() or None
-            except (OSError, subprocess.SubprocessError):
-                exec_path = None
-        candidates = windows_bash_candidates(exec_path, os.environ, shutil.which("bash"),
-                                             os.path.exists)
-    else:
-        candidates = [path for path in (shutil.which("bash"),) if path]
-    for candidate in candidates:
-        if not os.path.exists(candidate):
-            continue
-        try:
-            probe = subprocess.run([candidate, "-c", "printf ok"], capture_output=True,
-                                   text=True, timeout=15, check=False)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if probe.returncode == 0 and probe.stdout == "ok":
-            return candidate, ""
-    tried = ", ".join(candidates) or "nothing found"
-    hint = ""
-    if os.name == "nt":
-        hint = " (install Git for Windows; System32's bash.exe is never used)"
-    return None, f"no usable bash: tried {tried}{hint}"
-
-
-BASH, NO_BASH_REASON = find_bash()
 
 
 def holds_network_program(folder: str) -> bool:

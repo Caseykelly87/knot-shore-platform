@@ -1,11 +1,16 @@
 """Fixtures for the daily job's unit tests: a scripted HTTP function in
-place of urllib, and no real waiting between attempts."""
+place of urllib, and no real waiting between attempts. Also the one bash
+every test of a shell script runs (find_bash)."""
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import PureWindowsPath
 
 import daily_job
 import pytest
@@ -162,3 +167,85 @@ def cached_portal(monkeypatch: pytest.MonkeyPatch) -> Iterator[CachingPortal]:
     monkeypatch.setattr(daily_job, "_http", fake)
     monkeypatch.setenv("REVALIDATE_SECRET", "test-token")
     yield fake
+
+
+def windows_bash_candidates(exec_path: str | None, environ: Mapping[str, str],
+                            on_path: str | None,
+                            exists: Callable[[str], bool]) -> list[str]:
+    """Where Git Bash's bash.exe may be, most likely first. Always the
+    bash in Git's usr/bin: Git's bin/bash.exe is a launcher that puts
+    mingw64/bin, which holds a real curl.exe, at the front of PATH, and
+    System32's bash.exe is the WSL launcher, which runs a Linux bash that
+    cannot read Windows paths."""
+    def usr_bin_bash(root: PureWindowsPath) -> str:
+        return str(root / "usr" / "bin" / "bash.exe")
+
+    found: list[str] = []
+    if exec_path:  # <git>/mingw64/libexec/git-core
+        git_core = PureWindowsPath(exec_path)
+        if len(git_core.parents) > 3:
+            found.append(usr_bin_bash(git_core.parents[2]))
+    for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        if environ.get(var):
+            found.append(usr_bin_bash(PureWindowsPath(environ[var], "Git")))
+    if environ.get("LOCALAPPDATA"):
+        found.append(usr_bin_bash(PureWindowsPath(environ["LOCALAPPDATA"], "Programs", "Git")))
+    if on_path:
+        bash = PureWindowsPath(on_path)
+        system_root = PureWindowsPath(environ.get("SystemRoot", r"C:\Windows"))
+        lowered = str(bash).lower()
+        if not lowered.startswith(str(system_root).lower()) and "windowsapps" not in lowered:
+            inner = usr_bin_bash(bash.parent.parent)
+            found.append(inner if bash.parent.name.lower() == "bin" and exists(inner)
+                         else str(bash))
+    unique: list[str] = []
+    for path in found:
+        if path.lower() not in (seen.lower() for seen in unique):
+            unique.append(path)
+    return unique
+
+
+def find_bash() -> tuple[str | None, str]:
+    """A bash that starts and runs a command, by full path, or None and the
+    reason. On Windows a bare "bash" given to subprocess resolves to
+    System32's WSL launcher before PATH is searched."""
+    if os.name == "nt":
+        exec_path = None
+        git = shutil.which("git")
+        if git:
+            try:
+                exec_path = subprocess.run([git, "--exec-path"], capture_output=True, text=True,
+                                           timeout=15, check=False).stdout.strip() or None
+            except (OSError, subprocess.SubprocessError):
+                exec_path = None
+        candidates = windows_bash_candidates(exec_path, os.environ, shutil.which("bash"),
+                                             os.path.exists)
+    else:
+        candidates = [path for path in (shutil.which("bash"),) if path]
+    for candidate in candidates:
+        if not os.path.exists(candidate):
+            continue
+        try:
+            probe = subprocess.run([candidate, "-c", "printf ok"], capture_output=True,
+                                   text=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0 and probe.stdout == "ok":
+            return candidate, ""
+    tried = ", ".join(candidates) or "nothing found"
+    hint = ""
+    if os.name == "nt":
+        hint = " (install Git for Windows; System32's bash.exe is never used)"
+    return None, f"no usable bash: tried {tried}{hint}"
+
+
+# The bash the shell-script tests run, by full path, or None and why not.
+BASH, NO_BASH_REASON = find_bash()
+
+
+def bash_path(environ: Mapping[str, str]) -> str:
+    """PATH with BASH's own folder first. Git Bash's usr/bin holds the
+    tools a script runs (sha256sum, sed, mktemp), and a bash started by
+    full path from Windows does not put that folder on PATH itself."""
+    assert BASH is not None
+    return os.pathsep.join([os.path.dirname(BASH), environ.get("PATH", "")])
