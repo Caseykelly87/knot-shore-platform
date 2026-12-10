@@ -11,7 +11,8 @@ script reads all of them as text, so it needs no database and no
 packages, and checks every table the API declares:
 
 * the table exists in the migrations (or, for ``marts.*``, as a dbt model
-  with an enforced contract);
+  with an enforced contract, or as a table a warehouse macro creates with
+  ``create table``, such as ``marts.mart_builds``);
 * every column the API declares exists there with the same type (for a
   mart, the contract's ``data_type``, numeric precision included);
 * a column the API declares NOT NULL is NOT NULL in the migrations (the
@@ -23,10 +24,12 @@ the check stays standard library only; it relies on the files' two-space
 indentation and fails on a mart it cannot find rather than skipping it.
 
 A column added later with ``ALTER TABLE ... ADD COLUMN`` (one per
-statement) is appended to its table. Any other statement in an
-``upgrade()`` that this script does not understand (another ``ALTER
-TABLE``, ``DROP``, ``RENAME``) fails the check instead of being skipped,
-so a later migration cannot slip past it.
+statement) is appended to its table; one renamed with ``ALTER TABLE ...
+RENAME COLUMN`` keeps its place and type under the new name; an
+``UPDATE`` changes rows, not columns, and is passed over. Any other
+statement in an ``upgrade()`` that this script does not understand
+(another ``ALTER TABLE``, ``DROP``, a table ``RENAME``) fails the check
+instead of being skipped, so a later migration cannot slip past it.
 
 Standard library only. Exits 0 when every declared table matches, 1
 otherwise, listing each difference.
@@ -45,6 +48,7 @@ ETL = ROOT / "services" / "etl"
 API = ROOT / "services" / "api"
 MIGRATIONS = ETL / "migrations" / "versions"
 MART_CONTRACTS = ETL / "warehouse" / "models" / "marts"
+WAREHOUSE_MACROS = ETL / "warehouse" / "macros"
 API_MODELS = (API / "app" / "models" / "grocery.py", API / "app" / "models" / "economic.py")
 
 # Postgres spellings, normalised.
@@ -200,7 +204,10 @@ ADD_COLUMN = re.compile(
     r"^\s*ALTER TABLE ([a-z_]+\.[a-z_]+) ADD COLUMN (?:IF NOT EXISTS )?([a-z_]+) (.*)$",
     re.S | re.I,
 )
-ALLOWED = re.compile(r"^\s*(CREATE (SCHEMA|INDEX|UNIQUE INDEX)|COMMENT ON)\b", re.I)
+RENAME_COLUMN = re.compile(
+    r"^\s*ALTER TABLE ([a-z_]+\.[a-z_]+) RENAME COLUMN ([a-z_]+) TO ([a-z_]+)\s*$", re.I,
+)
+ALLOWED = re.compile(r"^\s*(CREATE (SCHEMA|INDEX|UNIQUE INDEX)|COMMENT ON|UPDATE)\b", re.I)
 TYPE_AT_START = re.compile(
     r"^(BIGSERIAL|BIGINT|INTEGER|INT|TEXT|DATE|DOUBLE PRECISION|TIMESTAMPTZ|"
     r"TIMESTAMP WITH TIME ZONE)\b", re.I,
@@ -224,6 +231,47 @@ def _add_column(tables: dict[str, Table], source: str, name: str, col_name: str,
     ))
 
 
+def _rename_column(tables: dict[str, Table], source: str, name: str, old: str,
+                   new: str) -> None:
+    """``ALTER TABLE <name> RENAME COLUMN <old> TO <new>``: the column keeps
+    its place, type and nullability."""
+    table = tables.get(name.lower())
+    column = table.column(old.lower()) if table else None
+    if column is None:
+        raise ValueError(f"{source}: renames {name.lower()}.{old.lower()}, which no earlier "
+                         "migration creates")
+    column.name = new.lower()
+
+
+def _parse_create(match: re.Match[str], source: str) -> Table:
+    """A ``CREATE TABLE <name> (<body>)`` statement as a Table."""
+    name, body = match.group(1).lower(), match.group(2)
+    table = Table(name, source=source)
+    primary: set[str] = set()
+    for part in _split_top_level(body):
+        upper = part.upper()
+        key = re.match(r"PRIMARY KEY \(([^)]*)\)", part, re.I)
+        if key:
+            primary |= {c.strip().lower() for c in key.group(1).split(",")}
+            continue
+        if upper.startswith(("CONSTRAINT", "CHECK", "UNIQUE", "FOREIGN KEY")):
+            continue
+        col_name, _, rest = part.partition(" ")
+        kind = TYPE_AT_START.match(rest)
+        if not kind:
+            raise ValueError(f"{source}: {name}.{col_name}: type not understood: {rest[:40]}")
+        if "PRIMARY KEY" in rest.upper():
+            primary.add(col_name.lower())
+        table.columns.append(Column(
+            col_name.lower(), SQL_TYPES[kind.group(1).upper()],
+            nullable="NOT NULL" not in rest.upper(),
+        ))
+    for column in table.columns:
+        if column.name in primary:
+            column.nullable = False
+    return table
+
+
 def etl_tables() -> dict[str, Table]:
     tables: dict[str, Table] = {}
     files = sorted(MIGRATIONS.glob("*.py"))
@@ -235,40 +283,18 @@ def etl_tables() -> dict[str, Table]:
             if added and not re.search(r",\s*ADD\b", added.group(3), re.I):
                 _add_column(tables, path.name, *added.groups())
                 continue
+            renamed = RENAME_COLUMN.match(" ".join(sql.split()))
+            if renamed:
+                _rename_column(tables, path.name, *renamed.groups())
+                continue
             match = CREATE.match(sql)
             if not match:
                 if ALLOWED.match(sql):
                     continue
                 first = " ".join(sql.split())[:80]
                 raise ValueError(f"{path.name}: statement not understood by this check: {first}")
-            name, body = match.group(1).lower(), match.group(2)
-            table = Table(name, source=path.name)
-            primary: set[str] = set()
-            for part in _split_top_level(body):
-                upper = part.upper()
-                key = re.match(r"PRIMARY KEY \(([^)]*)\)", part, re.I)
-                if key:
-                    primary |= {c.strip().lower() for c in key.group(1).split(",")}
-                    continue
-                if upper.startswith(("CONSTRAINT", "CHECK", "UNIQUE", "FOREIGN KEY")):
-                    continue
-                col_name, _, rest = part.partition(" ")
-                kind = TYPE_AT_START.match(rest)
-                if not kind:
-                    raise ValueError(
-                        f"{path.name}: {name}.{col_name}: type not understood: {rest[:40]}"
-                    )
-                is_pk = "PRIMARY KEY" in rest.upper()
-                if is_pk:
-                    primary.add(col_name.lower())
-                table.columns.append(Column(
-                    col_name.lower(), SQL_TYPES[kind.group(1).upper()],
-                    nullable="NOT NULL" not in rest.upper(),
-                ))
-            for column in table.columns:
-                if column.name in primary:
-                    column.nullable = False
-            tables[name] = table
+            table = _parse_create(match, path.name)
+            tables[table.name] = table
     return tables
 
 
@@ -323,6 +349,45 @@ def mart_contracts() -> dict[str, MartContract]:
     for path in files:
         contracts.update(parse_mart_contracts(path.read_text(encoding="utf-8")))
     return contracts
+
+
+# A warehouse macro that names a relation, ``{% macro x_relation() -%}
+# schema.table {%- endmacro %}``, and a ``create table [if not exists]
+# {{ x_relation() }} (...)`` statement in any macro.
+_RELATION_MACRO = re.compile(
+    r"\{%-?\s*macro\s+(\w+)\(\)\s*-?%\}\s*([a-z_]+\.[a-z_]+)\s*\{%-?\s*endmacro\s*-?%\}",
+    re.I,
+)
+_MACRO_CREATE = re.compile(
+    r"create table (?:if not exists )?\{\{\s*(\w+)\(\)\s*\}\}\s*\((.*?)\)\s*(?:\{%|$)",
+    re.S | re.I,
+)
+
+
+def parse_macro_tables(text: str, source: str) -> dict[str, Table]:
+    """Tables a dbt macro file creates with ``create table`` on a relation
+    another macro in the same file names (the warehouse's
+    ``marts.mart_builds``). The column list is read like a migration's."""
+    relations = {m.group(1): m.group(2).lower() for m in _RELATION_MACRO.finditer(text)}
+    tables: dict[str, Table] = {}
+    for match in _MACRO_CREATE.finditer(text):
+        macro, body = match.group(1), match.group(2)
+        if macro not in relations:
+            raise ValueError(f"{source}: create table on {{{{ {macro}() }}}}, a relation this "
+                             "check cannot resolve")
+        create = CREATE.match(f"CREATE TABLE {relations[macro]} ({body})")
+        if create is None:
+            raise ValueError(f"{source}: create table on {relations[macro]} not understood")
+        table = _parse_create(create, source)
+        tables[table.name] = table
+    return tables
+
+
+def macro_tables() -> dict[str, Table]:
+    tables: dict[str, Table] = {}
+    for path in sorted(WAREHOUSE_MACROS.glob("*.sql")):
+        tables.update(parse_macro_tables(path.read_text(encoding="utf-8"), path.name))
+    return tables
 
 
 # ---------------------------------------------------------------------------
@@ -444,9 +509,14 @@ def compare_mart(api: Table, contracts: dict[str, MartContract]) -> list[str]:
 
 def compare(
     api: Table, etl: dict[str, Table], contracts: dict[str, MartContract] | None = None,
+    macros: dict[str, Table] | None = None,
 ) -> list[str]:
     if api.name.partition(".")[0] == "marts":
-        return compare_mart(api, contracts if contracts is not None else mart_contracts())
+        contracts = contracts if contracts is not None else mart_contracts()
+        made = macros if macros is not None else macro_tables()
+        if api.name.partition(".")[2] in contracts or api.name not in made:
+            return compare_mart(api, contracts)
+        etl = made
     problems: list[str] = []
     target = etl.get(api.name)
     if target is None:
@@ -477,6 +547,7 @@ def main() -> int:
         etl = etl_tables()
         api = api_tables()
         contracts = mart_contracts()
+        macros = macro_tables()
     except OSError as exc:
         print(f"Schema check FAILED: {exc} (is every submodule checked out?)")
         return 1
@@ -485,18 +556,24 @@ def main() -> int:
         return 1
     failures: list[str] = []
     for name in sorted(api):
-        problems = compare(api[name], etl, contracts)
+        problems = compare(api[name], etl, contracts, macros)
         if problems:
             failures += problems
         else:
-            kind = "dbt contract" if name.startswith("marts.") else etl[name].source
+            if name in macros and name.partition(".")[2] not in contracts:
+                kind = f"dbt macro, {macros[name].source}"
+            elif name.startswith("marts."):
+                kind = "dbt contract"
+            else:
+                kind = etl[name].source
             print(f"ok     {name}: {len(api[name].columns)} columns match ({kind})")
     if failures:
         print("Schema check FAILED:")
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print(f"The API's {len(api)} read models match the ETL's migrations and dbt contracts.")
+    print(f"The API's {len(api)} read models match the ETL's migrations, dbt contracts "
+          "and warehouse macros.")
     return 0
 
 

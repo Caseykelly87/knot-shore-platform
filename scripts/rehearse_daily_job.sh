@@ -7,6 +7,11 @@
 # an existing date again with a raised figure (served from landing with
 # the new total until the build, then from the marts) and its restore,
 # and the API wake-up, portal revalidation and check the workflow ends with.
+# The chain is KS_CHAIN, as in the workflow. A store whose open date falls
+# in the rehearsal's dates (knot-shore's store 25 in the stack's short
+# knot-shore mode) must be absent from the API and the portal before the
+# load and listed, warmed and checked after it, and the trade areas must
+# count only the stores the API lists.
 # The compose daily service runs it once the dbt marts exist for the
 # frozen window and the portal is up; scripts/acceptance.sh reads the
 # lines that start with "rehearsal" and "mart check".
@@ -17,12 +22,14 @@
 # api-landing instances at each point and compares their figures.
 #
 # Needs DATABASE_URL, API_BASE_URL, LANDING_API_URL, PORTAL_URL,
-# REVALIDATE_SECRET and KS_READ_ROLE (set by compose.yml), and
+# REVALIDATE_SECRET, KS_READ_ROLE and KS_CHAIN (set by compose.yml;
+# KS_DBT_VARS too in the short knot-shore mode), and
 # SIM_PYTHON, ETL_DIR, ETL_PYTHON and DBT_PYTHON (set by
 # docker/daily.Dockerfile).
 set -euo pipefail
 
 THROUGH=${REHEARSAL_THROUGH:-2026-01-03}
+: "${KS_CHAIN:?KS_CHAIN names the chain to rehearse}"
 # Every load in the rehearsal names its trigger, as the workflow's do.
 export KS_RUN_TRIGGER=compose-rehearsal
 job() { "$ETL_PYTHON" "$(dirname "$0")/daily_job.py" "$@"; }
@@ -75,6 +82,7 @@ CACHE_WAIT=90
 
 echo "rehearsal step: migrate"
 job migrate
+job chain-check
 
 plan=$(job plan --through "$THROUGH")
 echo "rehearsal plan: $plan"
@@ -86,6 +94,24 @@ end=$(field "$plan" end)
 out=$(mktemp -d)/sim-output
 echo "rehearsal step: generate $start..$end"
 job generate --start "$start" --end "$end" --output "$out"
+
+# Stores that open on one of the rehearsal's dates: the sim's dimension
+# file lists every store of the chain with its open date.
+openings=$(figures openings --output "$out" --start "$start" --end "$end")
+if [ -z "$openings" ]; then
+  echo "rehearsal openings: none between $start and $end"
+else
+  echo "rehearsal openings: $openings"
+fi
+for id in $openings; do
+  figures store --api-url "$API_BASE_URL" --portal-url "$PORTAL_URL" --store "$id" --expect absent \
+    || { echo "rehearsal: store $id is visible before its opening"; exit 1; }
+  echo "rehearsal opening before the load: store $id absent from /summary/stores, its summary and its portal page answer 404"
+done
+for url in "$API_BASE_URL" "$LANDING_API_URL"; do
+  areas=$(figures trade-areas --api-url "$url") || { echo "rehearsal: $url: the trade areas count other stores than it lists ($areas)"; exit 1; }
+  echo "rehearsal trade areas before the load: $areas"
+done
 
 echo "rehearsal step: load through $THROUGH"
 job load --output "$out" --through "$THROUGH"
@@ -141,8 +167,28 @@ echo "rehearsal late re-load undone: dashboard total $base, from mart"
 
 echo "rehearsal step: wake the API, revalidate the portal and warm its pages, check both"
 job warm --api-url "$API_BASE_URL"
-job revalidate --portal-url "$PORTAL_URL" --through "$THROUGH"
+warm_log=$(mktemp)
+if ! job revalidate --portal-url "$PORTAL_URL" --api-url "$API_BASE_URL" --through "$THROUGH" >"$warm_log" 2>&1; then
+  cat "$warm_log"
+  echo "rehearsal: revalidation failed"
+  exit 1
+fi
+cat "$warm_log"
+echo "rehearsal warm list: $(sed -n 's/^revalidate: warming \([0-9][0-9]*\) pages.*/\1/p' "$warm_log") pages from the API's lists"
 job verify --api-url "$API_BASE_URL" --portal-url "$PORTAL_URL" --through "$THROUGH"
+for id in $openings; do
+  grep -q "^page /stores/$id: database through $THROUGH " "$warm_log" \
+    || { echo "rehearsal: the warm-up did not render store $id from the database"; exit 1; }
+  figures store --api-url "$API_BASE_URL" --portal-url "$PORTAL_URL" --store "$id" --expect present --through "$THROUGH" \
+    || { echo "rehearsal: store $id is missing after its opening"; exit 1; }
+  echo "rehearsal opening after the load: store $id listed, warmed from the API's list, its summary 200 and its portal page from the database through $THROUGH"
+done
+for url in "$API_BASE_URL" "$LANDING_API_URL"; do
+  areas=$(figures trade-areas --api-url "$url") || { echo "rehearsal: $url: the trade areas count other stores than it lists ($areas)"; exit 1; }
+  echo "rehearsal trade areas after the load: $areas"
+done
+figures chain --api-url "$API_BASE_URL" --chain "$KS_CHAIN"
+echo "rehearsal chain: $KS_CHAIN, checked against the database before the load and named on /health after it"
 echo "rehearsal status: $(job status)"
 # The rehearsal loads without the macro refresh, so this reads the run
 # log and finds no refresh to judge; it proves the query runs.

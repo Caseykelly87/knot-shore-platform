@@ -43,9 +43,12 @@ mypy
 python3 -m pytest
 python3 scripts/check_platform_readme.py
 bash scripts/check_byte_identity.sh
+# both chains' canonical files rebuilt from the pins (about two minutes)
+SIM_PYTHON=<sim venv>/bin/python ETL_PYTHON=<etl venv>/bin/python bash scripts/check_byte_identity.sh --rebuild
 python3 services/api/scripts/check_etl_contract.py services/etl
 python3 scripts/check_schema_contract.py
 bash scripts/acceptance.sh
+bash scripts/acceptance.sh --chain knot-shore
 ```
 
 The first three cover `scripts/` and its unit tests in `tests/`, with

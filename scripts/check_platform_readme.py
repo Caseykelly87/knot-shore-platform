@@ -9,10 +9,13 @@ from a number typed into this script:
 2. Canonical counts: the flag total and the store-day row count in the
    ETL's committed ``detection_quality.json`` appear in the README.
 3. Date window: the sim CLI's default backfill window (end date and day
-   count in ``cli.py``) appears in the README, both the sim Dockerfile
-   and the holdout sim run in ``compose.yml`` generate exactly that
-   window, and the ETL Dockerfile loads exactly that window into the
-   database.
+   count in ``cli.py``) appears in the README, and it is the default
+   window of the stack: the sim Dockerfile and the holdout sim run in
+   ``compose.yml`` generate it unless ``KS_WINDOW_START`` and
+   ``KS_WINDOW_DAYS`` say otherwise, ``compose.yml`` defaults all three
+   window settings to it, and the ETL Dockerfile loads it into the
+   database unless ``KS_WINDOW_START`` and ``KS_WINDOW_END`` say
+   otherwise.
 4. API paths: every ``*_PATH`` setting the API reads for a grocery file
    is set in ``compose.yml``.
 5. About pages: every ``/about/<page>`` the README links exists as a
@@ -20,8 +23,9 @@ from a number typed into this script:
 6. Sim pins: the numeric library pins in the sim Dockerfile equal
    ``docker/requirements-sim-engine.txt``, which the daily image and the
    daily workflow install.
-7. Pages to warm: ``PAGES_TO_WARM`` in ``scripts/daily_job.py`` equals
-   the list the pinned portal exports from ``lib/warm-pages.ts``.
+
+The pages the daily job warms are not checked here: the job reads them
+from the API at run time (``warm_list`` in ``scripts/daily_job.py``).
 
 Standard library only. Run from anywhere; exits 0 when every check holds
 and 1, listing each failure, otherwise.
@@ -42,8 +46,6 @@ COMPOSE = ROOT / "compose.yml"
 SIM_DOCKERFILE = ROOT / "docker" / "sim-engine.Dockerfile"
 ETL_DOCKERFILE = ROOT / "docker" / "etl.Dockerfile"
 SIM_PINS = ROOT / "docker" / "requirements-sim-engine.txt"
-DAILY_JOB = ROOT / "scripts" / "daily_job.py"
-PORTAL_WARM_PAGES = SERVICES / "portal" / "lib" / "warm-pages.ts"
 
 ETL_SCHEMAS = SERVICES / "etl" / "src" / "schemas.py"
 ETL_QUALITY = SERVICES / "etl" / "data" / "processed" / "canonical" / "detection_quality.json"
@@ -108,15 +110,23 @@ def check_window(readme: str, failures: list[str]) -> None:
     for text in (start_date.isoformat(), end_date.isoformat()):
         if text not in readme:
             failures.append(f"[window] README does not state the sim window date {text}")
-    dockerfile = _read(SIM_DOCKERFILE)
-    wanted = f"--start-date {start_date.isoformat()} --days {day_count}"
-    if wanted not in dockerfile:
+    start, last = start_date.isoformat(), end_date.isoformat()
+    wanted = (f'--start-date "${{KS_WINDOW_START:-{start}}}" '
+              f'--days "${{KS_WINDOW_DAYS:-{day_count}}}"')
+    if wanted not in _read(SIM_DOCKERFILE):
         failures.append(f"[window] sim-engine.Dockerfile does not run backfill {wanted}")
-    if wanted not in _read(COMPOSE):
+    compose = _read(COMPOSE)
+    holdout = wanted.replace("${", "$${")
+    if holdout not in compose:
         failures.append(
-            f"[window] the holdout sim run in compose.yml does not run backfill {wanted}"
+            f"[window] the holdout sim run in compose.yml does not run backfill {holdout}"
         )
-    load = f"--start {start_date.isoformat()} --end {end_date.isoformat()}"
+    for name, value in (("KS_WINDOW_START", start), ("KS_WINDOW_DAYS", day_count),
+                        ("KS_WINDOW_END", last)):
+        setting = f"{name}: ${{{name}:-{value}}}"
+        if setting not in compose:
+            failures.append(f"[window] compose.yml does not default {setting}")
+    load = f'--start "${{KS_WINDOW_START:-{start}}}" --end "${{KS_WINDOW_END:-{last}}}"'
     if load not in _read(ETL_DOCKERFILE):
         failures.append(f"[window] etl.Dockerfile does not load {load} into the database")
 
@@ -154,20 +164,6 @@ def check_sim_pins(failures: list[str]) -> None:
         )
 
 
-def check_warm_pages(failures: list[str]) -> None:
-    source = _read(PORTAL_WARM_PAGES)
-    block = re.search(r"PAGES_TO_WARM\s*=\s*\[(.*?)\]", source, re.S)
-    if not block:
-        failures.append("[pages] PAGES_TO_WARM not found in the portal's lib/warm-pages.ts")
-        return
-    portal = re.findall(r'"([^"]+)"', block.group(1))
-    ours = _string_list(_module_constant(DAILY_JOB, "PAGES_TO_WARM"), "PAGES_TO_WARM")
-    if portal != ours:
-        failures.append(
-            f"[pages] daily_job.py PAGES_TO_WARM {ours} differs from the portal's {portal}"
-        )
-
-
 def main() -> int:
     readme = _read(README)
     failures: list[str] = []
@@ -178,7 +174,6 @@ def main() -> int:
         lambda: check_api_paths(failures),
         lambda: check_about_pages(readme, failures),
         lambda: check_sim_pins(failures),
-        lambda: check_warm_pages(failures),
     )
     for check in checks:
         try:
@@ -193,7 +188,7 @@ def main() -> int:
         return 1
     print(
         "Platform README guard passed: rules, canonical counts, sim window, API paths, "
-        "about pages, sim pins and pages to warm match the pinned services."
+        "about pages and sim pins match the pinned services."
     )
     return 0
 

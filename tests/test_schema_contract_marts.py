@@ -138,3 +138,54 @@ def test_numeric_without_precision_is_refused_not_guessed() -> None:
 
     with pytest.raises(ValueError, match="precision"):
         contract._api_type(ast.parse("Numeric", mode="eval").body)
+
+
+MACROS = """\
+{% macro mart_builds_relation() -%}
+    marts.mart_builds
+{%- endmacro %}
+
+
+{% macro create_mart_builds() -%}
+    create schema if not exists marts;
+    create table if not exists {{ mart_builds_relation() }} (
+        mart_name text primary key,
+        source_load_id bigint,
+        built_at timestamptz not null
+    )
+{%- endmacro %}
+"""
+
+
+def test_a_table_a_dbt_macro_creates_is_read_from_its_create_statement() -> None:
+    tables = contract.parse_macro_tables(MACROS, "incremental_dates.sql")
+    builds = tables["marts.mart_builds"]
+    assert [(c.name, c.type, c.nullable) for c in builds.columns] == [
+        ("mart_name", "text", False),
+        ("source_load_id", "bigint", True),
+        ("built_at", "timestamptz", False),
+    ]
+
+
+def test_the_api_read_of_a_macro_table_is_compared_with_its_columns() -> None:
+    tables = contract.parse_macro_tables(MACROS, "incremental_dates.sql")
+    api = contract.Table("marts.mart_builds", [
+        contract.Column("mart_name", "text", nullable=False),
+        contract.Column("source_load_id", "bigint", nullable=True),
+        contract.Column("built_at", "timestamptz", nullable=False),
+    ], source="grocery.py")
+    assert contract.compare(api, {}, {}, tables) == []
+    wrong = contract.Table("marts.mart_builds", [
+        contract.Column("built_at", "date", nullable=False),
+    ], source="grocery.py")
+    assert contract.compare(wrong, {}, {}, tables) == [
+        "marts.mart_builds.built_at: API reads date, incremental_dates.sql creates timestamptz",
+    ]
+
+
+def test_a_macro_table_whose_relation_macro_is_missing_is_not_guessed() -> None:
+    import pytest
+
+    text = "create table if not exists {{ nowhere() }} (a text)"
+    with pytest.raises(ValueError, match="nowhere"):
+        contract.parse_macro_tables(text, "x.sql")

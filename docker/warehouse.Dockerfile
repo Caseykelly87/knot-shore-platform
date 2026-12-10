@@ -27,6 +27,10 @@ RUN pip install --no-cache-dir -r requirements-warehouse.txt
 
 COPY warehouse ./warehouse
 
+# dbt_project.yml reads the trade-area profiles seed from ../config/profiles,
+# the one copy the ETL's Python code also reads.
+COPY config/profiles ./config/profiles
+
 # Run as a non-root user. dbt writes target/ and logs/ next to
 # dbt_project.yml, so /app is owned by appuser.
 RUN useradd --create-home --uid 1000 appuser \

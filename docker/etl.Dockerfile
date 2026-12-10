@@ -45,16 +45,25 @@ USER appuser
 #    place. The holdout options run sim_cli and detect_cli on the seed-43
 #    tree with the same rules file and add the holdout block to
 #    detection_quality.json; the four parquets come from the seed-42 tree.
+#    This script does not read the chain from the sim's manifest, so a
+#    chain with its own rules file (config/chains/<chain>/) gets it here.
 # 3. grocery_cli backfill runs the same ingest, validation and detection
 #    code over the seed-42 tree and writes the window to the landing
-#    tables in one transaction.
-CMD alembic upgrade head \
+#    tables in one transaction. It picks the chain's rules from the sim's
+#    manifest itself, as the daily job's loads do.
+# KS_CHAIN, KS_WINDOW_START and KS_WINDOW_END come from compose; the
+# defaults are the reference run.
+CMD chain="${KS_CHAIN:-reference-8}"; rules=""; \
+    if [ -f "config/chains/$chain/detection_rules.yaml" ]; then \
+      rules="--rules-path config/chains/$chain/detection_rules.yaml"; fi; \
+    alembic upgrade head \
  && python scripts/build_canonical_fixtures.py \
       --sim-output-root /data/sim-output \
       --output-dir /data/canonical \
+      $rules \
       --training-seed 42 \
       --holdout-sim-output-root /data/sim-output-seed43 \
       --holdout-seed 43 \
  && python -m src.grocery_cli backfill \
       --sim-output-root /data/sim-output \
-      --start 2024-01-01 --end 2025-12-31
+      --start "${KS_WINDOW_START:-2024-01-01}" --end "${KS_WINDOW_END:-2025-12-31}"

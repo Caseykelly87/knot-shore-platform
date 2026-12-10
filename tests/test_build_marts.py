@@ -176,3 +176,29 @@ def test_the_lock_session_notices_a_dropped_connection_within_two_minutes(
     assert args["keepalives"] == 1
     assert args["keepalives_idle"] + args["keepalives_interval"] * args["keepalives_count"] <= 120
 
+
+
+def test_dbt_gets_extra_vars_only_when_ks_dbt_vars_is_set(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The compose stack's short knot-shore mode loads a few weeks, not the
+    # whole years the warehouse's published totals cover, so it replaces
+    # those totals with this setting. The workflow never sets it.
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(daily_job.subprocess, "run", run)
+    monkeypatch.delenv(daily_job.DBT_VARS_ENV, raising=False)
+    assert daily_job._dbt_build("/opt/dbt/bin/python") == 0
+    monkeypatch.setenv(daily_job.DBT_VARS_ENV, '{"expected_net_sales_by_chain": {}}')
+    assert daily_job._dbt_build("/opt/dbt/bin/python") == 0
+    assert calls == [
+        ["/opt/dbt/bin/python", "run_dbt.py", "build"],
+        ["/opt/dbt/bin/python", "run_dbt.py", "build",
+         "--vars", '{"expected_net_sales_by_chain": {}}'],
+    ]

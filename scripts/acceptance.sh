@@ -33,10 +33,40 @@
 #     the rows the incremental builds left, table by table.
 # Then it tears everything down. Prints PASS or the first failing check.
 #
+# Two modes, chosen with --chain:
+#   reference-8 (default)  the reference chain over the frozen window
+#                          2024-01-01..2025-12-31, then the rehearsal over
+#                          2026-01-01..03; every canary below is checked,
+#                          and the frozen window's answers equal the
+#                          snapshot manifest recorded for that chain.
+#   knot-shore             the live chain over six weeks, 2026-03-01 to
+#                          2026-04-11 (24 stores), then the rehearsal over
+#                          2026-04-12..14, which crosses store 25's opening
+#                          on 2026-04-13. Store 25 is not in the portal's
+#                          build, so this proves a store that opens later:
+#                          absent from /summary/stores and the portal before
+#                          the load, listed, warmed and checked after it;
+#                          the trade areas count only open stores, from the
+#                          marts and the landing tables alike; /health
+#                          names knot-shore. Its window holds no whole
+#                          year, so the warehouse's published yearly totals
+#                          are replaced (KS_DBT_VARS) and its canaries are
+#                          its own.
+#
 # Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
 # Set KEEP_UP=1 to leave the stack running after a pass.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+
+CHAIN=reference-8
+case "${1:-}" in
+  "") ;;
+  --chain)
+    CHAIN=${2:-}
+    case $CHAIN in reference-8|knot-shore) ;; *) echo "usage: $0 [--chain reference-8|knot-shore]" >&2; exit 2 ;; esac
+    ;;
+  *) echo "usage: $0 [--chain reference-8|knot-shore]" >&2; exit 2 ;;
+esac
 
 # Git Bash rewrites arguments that look like Unix paths into Windows paths
 # before a native program sees them, which breaks the container paths passed
@@ -47,27 +77,67 @@ docker() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' command docker "$@"; }
 API=http://127.0.0.1:8000
 PORTAL=http://127.0.0.1:3000
 
-# Canary values on the frozen window, read from
-# services/etl/data/processed/canonical at the pinned ETL commit. A fresh
-# pipeline run must reproduce them.
-WINDOW_END=2025-12-31
-SALES_2025=231189103.51
-FLAGS=476
-STORE_DAYS=5848
 # The holdout block of detection_quality.json: the seed-43 tree scored
 # with the thresholds fitted on seed 42.
 HOLDOUT_SEED=43
-HOLDOUT_INJECTED=313
-HOLDOUT_CAUGHT=313
 HOLDOUT_FALSE_POSITIVES=0
-# The daily rehearsal (compose service daily) loads 2026-01-01..03 on
-# top of the window. Row counts over the whole database afterwards, from
-# a run of scripts/rehearse_daily_job.sh against the pinned sim and ETL:
-# 8 stores x 3 days, 239 department rows (one store-day is missing a
-# department) and 3 flags, all on that store-day, under the thresholds
-# in force from 2026-01-01.
-DATA_THROUGH=2026-01-03
-DAILY_COUNTS="store=5872 department=58660 flags=479"
+if [ "$CHAIN" = reference-8 ]; then
+  # Canary values on the frozen window, read from
+  # services/etl/data/processed/canonical at the pinned ETL commit (net
+  # sales: the sum of the window's store rows). A fresh pipeline run must
+  # reproduce them.
+  WINDOW_START=2024-01-01
+  WINDOW_DAYS=731
+  WINDOW_END=2025-12-31
+  WINDOW_SALES=456705957.38
+  FLAGS=476
+  STORE_DAYS=5848
+  HOLDOUT_INJECTED=313
+  HOLDOUT_CAUGHT=313
+  # The daily rehearsal (compose service daily) loads 2026-01-01..03 on
+  # top of the window. Row counts over the whole database afterwards, from
+  # a run of scripts/rehearse_daily_job.sh against the pinned sim and ETL:
+  # 8 stores x 3 days, 239 department rows (one store-day is missing a
+  # department) and 3 flags, all on that store-day, under the thresholds
+  # in force from 2026-01-01.
+  DATA_THROUGH=2026-01-03
+  DAILY_COUNTS="store=5872 department=58660 flags=479"
+  STORES_AT_END=8
+  # No store opens in the rehearsal's dates; store 9 does not exist.
+  OPENING=""
+  NOT_OPEN=9
+  # The canonical files the ETL commits are this chain's, so the database
+  # is compared with them as well as with this run's.
+  CANONICAL_DIRS="/data/canonical /data/committed-canonical"
+  DBT_VARS=""
+else
+  # The same steps over six weeks of knot-shore, from a run of the
+  # stack's steps against the pinned sim, ETL, dbt and API: 24 stores x 42
+  # days, then 24 + 25 + 25 store rows over the three rehearsal dates.
+  WINDOW_START=2026-03-01
+  WINDOW_DAYS=42
+  WINDOW_END=2026-04-11
+  WINDOW_SALES=82878080.57
+  FLAGS=78
+  STORE_DAYS=1008
+  HOLDOUT_INJECTED=44
+  HOLDOUT_CAUGHT=44
+  DATA_THROUGH=2026-04-14
+  DAILY_COUNTS="store=1082 department=10810 flags=85"
+  STORES_AT_END=25
+  OPENING=25
+  # Store 26 opens on 2026-10-19.
+  NOT_OPEN=26
+  # The ETL commits only the reference chain's canonical files.
+  CANONICAL_DIRS="/data/canonical"
+  # The warehouse checks each listed year's net sales against the chain's
+  # published totals; six weeks hold no whole year, so the knot-shore
+  # totals are left out (reference-8's stay, and do not apply).
+  DBT_VARS='{"expected_net_sales_by_chain": {"reference-8": {"2024": 225516853.87, "2025": 231189103.51}}}'
+fi
+# The settings compose.yml reads (see its header).
+export KS_CHAIN=$CHAIN KS_WINDOW_START=$WINDOW_START KS_WINDOW_DAYS=$WINDOW_DAYS \
+  KS_WINDOW_END=$WINDOW_END KS_REHEARSAL_THROUGH=$DATA_THROUGH KS_DBT_VARS=$DBT_VARS
 # The local-only token compose.yml gives the portal and the rehearsal.
 REVALIDATE_TOKEN=local-only-revalidate-secret
 # compose.yml's stand-in for the API's read-only role, which the api
@@ -172,9 +242,10 @@ wait_exited() {
   docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$id" 2>/dev/null
 }
 
+echo "Acceptance for the $CHAIN chain: frozen window $WINDOW_START..$WINDOW_END, rehearsal through $DATA_THROUGH"
 echo "1/7 Checking the copies the services keep of each other's files, and removing any earlier stack and its volumes"
-copies=$(bash scripts/check_byte_identity.sh 2>&1) || { printf '%s\n' "$copies"; fail "a service's copy of another's file differs (the canonical fixtures, or the portal's copy of the API's openapi.json; see MISMATCH above)"; }
-echo "  ok  the canonical fixtures and the OpenAPI copy are identical across services"
+copies=$(bash scripts/check_byte_identity.sh 2>&1) || { printf '%s\n' "$copies"; fail "a service's copy of another's file is missing or differs (a canonical file set, or the portal's copy of the API's openapi.json; see above)"; }
+echo "  ok  both canonical file sets are complete and the OpenAPI copy is identical (the bytes of each set are compared with a build of its chain in CI)"
 docker compose down -v --remove-orphans >/dev/null 2>&1
 
 echo "2/7 Building images, starting postgres, running both sim runs, etl, the first dbt build, both api instances, the frozen-window checks, the portal and the daily rehearsal (first build takes several minutes)"
@@ -194,7 +265,8 @@ state=$(wait_exited daily)
 # The ETL ships no command that compares the database with the canonical
 # files, so the platform's copy of its test comparison runs in the daily
 # image, against this run's files and the committed ones.
-docker compose run --rm --no-deps -T daily /opt/etl/bin/python /app/scripts/check_db_matches_canonical.py /data/canonical /data/committed-canonical \
+# shellcheck disable=SC2086 # CANONICAL_DIRS is a list of container paths
+docker compose run --rm --no-deps -T daily /opt/etl/bin/python /app/scripts/check_db_matches_canonical.py $CANONICAL_DIRS \
   || fail "database: the check did not pass; either the frozen window in Postgres differs from the canonical files (the etl's backfill and its parquet export disagree, or the load changed rows) or the checker could not run (container did not start, or the database was unreachable); read the output above"
 daily_log=$(docker compose logs --no-color daily)
 before=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal counts before re-run: //p' | tail -n 1 | tr -d '\r')
@@ -214,6 +286,39 @@ trigger_line=$(printf '%s\n' "$daily_log" | sed -n 's/.*rehearsal trigger: //p' 
 [ "$trigger_line" = "compose-rehearsal recorded on the run row" ] \
   || fail "daily: the rehearsal's trigger line is '$trigger_line', expected 'compose-rehearsal recorded on the run row' (the pinned ETL records ops.pipeline_runs.trigger)"
 echo "  ok  trigger: $trigger_line"
+# The chain: checked against the database before the load, named on
+# /health after it. A store opening in the rehearsal's dates: absent
+# before the load, listed and warmed after. The trade areas on both API
+# instances count exactly the stores the API lists, before and after.
+rehearsal_line() { printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*rehearsal $1: //p" | tail -n 1; }
+line=$(rehearsal_line chain)
+[ "$line" = "$CHAIN, checked against the database before the load and named on /health after it" ] \
+  || fail "daily: the rehearsal's chain line is '$line', expected $CHAIN"
+echo "  ok  chain: $line"
+line=$(rehearsal_line openings)
+if [ -n "$OPENING" ]; then
+  [ "$line" = "$OPENING" ] || fail "daily: the rehearsal saw openings '$line', expected store $OPENING"
+  for when in before after; do
+    line=$(rehearsal_line "opening $when the load")
+    case $line in
+      "store $OPENING "*) echo "  ok  opening $when the load: $line" ;;
+      *) fail "daily: no 'rehearsal opening $when the load: store $OPENING' line (got '$line')" ;;
+    esac
+  done
+  printf '%s\n' "$daily_log" | tr -d '\r' | grep -q "page /stores/$OPENING: database through $DATA_THROUGH (" \
+    || fail "daily: the warm-up did not render /stores/$OPENING, which the API lists from its opening day"
+  echo "  ok  the warm list taken from the API held /stores/$OPENING"
+else
+  case $line in "none between "*) echo "  ok  openings: $line" ;; *) fail "daily: unexpected openings line '$line'" ;; esac
+fi
+for when in before after; do
+  lines=$(printf '%s\n' "$daily_log" | tr -d '\r' | sed -n "s/.*rehearsal trade areas $when the load: //p")
+  [ "$(printf '%s\n' "$lines" | grep -c 'stores listed, trade areas count')" = 2 ] \
+    || fail "daily: expected two 'rehearsal trade areas $when the load' lines (api and api-landing), got: $lines"
+  echo "  ok  trade areas $when the load: $(printf '%s' "$lines" | tr '\n' ';')"
+done
+line=$(rehearsal_line "warm list")
+echo "  ok  warm list: $line"
 last_status=$(sql "SELECT status FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1" | tr -d '\r') || fail "database: could not read ops.pipeline_runs"
 [ "$last_status" = succeeded ] || fail "database: latest pipeline run is '$last_status', expected succeeded"
 echo "  ok  latest pipeline run succeeded"
@@ -234,9 +339,19 @@ case $line in
   *) fail "frozen-window-checks: no passing 'mart check [frozen window]' line through $WINDOW_END (got '$line')" ;;
 esac
 echo "  ok  frozen window, before the rehearsal: $line"
-printf '%s\n' "$gate" | grep -q 'matches a fresh export' \
-  || fail "frozen-window-checks: no 'matches a fresh export' line: the portal's snapshot manifest was not compared with the api"
-echo "  ok  the portal's committed snapshot manifest equals a fresh export from the api"
+snapshots=$(printf '%s\n' "$gate" | sed -n 's/.*snapshot check: //p' | tail -n 1)
+if [ "$CHAIN" = reference-8 ]; then
+  case $snapshots in
+    *"reference-8/manifest.json matches a fresh export (reference-8, $WINDOW_START..$WINDOW_END)") ;;
+    *) fail "frozen-window-checks: the reference-8 snapshot manifest was not compared with the api (got '$snapshots')" ;;
+  esac
+else
+  case $snapshots in
+    "no manifest is recorded for knot-shore over $WINDOW_START..$WINDOW_END; not compared") ;;
+    *) fail "frozen-window-checks: unexpected snapshot line for the short knot-shore window: '$snapshots'" ;;
+  esac
+fi
+echo "  ok  snapshots: $snapshots"
 # After each load and after each re-run, the api must have answered from
 # the landing tables until the build, and from the marts after it. The
 # late re-load is the case where a date already in the marts is loaded
@@ -283,7 +398,8 @@ done
 echo "5/7 Checking the API"
 check "api /health mode" "$API/health" database grocery_pipeline mode
 check "api /health data through" "$API/health" "$DATA_THROUGH" grocery_pipeline data_through
-check "api 2025 net sales" "$API/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
+check "api /health chain" "$API/health" "$CHAIN" grocery_pipeline chain_id
+check "api net sales $WINDOW_START..$WINDOW_END" "$API/dashboard-summary?start_date=$WINDOW_START&end_date=$WINDOW_END" "$WINDOW_SALES" total_sales
 check "api anomaly flags through $WINDOW_END" "$API/anomalies?limit=1&end_date=$WINDOW_END" "$FLAGS" total
 check "api store-days through $WINDOW_END" "$API/store-metrics?limit=1&end_date=$WINDOW_END" "$STORE_DAYS" total
 # The api serves holdout as null when the report has none, which happens
@@ -357,19 +473,19 @@ echo "  ok  the api reads the database as $READ_ROLE ($sessions session(s))"
 echo "6/7 Checking the portal"
 check "portal /api/health mode" "$PORTAL/api/health" database grocery_pipeline mode
 check "portal /api/health served_from" "$PORTAL/api/health" mart grocery_pipeline served_from
-check "portal 2025 net sales" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31" "$SALES_2025" total_sales
+check "portal net sales $WINDOW_START..$WINDOW_END" "$PORTAL/api/dashboard-summary?start_date=$WINDOW_START&end_date=$WINDOW_END" "$WINDOW_SALES" total_sales
 check "portal anomaly flags through $WINDOW_END" "$PORTAL/api/anomalies?limit=1&end_date=$WINDOW_END" "$FLAGS" total
 check "portal store-days through $WINDOW_END" "$PORTAL/api/store-metrics?limit=1&end_date=$WINDOW_END" "$STORE_DAYS" total
 not_fallback "portal /api/health" "$PORTAL/api/health"
-not_fallback "portal /api/dashboard-summary" "$PORTAL/api/dashboard-summary?start_date=2025-01-01&end_date=2025-12-31"
+not_fallback "portal /api/dashboard-summary" "$PORTAL/api/dashboard-summary?start_date=$WINDOW_START&end_date=$WINDOW_END"
 not_fallback "portal /api/anomalies" "$PORTAL/api/anomalies?limit=1&end_date=$WINDOW_END"
 not_fallback "portal /api/store-metrics" "$PORTAL/api/store-metrics?limit=1&end_date=$WINDOW_END"
 # The revalidate route clears the cached data pages and renders nothing;
-# the caller then requests each page the pinned portal lists in
-# PAGES_TO_WARM (lib/warm-pages.ts: the index pages and every drilldown;
-# scripts/daily_job.py keeps a copy that the README guard holds equal).
-# The rehearsal has already done this once; doing it again must give the
-# same result.
+# the caller then requests each page on the warm list, which the daily
+# job reads from the API at run time: the five index and insight pages,
+# then every store in /summary/stores and every department in
+# /summary/departments. The rehearsal has already done this once; doing
+# it again must give the same result.
 code=$(curl -sS --max-time 60 -o /dev/null -w '%{http_code}' -X POST "$PORTAL/api/revalidate") || fail "portal revalidate: no response"
 [ "$code" = 401 ] || fail "portal revalidate without a token: status $code, expected 401"
 echo "  ok  portal revalidate without a token answers 401"
@@ -382,14 +498,19 @@ got=$(printf '%s' "$body" | field revalidated) || fail "portal revalidate: no 'r
 got=$(printf '%s' "$body" | field data_through) || fail "portal revalidate: no data_through in its answer"
 [ "$got" = "$DATA_THROUGH" ] || fail "portal revalidate: data_through $got, expected $DATA_THROUGH"
 echo "  ok  portal revalidate with the token answers 200, data through $got"
-PAGES=$(sed -n '/PAGES_TO_WARM/,/]/p' services/portal/lib/warm-pages.ts | grep -o '"/[^"]*"' | tr -d '"')
-[ -n "$PAGES" ] || fail "portal: no PAGES_TO_WARM list in services/portal/lib/warm-pages.ts"
-# The drilldowns are prerendered too, so each one must show the database
-# and the rehearsal's date like the index pages, not only answer 200.
-for want in /stores/1 /departments/1; do
-  printf '%s\n' $PAGES | grep -qx "$want" || fail "portal: PAGES_TO_WARM does not list $want, so its freshness would not be checked"
+ids() { curl -fsS --max-time 30 "$API/summary/$1" | py 'import json, sys; print(" ".join(str(r[sys.argv[2]]) for r in json.load(sys.stdin)[sys.argv[1]]))' "$1" "$2" | tr -d '\r'; }
+store_ids=$(ids stores store_id) || fail "api: /summary/stores did not answer"
+department_ids=$(ids departments department_id) || fail "api: /summary/departments did not answer"
+PAGES="/ /stores /departments /exceptions /about/detection-quality"
+for id in $store_ids; do PAGES="$PAGES /stores/$id"; done
+for id in $department_ids; do PAGES="$PAGES /departments/$id"; done
+# shellcheck disable=SC2086 # word splitting on purpose
+set -- $store_ids
+[ "$#" = "$STORES_AT_END" ] || fail "api: /summary/stores lists $# stores, expected $STORES_AT_END through $DATA_THROUGH"
+for want in /stores/1 /departments/1 ${OPENING:+/stores/$OPENING}; do
+  printf '%s\n' $PAGES | grep -qx "$want" || fail "portal: the warm list from the API does not hold $want, so its freshness would not be checked"
 done
-echo "  ok  portal lists $(printf '%s\n' $PAGES | wc -l | tr -d ' ') pages to warm, the drilldowns included"
+echo "  ok  the API lists $STORES_AT_END stores: $(printf '%s\n' $PAGES | wc -l | tr -d ' ') pages to warm, the drilldowns included"
 for path in $PAGES; do
   html=$(curl -fsS --max-time 60 "$PORTAL$path") || fail "portal $path did not answer 200 after the revalidation"
   # The data-freshness line on most pages, the evaluation-window note on
@@ -422,6 +543,7 @@ case $home in *"Demo Mode"*) fail "portal / says Demo Mode: it was built or star
 case $home in *"Live Mode"*) ;; *) fail "portal / does not contain Live Mode" ;; esac
 echo "  ok  portal / says Live Mode"
 page /stores/99 404
+page "/stores/$NOT_OPEN" 404
 page /stores/1abc 404
 page /departments 200
 page /exceptions 200
@@ -457,11 +579,17 @@ sql "CREATE SCHEMA $scratch" >/dev/null || fail "database: could not create the 
 for t in $tables; do
   sql "CREATE TABLE $scratch.$t AS SELECT * FROM marts.$t" >/dev/null || fail "database: could not copy marts.$t"
 done
-full=$(docker compose run --rm --no-deps -T warehouse python run_dbt.py build --full-refresh 2>&1) \
+full=$(docker compose run --rm --no-deps -T warehouse sh -c \
+  'if [ -n "$KS_DBT_VARS" ]; then exec python run_dbt.py build --full-refresh --vars "$KS_DBT_VARS"; else exec python run_dbt.py build --full-refresh; fi' 2>&1) \
   || { printf '%s\n' "$full" | tail -n 40; fail "warehouse: dbt build --full-refresh failed on the rehearsed database (see the dbt output above)"; }
 echo "  ok  dbt build --full-refresh: $(printf '%s\n' "$full" | grep -o 'PASS=[0-9][0-9]*.*TOTAL=[0-9][0-9]*' | tail -n 1 | tr -d '\r')"
 for t in $tables; do
-  differing=$(sql "SELECT count(*) FROM ((SELECT * FROM marts.$t EXCEPT ALL SELECT * FROM $scratch.$t) UNION ALL (SELECT * FROM $scratch.$t EXCEPT ALL SELECT * FROM marts.$t)) d" | tr -d '\r')
+  # mart_builds is the builds' record, not a figure table: each build
+  # stamps its own built_at. Compare what the API relies on, the load each
+  # mart was built from; every other column of every other mart in full.
+  cols='*'
+  [ "$t" = mart_builds ] && cols='mart_name, source_load_id'
+  differing=$(sql "SELECT count(*) FROM ((SELECT $cols FROM marts.$t EXCEPT ALL SELECT $cols FROM $scratch.$t) UNION ALL (SELECT $cols FROM $scratch.$t EXCEPT ALL SELECT $cols FROM marts.$t)) d" | tr -d '\r')
   [ "$differing" = 0 ] || fail "marts.$t: $differing rows differ between the incremental builds and --full-refresh (the incremental model drifted from its full definition)"
   count=$(sql "SELECT count(*) FROM marts.$t" | tr -d '\r')
   echo "  ok  marts.$t: incremental equals full refresh ($count rows)"

@@ -13,14 +13,14 @@ from pathlib import Path
 
 import daily_job
 import pytest
-from conftest import CachingPortal, Response
+from conftest import API, PAGES, CachingPortal, Response
 
 PORTAL = "https://portal.example"
 THROUGH = "2026-01-03"
 
 
 def revalidate() -> int:
-    args = argparse.Namespace(portal_url=PORTAL, through=daily_job._iso(THROUGH))
+    args = argparse.Namespace(portal_url=PORTAL, api_url=API, through=daily_job._iso(THROUGH))
     return daily_job.cmd_revalidate(args)
 
 
@@ -48,7 +48,7 @@ def test_a_store_page_built_from_the_fixtures_is_cleared_again_and_recovers(
     assert cached_portal.clears() == 2
     assert cached_portal.render_count["/stores/8"] == 2
     # A clear drops every page, so every page is warmed again after it.
-    assert all(cached_portal.reads(p) == 2 for p in daily_job.PAGES_TO_WARM)
+    assert all(cached_portal.reads(p) == 2 for p in PAGES)
     assert sleeps == [daily_job.RECLEAR_FIRST_WAIT_SECONDS]
     got = outputs()
     assert got["revalidate_reclears"] == "1"
@@ -61,7 +61,7 @@ def test_the_old_retries_only_read_the_cached_fallback_again(
     # What the failed run did: three reads of the same cached render.
     cached_portal.renders["/stores/8"] = ["portal-fixture", "database"]
     with pytest.raises(daily_job.JobError, match="/stores/8 \\(data-source='portal-fixture'"):
-        daily_job.check_pages(PORTAL, THROUGH)
+        daily_job.check_pages(PORTAL, THROUGH, PAGES)
     assert cached_portal.reads("/stores/8") == 3
     assert cached_portal.render_count["/stores/8"] == 1
 

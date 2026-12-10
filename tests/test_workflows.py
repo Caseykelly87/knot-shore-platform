@@ -68,7 +68,46 @@ def test_the_page_steps_have_their_own_time_limits_within_the_jobs() -> None:
     job = int(text.split("    timeout-minutes: ", 1)[1].split()[0])
     revalidate = step_block(text, "Revalidate the portal and warm its pages")
     verify = step_block(text, "Check that the API and the portal show the new data")
-    assert "        timeout-minutes: 25\n" in revalidate
+    assert "        timeout-minutes: 20\n" in revalidate
     assert "        timeout-minutes: 10\n" in verify
-    assert 25 + 10 < job
+    assert 20 + 10 < job
     assert "REVALIDATE_OUTCOME: ${{ steps.revalidate.outcome }}" in text
+
+
+def test_the_chain_comes_from_the_environment_and_is_checked_before_generating() -> None:
+    text = daily()
+    assert "      KS_CHAIN: ${{ vars.KS_CHAIN || 'knot-shore' }}\n" in text
+    chain = step_block(text, "Check the database holds the chain")
+    assert 'daily_job.py chain-check' in chain
+    assert text.index("- name: Check the database holds the chain") < text.index(
+        "- name: Generate the dates with the sim")
+    assert "--rules-path" not in text
+
+
+def test_the_warm_list_comes_from_the_api_and_the_summary_counts_it() -> None:
+    text = daily()
+    revalidate = step_block(text, "Revalidate the portal and warm its pages")
+    assert '--api-url "$API_BASE_URL"' in revalidate
+    assert "API_BASE_URL: ${{ vars.API_BASE_URL }}" in revalidate
+    assert "PAGES: ${{ steps.revalidate.outputs.revalidate_pages }}" in text
+    assert '"| Chain | KS_CHAIN ${KS_CHAIN}; database holds' in text
+
+
+def test_a_cutover_run_loads_and_builds_but_touches_nothing_live() -> None:
+    text = daily()
+    assert "    environment: ${{ inputs.target || 'production' }}\n" in text
+    assert "          - production\n          - cutover\n" in text
+    for name in ("Wake the API", "Revalidate the portal and warm its pages",
+                 "Check that the API and the portal show the new data",
+                 "Check the macro refresh"):
+        assert "&& env.TARGET == 'production'" in step_block(text, name), name
+    load = step_block(text, "Load the grocery data and refresh the macro series")
+    assert '[ "$TARGET" = production ] || macro=()' in load
+
+
+def test_ci_runs_both_acceptance_modes_and_rebuilds_the_canonical_files() -> None:
+    e2e = (WORKFLOWS / "e2e-smoke.yml").read_text(encoding="utf-8")
+    assert "run: bash scripts/acceptance.sh\n" in e2e
+    assert "run: bash scripts/acceptance.sh --chain knot-shore" in e2e
+    identity = (WORKFLOWS / "byte-identity.yml").read_text(encoding="utf-8")
+    assert "run: bash scripts/check_byte_identity.sh --rebuild" in identity

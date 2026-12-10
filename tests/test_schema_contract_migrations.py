@@ -1,7 +1,9 @@
 """The migrations are read statement by statement. A column added later
 with ALTER TABLE ... ADD COLUMN belongs to its table, after the columns
-before it; any other ALTER, DROP or RENAME still fails the check, so a
-migration that changes a column cannot slip past it."""
+before it; a column renamed with ALTER TABLE ... RENAME COLUMN keeps its
+place and type under the new name; an UPDATE changes rows, not columns.
+Any other ALTER, DROP or RENAME still fails the check, so a migration
+that changes a column cannot slip past it."""
 
 from __future__ import annotations
 
@@ -63,7 +65,7 @@ def test_a_column_added_to_an_unknown_table_fails(
 
 @pytest.mark.parametrize("sql", [
     "ALTER TABLE ops.pipeline_runs DROP COLUMN detail",
-    "ALTER TABLE ops.pipeline_runs RENAME COLUMN detail TO note",
+    "ALTER TABLE ops.pipeline_runs RENAME TO runs",
     "ALTER TABLE ops.pipeline_runs ALTER COLUMN detail SET NOT NULL",
     "ALTER TABLE ops.pipeline_runs ADD COLUMN a TEXT, ADD COLUMN b TEXT",
 ])
@@ -73,3 +75,55 @@ def test_any_other_change_is_not_understood(
     migrations(tmp_path, monkeypatch, sql)
     with pytest.raises(ValueError, match="not understood"):
         contract.etl_tables()
+
+
+def test_a_renamed_column_keeps_its_place_and_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrations(tmp_path, monkeypatch, "ALTER TABLE ops.pipeline_runs RENAME COLUMN status TO state")
+    table = contract.etl_tables()["ops.pipeline_runs"]
+    assert [c.name for c in table.columns] == ["run_id", "state", "detail"]
+    state = table.column("state")
+    assert state is not None and state.type == "text" and not state.nullable
+
+
+def test_renaming_a_column_the_table_does_not_have_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrations(tmp_path, monkeypatch, "ALTER TABLE ops.pipeline_runs RENAME COLUMN nope TO yes")
+    with pytest.raises(ValueError, match="ops.pipeline_runs.nope"):
+        contract.etl_tables()
+
+
+def test_an_update_changes_rows_not_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrations(tmp_path, monkeypatch, "UPDATE ops.pipeline_runs SET detail = NULL")
+    table = contract.etl_tables()["ops.pipeline_runs"]
+    assert [c.name for c in table.columns] == ["run_id", "status", "detail"]
+
+
+def test_the_chain_migration_reads_as_the_api_declares_dim_stores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "0001_create.py").write_text(
+        'from alembic import op\n\ndef upgrade() -> None:\n    op.execute("""\n'
+        "        CREATE TABLE grocery.dim_stores (\n"
+        "            store_id INTEGER PRIMARY KEY,\n"
+        "            address TEXT,\n"
+        "            open_date DATE\n"
+        '        )\n    """)\n', encoding="utf-8")
+    body = (
+        "from alembic import op\n\ndef upgrade() -> None:\n"
+        "    op.execute('ALTER TABLE grocery.dim_stores RENAME COLUMN address TO street')\n"
+        "    op.execute('UPDATE grocery.dim_stores SET street = NULL')\n"
+        "    op.execute('ALTER TABLE grocery.dim_stores ADD COLUMN close_date DATE '\n"
+        "               'CONSTRAINT dim_stores_close_after_open CHECK (close_date > open_date)')\n"
+    )
+    (tmp_path / "0002_chain.py").write_text(body, encoding="utf-8")
+    monkeypatch.setattr(contract, "MIGRATIONS", tmp_path)
+    table = contract.etl_tables()["grocery.dim_stores"]
+    assert [(c.name, c.type) for c in table.columns] == [
+        ("store_id", "integer"), ("street", "text"), ("open_date", "date"),
+        ("close_date", "date"),
+    ]

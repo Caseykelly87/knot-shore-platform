@@ -1,18 +1,34 @@
 # Knot Shore Grocery Platform
 
-Retail analytics for a fictional chain of 8 grocery stores in the St. Louis
-metro area. Four separately maintained services (a simulation engine, an
-ETL with anomaly detection, a FastAPI service and a Next.js portal) run
+Retail analytics for a fictional grocery chain in the St. Louis metro
+area. Four separately maintained services (a simulation engine, an ETL
+with anomaly detection, a FastAPI service and a Next.js portal) run
 together with Postgres from one `docker compose up`.
+
+The chain is data, not code
+([0015](docs/decisions/0015-the-chain-is-data-not-code.md)): the
+simulator reads a chain file (stores, profiles, sizes, open dates, seed)
+and every other service follows whatever stores the data holds. Two
+chains ship with the simulator. `reference-8` is the original eight
+stores, the regression baseline and the default of this stack.
+`knot-shore` is the live chain: 20 stores trading on 2024-01-01, two
+openings a year after that, 24 stores open by 2025-12-31 and 34 by 2030.
+One setting, `KS_CHAIN`, chooses the chain for the stack and for the
+daily job.
 
 **Live demo:** https://knot-shore-portal.vercel.app. The portal reads
 the API on Cloud Run, which reads a Neon Postgres database that this
 repository's daily job loads (see [The live pipeline](#the-live-pipeline)).
 If the API or the database is unavailable, the portal serves its bundled
-JSON fixtures and says so on the page. This repository also runs the
-whole pipeline locally and serves data produced during the run.
+JSON fixtures, which hold the knot-shore chain, and says so on the page.
+The live database holds the reference chain until the switch the
+[runbook](docs/runbook.md#switching-the-live-chain) describes, which
+rebuilds the knot-shore history in a Neon branch and moves the live API
+and the daily job to it ([0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)).
+This repository also runs the whole pipeline locally and serves data
+produced during the run.
 
-What one run produces:
+What one run of the stack produces with the default chain, `reference-8`:
 
 - Daily data for 2024-01-01 to 2025-12-31 (731 days), seed 42: 5,848
   store-days and 58,421 department rows, as parquet files and in
@@ -24,6 +40,9 @@ What one run produces:
   ($225,516,853.87 in 2024).
 - Three more business days, 2026-01-01 to 2026-01-03, loaded the way
   the daily job loads them.
+
+`bash scripts/acceptance.sh --chain knot-shore` runs the stack on six
+weeks of the live chain instead (see [Acceptance test](#acceptance-test)).
 
 ![Platform dashboard](docs/images/dashboard.png)
 
@@ -50,14 +69,19 @@ otherwise keep serving old data.
 ## Acceptance test
 
 ```bash
-bash scripts/acceptance.sh
+bash scripts/acceptance.sh                     # reference-8, the frozen window
+bash scripts/acceptance.sh --chain knot-shore  # six weeks of the live chain
 ```
 
 The script needs bash, curl and Docker, and runs under Git Bash on
-Windows. It first checks the copies one service keeps of another's files
-(`scripts/check_byte_identity.sh`), removes any earlier stack and its
-volumes, builds and starts the stack, waits for the portal healthcheck,
-then checks:
+Windows. It sets the stack's settings for its mode (`KS_CHAIN`, the
+window, the rehearsal's last date; see the header of `compose.yml`),
+checks that both canonical file sets and the portal's OpenAPI copy are in
+place (`scripts/check_byte_identity.sh`), removes any earlier stack and
+its volumes, builds and starts the stack, waits for the portal
+healthcheck, then checks the following. The values are those of the
+default mode; the knot-shore mode's own values and its extra checks
+follow the list.
 
 - **The database.** The frozen window in Postgres equals both this run's
   canonical files and the committed ones, row for row and to the bit
@@ -70,17 +94,21 @@ then checks:
   (frozen window) exited 0. Before the rehearsal started, every
   `/summary/*` request gave the same figures from the API, reading the
   marts, and from a second API instance that can read only the landing
-  tables, and the portal's committed snapshot manifest equalled a fresh
-  export from the API. The rehearsal then built the marts twice
+  tables, and a fresh export of every answer equalled the snapshot
+  manifest recorded for reference-8 (`docker/snapshots/reference-8`).
+  The rehearsal then built the marts twice
   incrementally (after loading 2026-01-01 to 2026-01-03 and after
   re-running 2026-01-03), each build exited 0 and its duration is
   printed, and around each build the API answered from the landing tables
-  before it and from the marts after it, with equal figures.
+  before it and from the marts after it, with equal figures. The
+  rehearsal checked that the database holds the chain before it loaded,
+  that the trade areas counted exactly the stores the API lists, before
+  and after the load, and that `/health` names the chain.
 - **The API.** `/health` reports mode `database` with data through
   2026-01-03, its `recent_runs` newest first with the rehearsal's
   trigger `compose-rehearsal` on the newest, and `on_target` as a
-  boolean; the 2025 net sales, the flag count and the store-day count
-  on the frozen window equal the values above; the detection report has
+  boolean, and `chain_id` `reference-8`; the net sales, the flag count
+  and the store-day count on the frozen window equal the values above; the detection report has
   a holdout block for seed 43 with 313 of 313 injected store-days caught
   and no false positives; `/freshness` and each `/summary/*` endpoint
   answer from the database and say `served_from: mart`, as does
@@ -94,16 +122,16 @@ then checks:
   `/api/store-metrics` responses carries `X-Data-Source: fallback`, which
   the portal sets when it serves a bundled fixture because the API was
   unreachable; `POST /api/revalidate` answers 401 without the token and
-  200 with it; each page the portal lists in `PAGES_TO_WARM` then says
+  200 with it; each page on the warm list then says
   `data-source="database"` and `data-through="2026-01-03"` in its
   freshness line, every page but the detection-quality page also says
   `data-served-from="mart"`, and a repeat request is served from the page
-  cache; the footer says Live Mode. That list is the five index pages and every
-  store and department drilldown (`/stores/1` to `/stores/8`,
-  `/departments/1` to `/departments/10`), and the run fails if the
-  drilldowns are missing from it. `/departments`, `/exceptions` and
-  `/about/detection-quality` answer 200, and `/stores/99` and
-  `/stores/1abc` answer 404.
+  cache; the footer says Live Mode. The warm list is read from the API,
+  as the daily job reads it: the five index pages, then a drilldown for
+  every store in `/summary/stores` (8 here) and every department in
+  `/summary/departments` (10). `/departments`, `/exceptions` and
+  `/about/detection-quality` answer 200, and `/stores/99`, `/stores/9`
+  (no such store in this chain) and `/stores/1abc` answer 404.
 - **The marts' access and content.** `marts.department_summary` covers
   2026-01-03; `ks_reader` can select from every mart table when logged
   in with its own password, as the API is, and `ks_landing_reader` from
@@ -112,10 +140,39 @@ then checks:
   `EXCEPT ALL` both ways in a scratch schema that is dropped
   afterwards).
 
+**`--chain knot-shore`.** The frozen window is 2026-03-01 to 2026-04-11,
+24 stores and 1,008 store-days ($82,878,080.57 of net sales, 78 flags,
+the seed-43 holdout catching 44 of 44 injected store-days with no false
+positive), and the rehearsal loads 2026-04-12 to 2026-04-14, which
+crosses store 25's opening on 2026-04-13 (1,082 store rows, 10,810
+department rows and 85 flags afterwards). Store 25 is not in the
+portal's build, so it stands for any store that opens after the portal
+was deployed. The run checks that before the load store 25 is in no
+list, and its summary and its portal page answer 404; that after the
+load it is listed, the warm list taken from the API held it, and its
+page was built from the database through 2026-04-14; that the trade
+areas on the API and on the landing-only instance count exactly the
+stores listed (24 before, 25 after), so mart equals landing on the
+open-store rules; that `/health` names `knot-shore`; and that store 26,
+which opens on 2026-10-19, is a 404 page. No snapshot manifest is
+recorded for a six-week window, so that comparison says so and is
+skipped; the database is compared with this run's canonical files only,
+since the ETL commits only the reference chain's. The warehouse checks
+each listed year's net sales against the chain's published totals, and
+six weeks hold no whole year, so this mode leaves the knot-shore totals
+out of its dbt builds (`KS_DBT_VARS`). The canaries come from a run of
+the same steps against the pinned services.
+
 It prints `PASS` or the first failing check, followed by container state
 and recent logs, and then removes the stack. `KEEP_UP=1 bash
 scripts/acceptance.sh` leaves the stack running after a pass. The
-`e2e-smoke` workflow runs the same script in CI.
+`e2e-smoke` workflow runs both modes in CI, the knot-shore one after the
+reference one so it reuses the built images, on top of the 12 to 18
+minutes the reference run takes. Run outside Docker against the same
+pins, the knot-shore mode's one-shot steps took 14 seconds (sim 6, ETL
+3, dbt 5) and its rehearsal 1 minute 46 seconds, against 51 seconds and
+3 minutes 48 seconds for the reference chain, so the second mode adds
+its container start-up and a few minutes.
 
 ## What `docker compose up` does
 
@@ -174,25 +231,31 @@ graph LR
    `sim-output`, `sim-output-seed43` and `canonical`. The database is
    reachable only on the compose network, with a user and password that
    exist only for this stack (`compose.yml` says so).
-3. **sim-engine** runs `init --seed 42` (stores, departments, calendar,
-   promotion schedule) and then one `backfill` from 2024-01-01 for 731
-   days. It writes `daily/YYYY/MM/DD/` folders with `store_summary.csv`,
-   `department_sales.csv` and the ground-truth `anomaly_log.csv`, then
-   exits. **sim-engine-holdout** runs the same image at the same time
-   with `init` and `backfill` both at seed 43, over the same window,
-   into `sim-output-seed43`.
+3. **sim-engine** runs `init --chain $KS_CHAIN --seed 42` (every store
+   of the chain with its open date, departments, calendar, promotion
+   schedule) and then one `backfill` from `KS_WINDOW_START` for
+   `KS_WINDOW_DAYS` days (2024-01-01 and 731 by default). It writes
+   `daily/YYYY/MM/DD/` folders with `store_summary.csv`,
+   `department_sales.csv` and the ground-truth `anomaly_log.csv`, with
+   rows only for the stores open that day, then exits.
+   **sim-engine-holdout** runs the same image at the same time with
+   `init` and `backfill` both at seed 43, over the same window, into
+   `sim-output-seed43`.
 4. **etl** starts once Postgres is healthy and both sim services exited
    0. It runs `alembic upgrade head`, then
    `scripts/build_canonical_fixtures.py` with `--training-seed 42
-   --holdout-sim-output-root /data/sim-output-seed43 --holdout-seed 43`,
+   --holdout-sim-output-root /data/sim-output-seed43 --holdout-seed 43`
+   (and the chain's own rules file, `config/chains/<chain>/`, when it has
+   one, since that script does not read the sim's manifest),
    which validates the CSVs, builds the parquets, runs the detection
    rules (with the sim's promotion schedule), scores them against the
    anomaly log, scores the seed-43 tree with the same thresholds into
    the `holdout` block of `detection_quality.json`, and moves the five
    files into `canonical` only when every step succeeded. Last,
    `python -m src.grocery_cli backfill` runs the same ingest, validation
-   and detection code over the seed-42 tree and loads 2024-01-01 to
-   2025-12-31 into the `grocery` landing tables in one transaction.
+   and detection code over the seed-42 tree, picking the chain's rules
+   from the sim's manifest, and loads the window into the `grocery`
+   landing tables in one transaction.
 5. **read-role-grants** runs once the etl exited 0:
    `docker/read-role-grants.sql`, as the database owner, gives
    `ks_reader` the grants the runbook lists for the API's production
@@ -217,11 +280,14 @@ graph LR
 8. **frozen-window-checks** runs once warehouse exited 0 and both APIs
    are healthy. It asks both for every `/summary/*` request
    (`scripts/check_mart_matches_landing.py`) and requires equal figures
-   with `served_from` `mart` and `landing`, then runs the API's
-   `scripts/export_summary_snapshots.py --check --base-url` against the
-   API with the portal's committed snapshot folder, which fails if the
-   portal's manifest differs from a fresh export. Both only hold while
-   the database holds the frozen window, so they run before the
+   with `served_from` `mart` and `landing`, then
+   `scripts/check_snapshots.sh` exports every answer with the API's own
+   `scripts/export_summary_snapshots.py` and compares the manifest with
+   the one recorded for the chain and window: `docker/snapshots/reference-8`
+   for reference-8, the portal's committed snapshots for knot-shore over
+   2024-01-01 to 2025-12-31 (what its offline mode replays). A window
+   with no recorded manifest is said so and not compared. Both only hold
+   while the database holds the frozen window, so they run before the
    rehearsal.
 9. **portal** starts once the api is healthy. The image is built with
    `API_MODE=online`, and compose runs it with `API_MODE=online`,
@@ -235,18 +301,24 @@ graph LR
 10. **daily** starts once the portal is healthy and frozen-window-checks
     exited 0, and runs `scripts/rehearse_daily_job.sh`: the daily job's own
     steps (`scripts/daily_job.py`) for the business dates after the
-    frozen window, through 2026-01-03. It asks the ETL which dates are
-    pending, generates them with the sim in a fresh folder (`init`, then
-    `run --date`, without `KNOT_SHORE_DB_URL`), loads them with
+    frozen window, through `KS_REHEARSAL_THROUGH` (2026-01-03 by
+    default). It checks the database holds `KS_CHAIN`, asks the ETL which
+    dates are pending, generates them with the sim in a fresh folder
+    (`init`, then `run --date`, both with `--chain`, without
+    `KNOT_SHORE_DB_URL`), checks that a store opening on one of those
+    dates is absent from the API and the portal, loads them with
     `run-daily`, and builds the marts incrementally with `dbt build` (no
     `--full-refresh`), checking before and after the build that the API
     answers from the landing tables and then from the marts with equal
     figures. It re-runs the last date with `backfill` and prints the row
     counts before and after, builds and checks again, counts flags on the
     store-days the sim left clean, then wakes the api, clears the
-    portal's page cache, requests each page the portal lists to warm, and
-    checks that the api and every one of those pages show 2026-01-03. The
-    daily image carries the sim, the ETL and dbt (`docker/daily.Dockerfile`).
+    portal's page cache, reads the warm list from the API, requests each
+    page, and checks that the api and every one of those pages show the
+    last date, that an opened store is listed and its page built from the
+    database, that the trade areas count the listed stores and that
+    `/health` names the chain. The daily image carries the sim, the ETL
+    and dbt (`docker/daily.Dockerfile`).
 11. **Steady state.** sim-engine, sim-engine-holdout, etl,
     read-role-grants, warehouse, frozen-window-checks and daily show
     `Exited (0)`; postgres, api, api-landing and portal keep running and
@@ -271,8 +343,10 @@ exception counts by severity.
 
 ![Dashboard](docs/images/dashboard.png)
 
-Each store has its own page (`/stores/1` to `/stores/8`) with its sales,
-departments and flags.
+Each store the API lists has its own page (`/stores/1` to `/stores/8`
+for the reference chain) with its sales, departments and flags; a store
+that opens after the portal was built gets its page on the first
+request, and a store that has not opened is a 404.
 
 ![Stores drilldown](docs/images/stores-drilldown.png)
 
@@ -287,8 +361,14 @@ The about pages explain the engineering choices.
 
 ## Data contract
 
-The `canonical` volume holds the five files the ETL publishes, which are
-also the API's bundled fixtures:
+The `canonical` volume holds the five files the ETL publishes for the
+stack's chain. For the reference chain they equal the ETL's committed
+canonical files; the API bundles the same five files for the knot-shore
+chain (16,081 store-days, 160,665 department rows, 1,289 flags, 34
+stores), built by the same ETL script, and `bash
+scripts/check_byte_identity.sh --rebuild` builds both chains from the
+pinned sim and ETL and compares each with its copy. The reference
+chain's files:
 
 | File | Grain | Rows |
 |---|---|---|
@@ -302,23 +382,34 @@ The department file is not a clean 8 x 10 x 731 grid: the sim injects
 88 store-days with a missing department and 29 exact duplicate rows, and
 the canonical files keep them so detection has something to find.
 
-`zip`, `county_fips` and `sqft` are `int64` in `dim_stores.parquet`. The
+`dim_stores.parquet` lists every store of the chain, open or not, with
+`street` and `subdivision` (no house numbers), `city`, `zip`,
+`county_fips`, `region`, `trade_area_profile`, `sqft`, `open_date` and
+`close_date`. `zip`, `county_fips` and `sqft` are `int64` there. The
 API's `/dim-stores` returns `zip` and `county_fips` as 5-character
-zero-padded strings.
+zero-padded strings, and lists a store only once the data reaches its
+`open_date`.
 
 In Postgres the ETL's Alembic migrations own the schema. The `grocery`
 landing tables hold the same rows as the first four files, plus
 `load_id` (the run that wrote the row) and `line_no` (its position within
 the date), with no uniqueness on the natural key, so the duplicates stay.
-`ops.pipeline_runs` has one row per load. dbt builds `grocery_staging`
-views and `marts` tables from them: three incremental daily-grain marts
-(`store_day`, `department_day`, `exception_list`) and the serving marts,
-each with the `source_load_id` the API checks for freshness,
-the `/summary/*` endpoints read, each under an enforced dbt contract
-([0013](docs/decisions/0013-dbt-marts-are-the-serving-layer.md)).
-`scripts/check_schema_contract.py` checks that the tables the API reads
-match the migrations and the marts' contracts at the pinned commits,
-column by column and type by type.
+`ops.pipeline_runs` has one row per load, with the `chain_id` it loaded;
+the database's chain is that of the latest successful run that named
+one, and a load of another chain is refused. dbt builds
+`grocery_staging` views and `marts` tables from them: three incremental
+daily-grain marts (`store_day`, `department_day`, `exception_list`) and
+the serving marts the `/summary/*` endpoints read, each under an
+enforced dbt contract
+([0013](docs/decisions/0013-dbt-marts-are-the-serving-layer.md)); each
+build records the landing load it read in `marts.mart_builds`, one row
+per serving mart, which the API compares with the landing tables to
+decide whether a mart is current. A store counts from its `open_date`:
+trade areas and department store counts include only stores open in the
+window. `scripts/check_schema_contract.py` checks that the tables the API
+reads match the migrations, the marts' contracts and the table the
+warehouse's macros create, at the pinned commits, column by column and
+type by type.
 
 ## Health and modes
 
@@ -339,8 +430,9 @@ from: `mart` when every dbt mart the API reads is readable and current,
 `landing` when at least one is not (the same figures, computed from the
 landing tables), `fixture` without a database; `grocery_pipeline.marts`
 lists each mart's state, and each summary response carries its own
-`served_from`. `grocery_pipeline.recent_runs` lists the last seven
-pipeline runs, newest first, with the trigger each recorded
+`served_from`. `grocery_pipeline.chain_id` names the chain the database
+holds. `grocery_pipeline.recent_runs` lists the last seven
+pipeline runs, newest first, with the chain and the trigger each recorded
 (`cloud-scheduler`, `github-schedule`, `manual`, or `compose-rehearsal` in
 the compose stack), and `on_target` says whether the data has reached
 `target_data_through`. `landing` is normal between a load and its build; the
@@ -400,7 +492,7 @@ how the thresholds were derived and what the report does not show.
 
 ## Design decisions
 
-Fifteen short records in [`docs/decisions`](docs/decisions/README.md)
+Seventeen short records in [`docs/decisions`](docs/decisions/README.md)
 cover the choices behind this platform: the seeded simulator, files as
 the interface from the simulator to the ETL, the fixtures bundled in the
 API, the portal's two modes, how detection thresholds are derived, the
@@ -408,8 +500,8 @@ one-repository-per-service layout, the one-shot compose run, the hosting
 and its costs, the daily pipeline's design, the simulator's economic
 fixture, dbt on Postgres, the 2026 threshold revision, dbt marts as the
 serving layer, the portal's offline mode replaying captured API
-responses, the chain as data (accepted, not yet built), and the Cloud
-Scheduler dispatch of the daily run.
+responses, the chain as data, the Cloud Scheduler dispatch of the daily
+run, and switching the live chain through a rebuilt Neon branch.
 
 ## The live pipeline
 
@@ -432,6 +524,12 @@ load and only refreshes the pages. Every run records what started it
 (`cloud-scheduler`, `github-schedule` or `manual`) in its job summary
 and in `ops.pipeline_runs.trigger`.
 
+- One chain per database: the job loads the chain its GitHub
+  environment's `KS_CHAIN` names (`knot-shore` when unset) and stops
+  before generating anything if the database holds another one; history
+  loaded before runs recorded a chain is the reference chain. The ETL
+  picks the chain's detection rules from the sim's manifest. A store
+  opens on its date with no change anywhere.
 - One transform path: the database load runs the same ingest,
   validation and detection code that writes the canonical files.
 - Gap-fill: each run loads every date from the day after the last loaded
@@ -446,9 +544,13 @@ and in `ops.pipeline_runs.trigger`.
   reads; the job summary shows how long it took and dbt's pass, warning
   and error counts.
 - After the load and the dbt build, the job clears the portal's cached
-  pages, requests each page the portal lists to warm (23, the
-  drilldowns included), and fails unless the API's `/freshness` and
-  every one of those pages show the database and the new date. No
+  pages, reads the warm list from the API (the five index pages, every
+  store in `/summary/stores` and every department in
+  `/summary/departments`: 39 pages on the knot-shore frozen window, 49
+  with all 34 stores), requests the first page alone and then four at a
+  time, logging each page's time, and fails unless the API's
+  `/freshness` and every one of those pages show the database and the
+  new date. No
   answer, 502 and 504 from the portal are retried with backoff, since a
   cold API makes the portal answer 502. A page the portal built from its
   fixtures stays cached for 300 seconds, so the job clears the cache
@@ -465,8 +567,9 @@ The job's steps are in `scripts/daily_job.py`, the same code the compose
 `daily` service runs. Setup, re-runs, backfills, failures, secret
 rotation and restores are in the [runbook](docs/runbook.md); the reasons
 are in decisions [0008](docs/decisions/0008-hosting-on-free-tiers.md) to
-[0012](docs/decisions/0012-dated-threshold-revision.md) and
-[0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md).
+[0012](docs/decisions/0012-dated-threshold-revision.md),
+[0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md)
+and [0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md).
 
 ## Service repositories
 
@@ -509,9 +612,9 @@ contracts moves the pins together.
 
 | Workflow | What it checks | Local equivalent |
 |---|---|---|
-| `e2e-smoke` | Builds and runs the stack and checks the database, the marts, the API, the portal and the marts' access and content as described under [Acceptance test](#acceptance-test) | `bash scripts/acceptance.sh` |
-| `byte-identity` | The API's bundled fixtures equal the ETL's five canonical files, the portal's copy of the API's `openapi.json` equals the API's, the constants the API copies from the ETL still match, and the API's read models match the ETL's migrations and the marts' dbt contracts | `bash scripts/check_byte_identity.sh`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
-| `readme-guard` | This README's rule names, counts, window and about links, the compose and Dockerfile windows, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
+| `e2e-smoke` | Builds and runs the stack and checks the database, the marts, the API, the portal and the marts' access and content as described under [Acceptance test](#acceptance-test), for the reference chain and then for a short knot-shore window | `bash scripts/acceptance.sh` and `bash scripts/acceptance.sh --chain knot-shore` |
+| `byte-identity` | Both canonical file sets are complete and the portal's copy of the API's `openapi.json` equals the API's; the constants the API copies from the ETL still match; the API's read models match the ETL's migrations, the marts' dbt contracts and `marts.mart_builds`; and, rebuilt from the pinned sim and ETL (about two minutes), the reference chain's files equal the ETL's and the knot-shore chain's equal the API's | `bash scripts/check_byte_identity.sh [--rebuild]`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
+| `readme-guard` | This README's rule names, counts, window and about links, the default window in compose and the Dockerfiles, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
 | `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database) | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
 | `daily-pipeline` | Not a check: the live system's daily load, dispatched at 10:07 UTC by Cloud Scheduler with crons at 11:23 and 15:47 UTC as the backup, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
@@ -536,10 +639,13 @@ Changes to this repository are listed in [CHANGELOG.md](CHANGELOG.md).
   `docker compose logs warehouse frozen-window-checks`: a dbt model or
   test that failed, a summary whose figures differ between the marts and
   the landing tables (the output names the request and the first
-  differing field), or a portal snapshot manifest that no longer equals
-  what the API serves, which means the snapshots need regenerating with
-  `python scripts/export_summary_snapshots.py --out
-  <portal>/fixtures/api-snapshots` in the API repository.
+  differing field), or a snapshot manifest that no longer equals what
+  the API serves. For knot-shore the manifest is the portal's and is
+  regenerated with `python scripts/export_summary_snapshots.py --out
+  <portal>/fixtures/api-snapshots` in the API repository; for
+  reference-8 it is `docker/snapshots/reference-8/manifest.json`, the
+  manifest the same script writes with `--base-url` against an API on a
+  reference-8 database.
 - **Old numbers after a pin change.** Run `docker compose down -v` and
   start again (see Quick start).
 - **The api never becomes healthy.** `docker compose logs
