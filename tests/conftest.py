@@ -104,13 +104,15 @@ def html() -> PageHtml:
 
 class CachingPortal:
     """The portal as the revalidation sees it (Next 14.2, the portal's
-    lib/upstream.ts and lib/page-data.ts): POST /api/revalidate clears the
-    data tag, which drops every cached page; a GET of a page that is not
-    cached renders it and caches the render, whether it came from the
-    database or, when the API was slow, from the portal's fixtures; a GET
-    of a cached page returns the cached render. The fallback render is
-    kept for 300 s, longer than any of the job's waits, so it is modelled
-    as kept until the next clear.
+    lib/upstream.ts, lib/page-data.ts and lib/api-mode.ts): POST
+    /api/revalidate clears the data tag, which drops every cached page; a
+    GET of a page that is not cached renders it and caches the render. A
+    render from the database is kept until the next clear. A render from
+    the portal's fixtures (the API was slow) is kept for
+    FALLBACK_RETRY_SECONDS; the first GET after that returns it once more
+    and renders the page again in the background (stale while
+    revalidate), here at once, so the next GET returns the new render.
+    Time is the sum of the job's waits (``clock``).
 
     ``renders[path]`` lists what each successive render of a page shows
     ("database" or "portal-fixture"), repeating the last; pages not listed
@@ -122,7 +124,8 @@ class CachingPortal:
         self.through = through
         self.renders: dict[str, list[str]] = {}
         self.clear_answers: list[Response] = []
-        self.cache: dict[str, str] = {}
+        self.cache: dict[str, tuple[str, float | None]] = {}
+        self.clock: Callable[[], float] = lambda: 0.0
         self.calls: list[tuple[str, str]] = []
         self.render_count: dict[str, int] = {}
         self.api = list_answers()
@@ -147,12 +150,20 @@ class CachingPortal:
                 self.cache.clear()
             return answer
         if path not in self.cache:
-            queue = self.renders.get(path, ["database"])
-            source = queue.pop(0) if len(queue) > 1 else queue[0]
-            through = self.through if source == "database" else "2025-12-31"
-            self.cache[path] = page_html(source=source, through=through)
-            self.render_count[path] = self.render_count.get(path, 0) + 1
-        return 200, {}, self.cache[path]
+            self._render(path)
+            return 200, {}, self.cache[path][0]
+        body, expires = self.cache[path]
+        if expires is not None and self.clock() >= expires:
+            self._render(path)
+        return 200, {}, body
+
+    def _render(self, path: str) -> None:
+        queue = self.renders.get(path, ["database"])
+        source = queue.pop(0) if len(queue) > 1 else queue[0]
+        through = self.through if source == "database" else "2025-12-31"
+        expires = None if source == "database" else self.clock() + FALLBACK_RETRY_SECONDS
+        self.cache[path] = (page_html(source=source, through=through), expires)
+        self.render_count[path] = self.render_count.get(path, 0) + 1
 
     def clears(self) -> int:
         return sum(1 for m, u in self.calls if m == "POST")
@@ -161,9 +172,16 @@ class CachingPortal:
         return sum(1 for m, u in self.calls if m == "GET" and u == self.base + path)
 
 
+# How long the portal keeps a page it built from its fixtures
+# (lib/api-mode.ts).
+FALLBACK_RETRY_SECONDS = 300
+
+
 @pytest.fixture
-def cached_portal(monkeypatch: pytest.MonkeyPatch) -> Iterator[CachingPortal]:
+def cached_portal(monkeypatch: pytest.MonkeyPatch,
+                  sleeps: list[float]) -> Iterator[CachingPortal]:
     fake = CachingPortal("https://portal.example", "2026-01-03")
+    fake.clock = lambda: sum(sleeps)
     monkeypatch.setattr(daily_job, "_http", fake)
     monkeypatch.setenv("REVALIDATE_SECRET", "test-token")
     yield fake

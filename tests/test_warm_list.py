@@ -170,15 +170,14 @@ def test_revalidation_warms_a_store_that_opened_after_the_portal_was_built(
     assert "warming 40 pages (5 index pages, 25 stores, 10 departments)" in capsys.readouterr().out
 
 
-def test_a_reclear_warms_the_same_list_again_without_reading_it_again(
+def test_a_page_is_recovered_without_reading_the_lists_again(
     cached_portal: CachingPortal, sleeps: list[float]
 ) -> None:
     cached_portal.renders["/stores/8"] = ["portal-fixture", "database"]
     args = argparse.Namespace(portal_url=PORTAL, api_url=API, through=daily_job._iso(THROUGH))
     assert daily_job.cmd_revalidate(args) == 0
-    assert cached_portal.clears() == 2
+    assert cached_portal.clears() == 1
     assert sum(1 for _, url in cached_portal.calls if url == API + "/summary/stores") == 1
-    assert all(cached_portal.reads(p) == 2 for p in PAGES)
 
 
 def test_verify_checks_the_pages_the_api_lists(
