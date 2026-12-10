@@ -528,8 +528,9 @@ starts scheduled runs on a best-effort basis and can start one hours
 late or drop it ([0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md)).
 Because the job fills every missing date, a later run does the day's
 load if the earlier one did not happen. Otherwise it finds nothing to
-load, and when the API already serves its target date it skips the dbt
-build and the warm-up and only checks the pages. Every run records what started it
+load, and when the API already serves its target date, the run before
+succeeded and every mart is current, it skips the dbt build and the
+warm-up and only checks the pages. Every run records what started it
 (`cloud-scheduler`, `github-schedule` or `manual`) in its job summary
 and in `ops.pipeline_runs.trigger`.
 

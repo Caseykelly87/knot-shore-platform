@@ -52,8 +52,9 @@ pins are part of this repository, so a pin change is listed as a change.
   passes its absolute path to the sim, reads its id through the sim's
   chain loader for `chain-check`, and gives the ETL its rules file.
 - `daily_job.py quiet-check`: a scheduled run with nothing to load,
-  while the API's `/health` says `on_target: true`, skips the dbt build
-  and the warm-up and still checks the pages (workflow patch).
+  while the API's `/health` says `on_target: true`, the run before it
+  succeeded and every mart is current, skips the dbt build and the
+  warm-up and still checks the pages (workflow patch).
 - An `alert` job in the daily workflow opens an issue, or comments on
   the open one, when a run fails (workflow patch).
 - `scripts/setup_scheduler_alert.sh`: a Cloud Monitoring alert, set up

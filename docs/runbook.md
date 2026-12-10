@@ -118,9 +118,13 @@ summary (the Trigger row) and in `ops.pipeline_runs.trigger`:
 | `manual` | Actions, daily-pipeline, Run workflow (the `trigger` input defaults to `manual`) | when you run it |
 
 A scheduled run (`cloud-scheduler` or `github-schedule`) that finds
-nothing to load while the API's `/health` says `on_target: true` skips
-the dbt build and the warm-up: an earlier run built the marts and warmed
-the pages, and nothing has changed since. It still loads (an up-to-date
+nothing to load skips the dbt build and the warm-up when the API's
+`/health` says `on_target: true`, the run before it in `recent_runs`
+succeeded and every mart is `current`: an earlier run built the marts
+and warmed the pages, and nothing has changed since. If the run before
+it failed (say the 10:07 run loaded the day and then failed in dbt or
+the warm-up) or a mart is behind the newest load, the run builds and
+warms in full, which repairs it. It still loads (an up-to-date
 run row and the macro refresh), still checks every page, and its summary
 says why it skipped (`daily_job.py quiet-check`). A manual run always
 does everything. A run with no date to load still runs the sim's
@@ -1044,7 +1048,9 @@ on `main`:
 
 ```bash
 date -d "$(git log -1 --format=%cs origin/main) + 60 days" +%F
-``` To turn it back on: Actions, daily-pipeline, Enable
+```
+
+To turn it back on: Actions, daily-pipeline, Enable
 workflow (or `gh workflow enable daily-pipeline.yml`). Then run the
 workflow once with no dates; it loads every day missed while the
 schedule was off.
