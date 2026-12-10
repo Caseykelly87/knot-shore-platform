@@ -11,7 +11,11 @@ name: daily-pipeline
 # ask the portal to clear its cached pages, render each page the portal
 # lists to warm, and check that the API and every one of those pages show
 # the new data-through date. Last, the job fails if the macro refresh has
-# failed in each of the last 3 runs that tried it. Each step is a command
+# failed in each of the last 3 runs that tried it. A scheduled run that
+# finds nothing to load while the API already serves its target date
+# skips the dbt build and the warm-up (daily_job.py quiet-check) and
+# still checks the pages. When the job fails, the alert job opens an
+# issue, or comments on the open one, so the owner is emailed. Each step is a command
 # of scripts/daily_job.py, which the compose stack's daily service also
 # runs. docs/runbook.md covers setup and what to do when a run fails.
 #
@@ -30,8 +34,8 @@ name: daily-pipeline
 # Three triggers start it, and each run records which one in its job
 # summary and in ops.pipeline_runs.trigger: a Google Cloud Scheduler job
 # that dispatches the workflow at 10:07 UTC with trigger=cloud-scheduler
-# (scripts/setup_cloud_scheduler.sh, decision 0016), the two crons below
-# as its backup (github-schedule), and a dispatch by hand (manual).
+# (scripts/setup_cloud_scheduler.sh, decision 0016), the cron below as
+# its backup (github-schedule), and a dispatch by hand (manual).
 #
 # Inert until configured: the job runs only when the repository variable
 # LIVE_PIPELINE_ENABLED is 'true', so a merge before setup produces a
@@ -39,14 +43,12 @@ name: daily-pipeline
 on:
   schedule:
     # 11:23 UTC is 05:23 in Chicago in winter and 06:23 in summer, after
-    # the business day ends. GitHub may start a scheduled run late, and
-    # the minute is off the hour because the hour is the busiest.
+    # the business day ends and after Cloud Scheduler's retries of the
+    # 10:07 dispatch. GitHub may start a scheduled run late, and the
+    # minute is off the hour because the hour is the busiest. The job
+    # fills every missing date, so this backup is safe: if the dispatched
+    # run loaded the day, it finds nothing to load; if not, it loads it.
     - cron: "23 11 * * *"
-    # Scheduled runs are best effort: GitHub can drop one. The job fills
-    # every missing date, so a second firing is safe. If the first run
-    # loaded the day, this one finds nothing to load and only refreshes
-    # the pages; if the first was dropped, this one loads the day.
-    - cron: "47 15 * * *"
   workflow_dispatch:
     inputs:
       start:
@@ -87,7 +89,7 @@ jobs:
     # Scheduled runs have no inputs, so they always load production.
     environment: ${{ inputs.target || 'production' }}
     # The long steps have their own limits (dbt build 10 minutes waiting
-    # for the run lock plus the build, revalidation 20, the check 10), so
+    # for the run lock plus the build, revalidation 30, the check 10), so
     # with setup, the load and the wake-up the job fits in an hour and a
     # stuck step fails with its own name before the job is cancelled.
     timeout-minutes: 60
@@ -167,27 +169,57 @@ jobs:
         run: git submodule update --init services/sim-engine services/etl
 
       - name: Set up Python 3.12
+        id: python
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
-            docker/requirements-sim-engine.txt
-            services/etl/requirements.txt
-            services/etl/requirements-warehouse.txt
+
+      # The three environments below take 35 to 46 s to install, about 40 %
+      # of a run with nothing to load. They are kept in the Actions cache,
+      # keyed on the exact Python and on every file that decides what is
+      # installed, so a pin change builds them afresh and a normal run
+      # restores them. The sim is installed editable, so its code is read
+      # from the checkout at its pinned commit either way.
+      - name: Restore the sim, ETL and dbt environments
+        id: venvs
+        uses: actions/cache@v4
+        with:
+          path: |
+            .venv-sim
+            .venv-etl
+            .venv-dbt
+          key: daily-venvs-${{ runner.os }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('docker/requirements-sim-engine.txt', 'services/sim-engine/requirements.txt', 'services/sim-engine/pyproject.toml', 'services/etl/requirements.txt', 'services/etl/requirements-warehouse.txt') }}
 
       # Three environments, as the daily image in compose.yml builds them:
-      # the sim with the pins the canonical data was made with, the ETL's
-      # runtime pins, and dbt, whose pins conflict with the ETL's.
+      # the sim with its runtime pins (the sim's requirements.txt where the
+      # pinned sim has one, else the pins the canonical data was made
+      # with), the ETL's runtime pins, and dbt, whose pins conflict with
+      # the ETL's. A restored set is used only if all three start.
       - name: Install the sim, the ETL and dbt
         shell: bash
+        env:
+          RESTORED: ${{ steps.venvs.outputs.cache-hit }}
         run: |
+          if [ "$RESTORED" = true ] \
+              && .venv-sim/bin/python -c "import knot_shore" \
+              && .venv-etl/bin/python -c "import sqlalchemy" \
+              && .venv-dbt/bin/python -c "import dbt"; then
+            echo "Restored the three environments from the cache"
+            exit 0
+          fi
+          rm -rf .venv-sim .venv-etl .venv-dbt
+          pip=(--disable-pip-version-check -q)
           python -m venv .venv-sim
-          .venv-sim/bin/pip install --disable-pip-version-check -q -e services/sim-engine -r docker/requirements-sim-engine.txt
+          if [ -f services/sim-engine/requirements.txt ]; then
+            .venv-sim/bin/pip install "${pip[@]}" -r services/sim-engine/requirements.txt
+            .venv-sim/bin/pip install "${pip[@]}" --no-deps -e services/sim-engine
+          else
+            .venv-sim/bin/pip install "${pip[@]}" -e services/sim-engine -r docker/requirements-sim-engine.txt
+          fi
           python -m venv .venv-etl
-          .venv-etl/bin/pip install --disable-pip-version-check -q -r services/etl/requirements.txt
+          .venv-etl/bin/pip install "${pip[@]}" -r services/etl/requirements.txt
           python -m venv .venv-dbt
-          .venv-dbt/bin/pip install --disable-pip-version-check -q -r services/etl/requirements-warehouse.txt
+          .venv-dbt/bin/pip install "${pip[@]}" -r services/etl/requirements-warehouse.txt
 
       - name: Migrate the database
         shell: bash
@@ -220,14 +252,20 @@ jobs:
           [ -z "$INPUT_END" ] || args+=(--end "$INPUT_END")
           "$ETL_PY" scripts/daily_job.py plan "${args[@]}"
 
+      # One sim process over the range (the sim's backfill). With nothing
+      # to load it runs the sim's init alone: the load reads the chain's
+      # stores from those dimension files and refreshes the store
+      # dimension on every run, dates or not.
       - name: Generate the dates with the sim
-        if: steps.plan.outputs.days != '0'
         shell: bash
         env:
+          DAYS: ${{ steps.plan.outputs.days }}
           START: ${{ steps.plan.outputs.start }}
           END: ${{ steps.plan.outputs.end }}
         run: |
-          "$ETL_PY" scripts/daily_job.py generate --start "$START" --end "$END" --output "$RUNNER_TEMP/sim-output"
+          dates=(--start "$START" --end "$END")
+          [ "$DAYS" != 0 ] || dates=()
+          "$ETL_PY" scripts/daily_job.py generate "${dates[@]}" --output "$RUNNER_TEMP/sim-output"
 
       # Without dates the gap-fill still runs: it records an "up to date"
       # run row, which is how /freshness shows that the job ran. Exit 3
@@ -280,6 +318,26 @@ jobs:
             echo "::warning::The macro refresh failed; the grocery load succeeded. ops.pipeline_runs.macro_status is 'failed'."
           fi
 
+      # A scheduled run (cloud-scheduler or github-schedule) that loaded no
+      # date, while the API's /health says on_target, the run before this
+      # one succeeded and every mart is current, has nothing for dbt to
+      # build and no page to change: an earlier run built and warmed them.
+      # It skips the build and the warm-up; the check of the pages below
+      # still runs. A manual run, a run with dates, a failed run before
+      # it, a mart behind the newest load or an API that does not answer
+      # means the whole run.
+      - name: Decide whether the build and the warm-up can be skipped
+        id: quiet
+        if: steps.load.outputs.busy != 'true' && env.TARGET == 'production'
+        shell: bash
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          DAYS: ${{ steps.plan.outputs.days }}
+          KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}
+          JOB_RUN_ID: ${{ steps.status.outputs.run_id }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py quiet-check --api-url "$API_BASE_URL" --days "$DAYS" --trigger "$KS_RUN_TRIGGER" --run-id "$JOB_RUN_ID"
+
       # KS_READ_ROLE: dbt grants SELECT on the marts to the API's read-only
       # role on every build. The build is incremental on purpose: the daily
       # marts rebuild only the dates a newer load wrote, and a full refresh
@@ -291,7 +349,7 @@ jobs:
       # warn and error counts for the job summary, also when it fails.
       - name: Build the dbt marts
         id: dbt
-        if: steps.load.outputs.busy != 'true'
+        if: steps.load.outputs.busy != 'true' && steps.quiet.outputs.skip_build != 'true'
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
@@ -329,32 +387,31 @@ jobs:
       # or the portal's settings are wrong. Those fail the job at once.
       # After a 200 the step reads the warm list from the API: the five
       # index and insight pages, then every store in /summary/stores and
-      # every department in /summary/departments (39 pages on the
-      # knot-shore frozen window, 41 at the end of 2026, 49 with all 34
-      # stores in 2030). It requests the first page alone, then the rest
-      # four at a time, logging each page's time. The portal caches a page
-      # it built from its fixtures (a slow API) for five minutes under the
-      # data tag, so such a page, or one with another date, makes the step
-      # clear the portal again after a wait and warm every page again, for
-      # at most 210 s of waits; it fails unless every page then says
-      # data-source="database" and the new date. The summary shows the
-      # page count, the re-clears, the retried requests and the pages that
-      # fell back.
-      # Its own limit, from the bounded path at 49 pages, each up to about
-      # 8 s (the portal's 7 s upstream budget plus the render): the two
-      # list reads, up to 60 s each, 120 s; a pass renders the first page
-      # alone and the other 48 in 12 rounds of four, 8 + 96 = 104 s; a
-      # clear and up to three re-clears mean 4 passes, 416 s, plus 210 s
-      # of waits and 4 clears of up to 30 s each, 120 s: 866 s, about 14.4
-      # minutes. One page at a time, the same run would take 1,898 s plus
-      # the list reads, over the 25 minutes this step had. 20 minutes
-      # leaves room for slow renders; a portal that keeps timing out page
-      # after page (each page can wait out the job's whole backoff) fails
-      # here instead of using the job's hour.
+      # every department in /summary/departments (41 pages with the 26
+      # knot-shore stores open at the end of 2026, 49 with all 34). It
+      # requests the first page alone, then the rest four at a time,
+      # logging each page's time. A page the portal built from its
+      # fixtures (a slow API) is kept for 300 s and rendered again on the
+      # first request after that, so the step waits 315 s and reads only
+      # those pages again, four times 10 s apart, for at most two
+      # recovery rounds. A page from the database with another date stays
+      # until a clear, so it makes the step clear the portal again and
+      # warm every page again, for at most 210 s of waits. It fails
+      # unless every page then says data-source="database" and the new
+      # date. The summary shows the page count, the recovery rounds, the
+      # re-clears, the retried requests and the pages that fell back.
+      # Its own limit, for 355 pages (ten times today's stores), each up
+      # to about 8 s (the portal's 7 s upstream budget plus the render):
+      # the two list reads, up to 60 s each, 120 s; one pass, the first
+      # page alone and 354 in 89 rounds of four, 8 + 712 = 720 s; two
+      # recovery rounds of 315 s of waiting and 30 s between reads, 690 s:
+      # 1,530 s, 25.5 minutes. 30 minutes leaves room for slow renders; a
+      # portal that keeps timing out page after page fails here instead
+      # of using the job's hour.
       - name: Revalidate the portal and warm its pages
         id: revalidate
-        if: steps.load.outputs.busy != 'true' && env.TARGET == 'production'
-        timeout-minutes: 20
+        if: steps.load.outputs.busy != 'true' && env.TARGET == 'production' && steps.quiet.outputs.skip_build != 'true'
+        timeout-minutes: 30
         shell: bash
         env:
           PORTAL_URL: ${{ vars.PORTAL_URL }}
@@ -445,6 +502,9 @@ jobs:
           TRIGGER: ${{ steps.trigger.outputs.trigger }}
           RUN_TRIGGER: ${{ steps.status.outputs.run_trigger }}
           RECLEARS: ${{ steps.revalidate.outputs.revalidate_reclears }}
+          RECOVERY_ROUNDS: ${{ steps.revalidate.outputs.revalidate_recovery_rounds }}
+          SKIP_BUILD: ${{ steps.quiet.outputs.skip_build }}
+          SKIP_REASON: ${{ steps.quiet.outputs.skip_reason }}
           RETRIES: ${{ steps.revalidate.outputs.revalidate_retries }}
           FELL_BACK: ${{ steps.revalidate.outputs.revalidate_fallback_pages }}
           REVALIDATE_OUTCOME: ${{ steps.revalidate.outcome }}
@@ -462,8 +522,12 @@ jobs:
             failure|cancelled) REVALIDATION="$REVALIDATE_OUTCOME before it wrote its counts (timed out or stopped; see the step's log)" ;;
           esac
           if [ -n "$RECLEARS" ]; then
-            REVALIDATION="${PAGES:-?} pages from the API's lists, $RECLEARS re-clear(s), $RETRIES retried request(s)"
+            REVALIDATION="${PAGES:-?} pages from the API's lists, ${RECOVERY_ROUNDS:-0} recovery round(s), $RECLEARS re-clear(s), $RETRIES retried request(s)"
             [ -z "$FELL_BACK" ] || REVALIDATION="$REVALIDATION; built from the fixtures or another date: $FELL_BACK"
+          fi
+          if [ "$SKIP_BUILD" = true ]; then
+            DBT_TEXT="skipped: $SKIP_REASON"
+            REVALIDATION="skipped: $SKIP_REASON; the pages were checked"
           fi
           {
             echo "## Daily pipeline: ${OUTCOME}"
@@ -487,3 +551,38 @@ jobs:
               echo "| Recorded as failed | run ${FAILED_RUNS} |"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # A failed or cancelled run (a step failed, or the job hit its time
+  # limit) opens an issue, or comments on the open one, with a link to
+  # the run. GitHub emails the repository's watchers about both, so the
+  # owner hears about a failure without watching the Actions tab. A run
+  # that never starts (a disabled workflow, a refused dispatch) is the
+  # Cloud Monitoring alert's job (scripts/setup_scheduler_alert.sh).
+  alert:
+    needs: load
+    if: always() && (needs.load.result == 'failure' || needs.load.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue for a failed run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.load.result }}
+          EVENT: ${{ github.event_name }}
+          TARGET: ${{ inputs.target || 'production' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Daily pipeline failed"
+          body="The daily pipeline run $RUN_URL ended $RESULT (event $EVENT, environment $TARGET). The job summary names the step; docs/runbook.md, When a run fails, says what to do. Close this issue once it is fixed."
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+            echo "Commented on issue #$number"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
