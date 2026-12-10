@@ -27,7 +27,8 @@ def no_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class FakeSim:
     """subprocess.run in place of the sim: records each command and writes
-    the date folders a ``run --date D`` writes (D and the six days before)."""
+    the date folders a ``backfill --start-date D --days N`` writes (D and
+    the N - 1 days after it)."""
 
     def __init__(self) -> None:
         self.commands: list[list[str]] = []
@@ -37,20 +38,20 @@ class FakeSim:
             return subprocess.CompletedProcess(argv, 0, "2030-12-31\n")
         cli = argv[3:]
         self.commands.append(cli)
-        if cli[0] == "run":
+        if cli[0] == "backfill":
             out = Path(cli[cli.index("--output") + 1])
-            anchor = date.fromisoformat(cli[cli.index("--date") + 1])
-            for back in range(7):
-                day = date.fromordinal(anchor.toordinal() - back)
+            first = date.fromisoformat(cli[cli.index("--start-date") + 1])
+            for n in range(int(cli[cli.index("--days") + 1])):
+                day = date.fromordinal(first.toordinal() + n)
                 folder = out / "daily" / f"{day:%Y}" / f"{day:%m}" / f"{day:%d}"
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / "store_summary.csv").write_text("x\n")
         return subprocess.CompletedProcess(argv, 0, "")
 
 
-def generate(tmp_path: Path, chain: str | None = None) -> argparse.Namespace:
-    argv = ["generate", "--start", "2026-04-12", "--end", "2026-04-14",
-            "--output", str(tmp_path / "sim")]
+def generate(tmp_path: Path, chain: str | None = None, start: str = "2026-04-12",
+             end: str = "2026-04-14") -> argparse.Namespace:
+    argv = ["generate", "--start", start, "--end", end, "--output", str(tmp_path / "sim")]
     if chain:
         argv += ["--chain", chain]
     return daily_job.build_parser().parse_args(argv)
@@ -63,11 +64,30 @@ def test_every_sim_command_names_the_chain_from_ks_chain(
     monkeypatch.setattr(daily_job.subprocess, "run", sim)
     monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
     assert daily_job.cmd_generate(generate(tmp_path)) == 0
-    assert [c[0] for c in sim.commands] == ["init", "run"]
+    assert [c[0] for c in sim.commands] == ["init", "backfill"]
     for command in sim.commands:
         assert command[command.index("--chain") + 1] == "knot-shore"
         # The chain file holds the seed; the job does not pass another.
         assert "--seed" not in command
+
+
+@pytest.mark.parametrize(("start", "end", "days"), [
+    ("2026-04-14", "2026-04-14", "1"),
+    # The knot-shore history the cut-over built: 1,073 dates, which the
+    # job used to generate with 154 sim processes.
+    ("2024-01-01", "2026-12-08", "1073"),
+])
+def test_the_whole_range_is_generated_by_one_sim_process(
+    start: str, end: str, days: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    assert daily_job.cmd_generate(generate(tmp_path, start=start, end=end)) == 0
+    assert [c[0] for c in sim.commands] == ["init", "backfill"]
+    backfill = sim.commands[1]
+    assert backfill[backfill.index("--start-date") + 1] == start
+    assert backfill[backfill.index("--days") + 1] == days
 
 
 def test_the_chain_option_wins_over_the_setting(
