@@ -46,9 +46,24 @@ jobs:
         shell: bash
         run: bash scripts/acceptance.sh
 
+      # The knot-shore run also runs the portal's live schema test
+      # against the stack's API, with the portal's own Node and pnpm.
+      - name: Set up pnpm 9 for the portal's live schema test
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: services/portal/pnpm-lock.yaml
+
       # Store 25 opens inside the rehearsal's dates and is not in the
       # portal's build: absent before the load, listed, warmed and checked
-      # after it.
+      # after it. Every summary request the portal's snapshots name must
+      # match its OpenAPI copy.
       - name: Run the acceptance script for a short knot-shore window
         shell: bash
         run: bash scripts/acceptance.sh --chain knot-shore

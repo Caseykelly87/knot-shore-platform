@@ -28,6 +28,10 @@
 #     each page it lists to warm (the drilldowns included) built from the
 #     database through the rehearsal's last date and then served from
 #     cache, and the status of the other pages;
+#   - the portal's live schema test (knot-shore mode): every summary
+#     request in the portal's snapshot manifest, sent to this stack's
+#     api, answers with exactly the fields of the portal's copy of the
+#     OpenAPI document and passes the portal's runtime checks;
 #   - the marts' access and content: the read role reads every mart and
 #     the landing-only role none, and a dbt build --full-refresh gives
 #     the rows the incremental builds left, table by table.
@@ -53,7 +57,9 @@
 #                          are replaced (KS_DBT_VARS) and its canaries are
 #                          its own.
 #
-# Needs bash, curl and Docker Compose v2; runs under Git Bash on Windows.
+# Needs bash, curl and Docker Compose v2; the knot-shore mode also needs
+# Node 22 and pnpm for the portal's test (it installs the portal's
+# packages with the lockfile). Runs under Git Bash on Windows.
 # Set KEEP_UP=1 to leave the stack running after a pass.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -76,6 +82,10 @@ docker() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' command docker "$@"; }
 
 API=http://127.0.0.1:8000
 PORTAL=http://127.0.0.1:3000
+# The portal's opt-in contract test, run against this stack's api. Its
+# requests are the portal's snapshot manifest (knot-shore stores 1 to 24),
+# so it runs in the knot-shore mode, whose stack lists stores 1 to 25.
+LIVE_SCHEMA_TEST=tests/contract/live-api-schema.test.ts
 
 # The holdout block of detection_quality.json: the seed-43 tree scored
 # with the thresholds fitted on seed 42.
@@ -244,6 +254,13 @@ wait_exited() {
 
 echo "Acceptance for the $CHAIN chain: frozen window $WINDOW_START..$WINDOW_END, rehearsal through $DATA_THROUGH"
 echo "1/7 Checking the copies the services keep of each other's files, and removing any earlier stack and its volumes"
+if [ "$CHAIN" = knot-shore ]; then
+  # Before the long build: the portal's test needs its packages.
+  command -v pnpm >/dev/null || fail "pnpm is not on PATH; the knot-shore mode runs the portal's live schema test (Node 22, pnpm 9)"
+  installed=$(pnpm --dir services/portal install --frozen-lockfile 2>&1) \
+    || { printf '%s\n' "$installed" | tail -n 20; fail "pnpm install --frozen-lockfile failed in services/portal"; }
+  echo "  ok  the portal's packages are installed for its live schema test"
+fi
 copies=$(bash scripts/check_byte_identity.sh 2>&1) || { printf '%s\n' "$copies"; fail "a service's copy of another's file is missing or differs (a canonical file set, or the portal's copy of the API's openapi.json; see above)"; }
 echo "  ok  both canonical file sets are complete and the OpenAPI copy is identical (the bytes of each set are compared with a build of its chain in CI)"
 docker compose down -v --remove-orphans >/dev/null 2>&1
@@ -526,6 +543,17 @@ for path in $PAGES; do
     /about/*) ;;
     *) case $fresh in *'data-served-from="mart"'*) ;; *) fail "portal $path: freshness does not say the summary came from a mart: $fresh" ;; esac ;;
   esac
+  # /exceptions reads its filters and page number from the URL, so Next
+  # renders it on every request; the API answers it uses are cached under
+  # the data tag instead. Check a filtered view from the database rather
+  # than a page-cache hit.
+  if [ "$path" = /exceptions ]; then
+    html=$(curl -fsS --max-time 60 "$PORTAL/exceptions?severity=critical") || fail "portal /exceptions?severity=critical did not answer 200"
+    fresh=$(printf '%s' "$html" | grep -o '<[^>]*[[:space:]]data-source="[^"]*"[^>]*>' | head -n 1)
+    case $fresh in *'data-source="database"'*"data-through=\"$DATA_THROUGH\""*|*"data-through=\"$DATA_THROUGH\""*'data-source="database"'*) ;; *) fail "portal /exceptions?severity=critical: freshness is not from the database through $DATA_THROUGH: $fresh" ;; esac
+    echo "  ok  portal $path built from the database through $DATA_THROUGH, rendered per request with its filters"
+    continue
+  fi
   # next start marks a page served from its cache with x-nextjs-cache:
   # HIT. Right after a revalidation Next can render a page twice, so up to
   # three repeat requests may reach the cached copy.
@@ -548,6 +576,19 @@ page /stores/1abc 404
 page /departments 200
 page /exceptions 200
 page /about/detection-quality 200
+
+if [ "$CHAIN" = knot-shore ]; then
+  # A skipped test would pass silently, so the summary must show passes
+  # and nothing skipped or failed.
+  live=$(cd services/portal && LIVE_API_BASE_URL=$API pnpm exec vitest run "$LIVE_SCHEMA_TEST" 2>&1) \
+    || { printf '%s\n' "$live" | tail -n 40; fail "portal live schema test: an api answer does not match the portal's OpenAPI copy or its runtime checks (see above)"; }
+  tests=$(printf '%s\n' "$live" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^[[:space:]]*Tests[[:space:]]' | tail -n 1)
+  case $tests in
+    *skipped*|*failed*|"") printf '%s\n' "$live" | tail -n 20; fail "portal live schema test: expected every test to run and pass, got '${tests:-no summary}'" ;;
+    *passed*) echo "  ok  portal live schema test against the api: $(printf '%s' "$tests" | sed 's/^[[:space:]]*//')" ;;
+    *) fail "portal live schema test: unexpected summary '$tests'" ;;
+  esac
+fi
 
 # The first dbt build and its comparison with the landing tables were
 # checked in step 4, before the rehearsal. What is left is the end state.

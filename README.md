@@ -161,7 +161,15 @@ since the ETL commits only the reference chain's. The warehouse checks
 each listed year's net sales against the chain's published totals, and
 six weeks hold no whole year, so this mode leaves the knot-shore totals
 out of its dbt builds (`KS_DBT_VARS`). The canaries come from a run of
-the same steps against the pinned services.
+the same steps against the pinned services. This mode also runs the
+portal's live schema test against the stack's API
+(`LIVE_API_BASE_URL=http://127.0.0.1:8000 pnpm exec vitest run
+tests/contract/live-api-schema.test.ts` in `services/portal`): every
+summary request in the portal's snapshot manifest, which names stores 1
+to 24, must answer with exactly the fields of the portal's OpenAPI copy
+and pass the portal's runtime checks, and a skipped test fails the run.
+So it needs Node 22 and pnpm 9 as well; it installs the portal's
+packages from the lockfile before building the stack.
 
 It prints `PASS` or the first failing check, followed by container state
 and recent logs, and then removes the stack. `KEEP_UP=1 bash
@@ -304,7 +312,7 @@ graph LR
     frozen window, through `KS_REHEARSAL_THROUGH` (2026-01-03 by
     default). It checks the database holds `KS_CHAIN`, asks the ETL which
     dates are pending, generates them with the sim in a fresh folder
-    (`init`, then `run --date`, both with `--chain`, without
+    (`init`, then one `backfill` over the dates, both with `--chain`, without
     `KNOT_SHORE_DB_URL`), checks that a store opening on one of those
     dates is absent from the API and the portal, loads them with
     `run-daily`, and builds the marts incrementally with `dbt build` (no
@@ -515,12 +523,14 @@ pages. It runs only while the repository variable
 2026-12-02; its first run loaded 2026-01-01 through 2026-12-01 (335
 dates) in about five minutes. A Google Cloud Scheduler job dispatches it
 at 10:07 UTC (`scripts/setup_cloud_scheduler.sh` sets the job up), and
-the workflow's own crons at 11:23 and 15:47 UTC are the backup, because
-GitHub starts scheduled runs on a best-effort basis and can start one
-hours late or drop it ([0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md)).
+the workflow's own cron at 11:23 UTC is the backup, because GitHub
+starts scheduled runs on a best-effort basis and can start one hours
+late or drop it ([0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md)).
 Because the job fills every missing date, a later run does the day's
-load if the earlier one did not happen, and otherwise finds nothing to
-load and only refreshes the pages. Every run records what started it
+load if the earlier one did not happen. Otherwise it finds nothing to
+load, and when the API already serves its target date, the run before
+succeeded and every mart is current, it skips the dbt build and the
+warm-up and only checks the pages. Every run records what started it
 (`cloud-scheduler`, `github-schedule` or `manual`) in its job summary
 and in `ops.pipeline_runs.trigger`.
 
@@ -529,7 +539,12 @@ and in `ops.pipeline_runs.trigger`.
   before generating anything if the database holds another one; history
   loaded before runs recorded a chain is the reference chain. The ETL
   picks the chain's detection rules from the sim's manifest. A store
-  opens on its date with no change anywhere.
+  opens on its date with no change anywhere. `KS_CHAIN` may also be the
+  path of a chain folder (`chain.yaml`, plus `detection_rules.yaml` for a
+  trade-area profile of its own, which the job hands to the ETL).
+- The sim generates the dates to load in one `backfill` process. On two
+  cores the 1,073 knot-shore dates from 2024-01-01 to 2026-12-08 take
+  112 seconds.
 - One transform path: the database load runs the same ingest,
   validation and detection code that writes the canonical files.
 - Gap-fill: each run loads every date from the day after the last loaded
@@ -553,12 +568,19 @@ and in `ops.pipeline_runs.trigger`.
   new date. No
   answer, 502 and 504 from the portal are retried with backoff, since a
   cold API makes the portal answer 502. A page the portal built from its
-  fixtures stays cached for 300 seconds, so the job clears the cache
-  again and warms every page again (at most three re-clears, 210 seconds
-  of waits); the summary counts the re-clears and retries and names the
-  pages.
-- A failed step fails the job and leaves its run row `failed`. A run
-  that finds another load in progress loads nothing and does not fail.
+  fixtures stays cached for 300 seconds and is rendered again on the
+  first request after that, so the job waits that out and reads only
+  that page again (at most two recovery rounds); the other pages are not
+  touched. A page showing the database with another date needs a clear,
+  so the job clears the cache again and warms every page again (at most
+  three re-clears). The summary counts the rounds, re-clears and retries
+  and names the pages.
+- A failed step fails the job and leaves its run row `failed`, and the
+  workflow opens an issue (or comments on the open one) so the owner is
+  emailed. A dispatch GitHub refuses (a disabled workflow, an expired
+  token) starts no run; a Cloud Monitoring alert the owner sets up with
+  `scripts/setup_scheduler_alert.sh` emails about that. A run that finds
+  another load in progress loads nothing and does not fail.
 - Detection thresholds are revised from 2026-01-01, because the
   simulated economy moved out of the range the 2024 and 2025 bands were
   fitted on ([0012](docs/decisions/0012-dated-threshold-revision.md)).
@@ -612,11 +634,11 @@ contracts moves the pins together.
 
 | Workflow | What it checks | Local equivalent |
 |---|---|---|
-| `e2e-smoke` | Builds and runs the stack and checks the database, the marts, the API, the portal and the marts' access and content as described under [Acceptance test](#acceptance-test), for the reference chain and then for a short knot-shore window | `bash scripts/acceptance.sh` and `bash scripts/acceptance.sh --chain knot-shore` |
+| `e2e-smoke` | Builds and runs the stack and checks the database, the marts, the API, the portal and the marts' access and content as described under [Acceptance test](#acceptance-test), for the reference chain and then for a short knot-shore window, where it also runs the portal's live schema test against the stack's API (needs Node 22 and pnpm) | `bash scripts/acceptance.sh` and `bash scripts/acceptance.sh --chain knot-shore` |
 | `byte-identity` | Both canonical file sets are complete and the portal's copy of the API's `openapi.json` equals the API's; the constants the API copies from the ETL still match; the API's read models match the ETL's migrations, the marts' dbt contracts and `marts.mart_builds`; and, rebuilt from the pinned sim and ETL (about two minutes), the reference chain's files equal the ETL's and the knot-shore chain's equal the API's | `bash scripts/check_byte_identity.sh [--rebuild]`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
 | `readme-guard` | This README's rule names, counts, window and about links, the default window in compose and the Dockerfiles, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
-| `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database) | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
-| `daily-pipeline` | Not a check: the live system's daily load, dispatched at 10:07 UTC by Cloud Scheduler with crons at 11:23 and 15:47 UTC as the backup, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
+| `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database), on Ubuntu and on Windows with Git Bash; it also runs when any workflow file changes, since the tests check the workflows | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
+| `daily-pipeline` | Not a check: the live system's daily load, dispatched at 10:07 UTC by Cloud Scheduler with a cron at 11:23 UTC as the backup, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`.

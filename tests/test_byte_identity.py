@@ -14,12 +14,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import BASH, NO_BASH_REASON, bash_path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check_byte_identity.sh"
 FILES = ("store_daily_metrics.parquet", "department_daily_metrics.parquet",
          "anomaly_flags.parquet", "dim_stores.parquet", "detection_quality.json")
-BASH = shutil.which("bash")
-pytestmark = pytest.mark.skipif(BASH is None, reason="needs bash")
+pytestmark = pytest.mark.skipif(BASH is None, reason=NO_BASH_REASON)
 
 # Stand-in sim: init writes a manifest naming the chain and seed into the
 # output folder; backfill checks the window it was asked for.
@@ -77,6 +77,13 @@ def content(name: str, chain: str, rules: str) -> str:
     return f"{name} {chain} 42 {rules} 43\n"
 
 
+def write(path: Path, text: str) -> None:
+    """LF line endings on every platform. The script hashes the .parquet
+    files as bytes, so a fixture Python wrote with CRLF on Windows would
+    differ from the LF bytes the stand-in ETL writes."""
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
 def repo(tmp_path: Path, api_chain: str = "knot-shore") -> Path:
     """A platform checkout with the script and the submodule files it reads:
     the ETL's reference-8 canonical files and the API's knot-shore fixtures,
@@ -87,27 +94,28 @@ def repo(tmp_path: Path, api_chain: str = "knot-shore") -> Path:
     etl = root / "services" / "etl"
     (etl / "data" / "processed" / "canonical").mkdir(parents=True)
     (etl / "src").mkdir()
-    (etl / "src" / "grocery_load.py").write_text('CANONICAL_CHAIN_ID = "reference-8"\n')
+    write(etl / "src" / "grocery_load.py", 'CANONICAL_CHAIN_ID = "reference-8"\n')
     rules = "config/chains/knot-shore/detection_rules.yaml"
     (etl / "config" / "chains" / "knot-shore").mkdir(parents=True)
-    (etl / rules).write_text("rules: {}\n")
+    write(etl / rules, "rules: {}\n")
     api = root / "services" / "api"
     (api / "app" / "fixtures").mkdir(parents=True)
     (api / "tests" / "contracts").mkdir(parents=True)
-    (api / "tests" / "contracts" / "etl_contract.json").write_text(json.dumps(
+    write(api / "tests" / "contracts" / "etl_contract.json", json.dumps(
         {"fixtures": {"chain_id": api_chain, "detection_rules": {"file": rules}}}))
     for name in FILES:
-        (etl / "data" / "processed" / "canonical" / name).write_text(
-            content(name, "reference-8", "default"))
-        (api / "app" / "fixtures" / name).write_text(content(name, "knot-shore", rules))
-    (api / "openapi.json").write_text("{}\n")
+        write(etl / "data" / "processed" / "canonical" / name,
+              content(name, "reference-8", "default"))
+        write(api / "app" / "fixtures" / name, content(name, "knot-shore", rules))
+    write(api / "openapi.json", "{}\n")
     (root / "services" / "portal" / "openapi").mkdir(parents=True)
-    (root / "services" / "portal" / "openapi" / "economic-data-api.json").write_text("{}\n")
+    write(root / "services" / "portal" / "openapi" / "economic-data-api.json", "{}\n")
     return root
 
 
 def run(root: Path, *args: str, stand_ins: bool = True) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k not in ("SIM_PYTHON", "ETL_PYTHON")}
+    env["PATH"] = bash_path(env)
     if stand_ins:
         bin_dir = root.parent / "bin"
         bin_dir.mkdir(exist_ok=True)
@@ -133,7 +141,7 @@ def test_the_two_chains_files_are_not_compared_with_each_other(tmp_path: Path) -
 
 def test_a_file_outside_the_set_still_fails(tmp_path: Path) -> None:
     root = repo(tmp_path)
-    (root / "services" / "api" / "app" / "fixtures" / "extra.parquet").write_text("x")
+    write(root / "services" / "api" / "app" / "fixtures" / "extra.parquet", "x")
     done = run(root, stand_ins=False)
     assert done.returncode == 1
     assert "UNEXPECTED" in done.stdout and "extra.parquet" in done.stdout
@@ -157,7 +165,7 @@ def test_rebuild_compares_each_chain_with_its_own_copy(tmp_path: Path) -> None:
 
 def test_rebuild_names_the_chain_and_file_that_differ(tmp_path: Path) -> None:
     root = repo(tmp_path)
-    (root / "services" / "api" / "app" / "fixtures" / "anomaly_flags.parquet").write_text("old")
+    write(root / "services" / "api" / "app" / "fixtures" / "anomaly_flags.parquet", "old")
     done = run(root, "--rebuild")
     assert done.returncode == 1
     assert "MISMATCH   knot-shore anomaly_flags.parquet" in done.stdout
@@ -176,8 +184,8 @@ def with_profiles(root: Path, api_copy: str = "profile,display_order\nsuburban-f
     its fixtures; it orders trade areas by it in file mode."""
     profiles = root / "services" / "etl" / "config" / "profiles"
     profiles.mkdir(parents=True)
-    (profiles / "trade_area_profiles.csv").write_text(etl_file)
-    (root / "services" / "api" / "app" / "fixtures" / "trade_area_profiles.csv").write_text(
+    write(profiles / "trade_area_profiles.csv", etl_file)
+    write(root / "services" / "api" / "app" / "fixtures" / "trade_area_profiles.csv",
         api_copy)
     return root
 

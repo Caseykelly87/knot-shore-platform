@@ -14,16 +14,20 @@ Every command reads ``DATABASE_URL``. Two more settings locate the code:
     An interpreter with the simulation engine installed (default:
     ``python3``).
 ``KS_CHAIN``
-    The chain to generate and load (``reference-8``, ``knot-shore``):
-    ``generate`` and ``chain-check`` read it unless ``--chain`` is given.
+    The chain to generate and load: a chain the sim ships, by name
+    (``reference-8``, ``knot-shore``), or a folder holding a chain.yaml,
+    by path. ``generate`` and ``chain-check`` read it unless ``--chain``
+    is given; ``load`` and ``replace`` give the ETL a chain folder's own
+    ``detection_rules.yaml`` when it has one.
 
 Commands::
 
     migrate                                      alembic upgrade head
     chain-check [--chain C]                      stop unless the database holds chain C
     plan [--through D | --start D --end D]       which dates to load (JSON)
-    generate --start D --end D --output DIR [--chain C]
-                                                 run the sim for chain C into a fresh folder
+    generate [--start D --end D] --output DIR [--chain C]
+                                                 run the sim for chain C into a fresh folder;
+                                                 without dates, only its dimension files
     trigger --event NAME [--requested NAME]      name what started this run
     load --output DIR --through D [--with-macro] [--trigger NAME]
                                                  run-daily (gap-fill)
@@ -39,6 +43,9 @@ Commands::
                                                  and check each page in the warm list
     verify --api-url URL --portal-url URL --through D [--run-id N]
                                                  check the API and every page in the warm list
+    quiet-check --api-url URL --days N --trigger NAME [--run-id N]
+                                                 whether a scheduled run with nothing to load
+                                                 may skip the dbt build and the warm-up
     macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
                                                  refresh failures in a row
     mark-failed --run-ids IDS --reason TEXT [--trigger NAME]
@@ -55,7 +62,7 @@ index and insight pages, then a drilldown for every store in
 ``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
 
 ``trigger``, ``chain-check``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
-``macro-check`` and ``mark-failed`` also write their results as
+``quiet-check``, ``macro-check`` and ``mark-failed`` also write their results as
 ``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
 prints the database URL, any part of it or the revalidation secret;
 database errors are reported by exception type only.
@@ -303,13 +310,15 @@ def _date_folder(root: Path, day: date) -> Path:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
-    if args.end < args.start:
+    if (args.start is None) != (args.end is None):
+        raise JobError("give both start and end, or neither")
+    if args.start is not None and args.end < args.start:
         raise JobError(f"end {args.end} is before start {args.start}")
     chain = _chain(args)
     out: Path = args.output
     if out.exists() and any(out.iterdir()):
         raise JobError(f"{out} is not empty: the sim must start from a fresh folder")
-    env = {k: v for k, v in os.environ.items() if k != SIM_DATABASE_ENV}
+    env = _sim_env()
     sim = [SIM_PYTHON, "-m", "knot_shore"]
 
     def run(*cli: str) -> None:
@@ -317,6 +326,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
         done = subprocess.run([*sim, *cli], env=env, check=False)
         if done.returncode != 0:
             raise JobError(f"sim {cli[0]} exited {done.returncode}")
+
+    if args.start is None:
+        # Nothing to load: the sim's init writes the chain's stores, from
+        # which the ETL refreshes the store dimension on every run.
+        run("init", "--chain", chain, "--output", str(out))
+        print(f"generate: {chain} dimension files written to {out}")
+        return 0
 
     # The sim's calendar, and so the range it can generate, ends at
     # knot_shore.config.CALENDAR_END.
@@ -331,16 +347,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 f"end {args.end} is after {last}, the last date the sim's calendar supports"
             )
 
-    # The chain's file holds its seed, so none is passed here.
+    # The chain's file holds its seed, so none is passed here. backfill
+    # writes exactly the range, in one process; the sim's tests show its
+    # files equal those of run for the same dates.
+    days = (args.end - args.start).days + 1
     run("init", "--chain", chain, "--output", str(out))
-    # run --date D writes D, the six days before it and the date a year
-    # earlier, so one anchor every seven days covers the range.
-    anchor = args.end
-    while True:
-        run("run", "--chain", chain, "--date", anchor.isoformat(), "--output", str(out))
-        if anchor - timedelta(days=6) <= args.start:
-            break
-        anchor -= timedelta(days=7)
+    run("backfill", "--chain", chain, "--start-date", args.start.isoformat(),
+        "--days", str(days), "--output", str(out))
     missing = [
         d.isoformat()
         for d in (args.start + timedelta(days=i) for i in range((args.end - args.start).days + 1))
@@ -352,16 +365,80 @@ def cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _chain(args: argparse.Namespace) -> str:
-    """The chain to generate: ``--chain``, else KS_CHAIN."""
+def _chain_setting(args: argparse.Namespace) -> str:
+    """``--chain``, else KS_CHAIN, as given."""
     value = (getattr(args, "chain", None) or os.environ.get(CHAIN_ENV, "")).strip()
     if not value:
         raise JobError(f"{CHAIN_ENV} is not set: name the chain to generate and load "
-                       "(reference-8 or knot-shore)")
-    if not CHAIN_ID.fullmatch(value):
-        raise JobError(f"{CHAIN_ENV}={value!r} is not a chain id: lower-case letters, digits "
-                       "and hyphens, starting with a letter or digit")
+                       "(reference-8 or knot-shore, or the path of a chain folder)")
     return value
+
+
+def chain_folder(value: str) -> Path | None:
+    """The folder a chain setting names, resolved, or None when the
+    setting is a name. A value with a path separator, or starting with a
+    dot, is a path; it must name a folder holding chain.yaml. The folder
+    reaches the sim as one argument, never through a shell, and as an
+    absolute path, so it cannot be read as an option. A control
+    character is refused: the job writes the chain to $GITHUB_OUTPUT as
+    key=value lines, and a line break would start a key of its own."""
+    if not ("/" in value or "\\" in value or value.startswith(".")):
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise JobError(f"{CHAIN_ENV} holds a control character; give the chain folder's "
+                       "path on one line")
+    folder = Path(value).resolve()
+    if not (folder / "chain.yaml").is_file():
+        raise JobError(f"{CHAIN_ENV}={value!r} is not a folder holding chain.yaml")
+    return folder
+
+
+def _check_chain_id(value: str, source: str) -> str:
+    if not CHAIN_ID.fullmatch(value):
+        raise JobError(f"{source}={value!r} is not a chain id: lower-case letters, digits "
+                       "and hyphens, starting with a letter or digit, at most 64")
+    return value
+
+
+def _sim_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k != SIM_DATABASE_ENV}
+
+
+def _chain(args: argparse.Namespace) -> str:
+    """What the sim's --chain gets: the chain's name, or its folder's
+    absolute path."""
+    value = _chain_setting(args)
+    folder = chain_folder(value)
+    return str(folder) if folder else _check_chain_id(value, CHAIN_ENV)
+
+
+def _chain_id(args: argparse.Namespace) -> str:
+    """The id of the chain the setting names. For a folder the sim's own
+    loader reads and validates its chain.yaml."""
+    value = _chain_setting(args)
+    folder = chain_folder(value)
+    if folder is None:
+        return _check_chain_id(value, CHAIN_ENV)
+    probe = subprocess.run(
+        [SIM_PYTHON, "-c", "import sys; from knot_shore.chain import load_chain; "
+         "print(load_chain(sys.argv[1]).chain_id)", str(folder)],
+        env=_sim_env(), check=False, text=True, stdout=subprocess.PIPE,
+    )
+    if probe.returncode != 0:
+        raise JobError(f"the sim could not read the chain in {folder} "
+                       f"(exit {probe.returncode}; its message is above)")
+    return _check_chain_id(probe.stdout.strip(), f"the chain id in {folder / 'chain.yaml'}")
+
+
+def _chain_rules() -> list[str]:
+    """``--rules-path`` for the ETL when KS_CHAIN is a chain folder with
+    its own detection_rules.yaml; otherwise nothing, and the ETL picks
+    the rules from the sim's manifest."""
+    value = os.environ.get(CHAIN_ENV, "").strip()
+    folder = chain_folder(value) if value else None
+    if folder is None or not (folder / "detection_rules.yaml").is_file():
+        return []
+    return ["--rules-path", str(folder / "detection_rules.yaml")]
 
 
 def chain_problem(wanted: str, recorded: str | None, *, has_rows: bool) -> str | None:
@@ -416,7 +493,7 @@ def _recorded_chain() -> tuple[str | None, int | None]:
 def cmd_chain_check(args: argparse.Namespace) -> int:
     """Stop before anything is generated unless the database holds the
     chain the job is set to load, or is empty."""
-    wanted = _chain(args)
+    wanted = _chain_id(args)
     recorded, run_id = _recorded_chain()
     has_rows = bool(_query(
         "SELECT EXISTS (SELECT 1 FROM grocery.store_daily_metrics) AS has_rows"
@@ -514,7 +591,8 @@ def _load_with_trigger(command: str, args: argparse.Namespace, *cli: str) -> int
         if _etl_accepts(command, "--trigger"):
             extra = ["--trigger", trigger]
         print(f"{command}: trigger {trigger}", flush=True)
-    result = _etl("src.grocery_cli", command, *cli, *_macro(args), *extra, env=env)
+    result = _etl("src.grocery_cli", command, *cli, *_chain_rules(), *_macro(args), *extra,
+                  env=env)
     return _load_command(command, result)
 
 
@@ -801,16 +879,30 @@ def revalidate_decision(status: int, reason: str) -> tuple[bool, str]:
 
 
 # A page rendered while the API is slow is built from the portal's
-# fixtures, and the portal keeps that render for its FALLBACK_RETRY_SECONDS
-# (300 s, lib/api-mode.ts) under the same data tag as every other page
-# (lib/upstream.ts). Reading the page again only returns the cached
-# render; clearing the tag again drops it, and the next request renders
-# it anew. So when a warmed page is not from the database through the
-# expected date, the job waits for the API, clears the portal again (a
-# re-clear) and warms every page again, because a clear drops all of
-# them. The waits before each re-clear double from
-# RECLEAR_FIRST_WAIT_SECONDS and together never exceed this budget, so a
-# real outage still fails the step within a few minutes.
+# fixtures, and the portal keeps that render for FALLBACK_RETRY_SECONDS
+# (lib/api-mode.ts) instead of until the next clear. Reading it again
+# within that time returns the cached render. The first request after it
+# returns the old render once more and renders the page again in the
+# background (Next's stale-while-revalidate), and a request after that
+# gets the new render. So such a page is recovered on its own: the job
+# waits the lifetime out, plus a margin, then reads only the pages that
+# fell back, RECOVERY_READS times RECOVERY_READ_WAIT_SECONDS apart, and
+# does that for at most RECOVERY_ROUNDS rounds (a render can fall back
+# again). A clear would drop every page, and at a few hundred pages
+# rendering them all again costs more than the step's time and the API's
+# connection pool allow.
+FALLBACK_RETRY_SECONDS = 300
+RECOVERY_MARGIN_SECONDS = 15
+RECOVERY_ROUNDS = 2
+RECOVERY_READS = 4
+RECOVERY_READ_WAIT_SECONDS = 10
+
+# A page that says it was built from the database through another date
+# is kept until the next clear, so waiting cannot recover it: the job
+# clears the portal again (a re-clear) and warms every page again. The
+# waits before each re-clear double from RECLEAR_FIRST_WAIT_SECONDS and
+# together never exceed this budget, so a real outage still fails the
+# step within a few minutes.
 RECLEAR_WAIT_BUDGET_SECONDS = 210
 RECLEAR_FIRST_WAIT_SECONDS = 30
 
@@ -828,12 +920,14 @@ def reclear_waits(budget: float = RECLEAR_WAIT_BUDGET_SECONDS) -> list[float]:
 
 class RevalidationLog:
     """What the revalidate step had to do, for the job summary: how often
-    it cleared the portal again, how many requests it repeated after a
-    wait, and which pages came back built from something other than the
-    database through the expected date."""
+    it cleared the portal again, how many recovery rounds it ran, how
+    many requests it repeated after a wait, and which pages came back
+    built from something other than the database through the expected
+    date."""
 
     def __init__(self) -> None:
         self.reclears = 0
+        self.recovery_rounds = 0
         self.retries = 0
         self.fallback_pages: list[str] = []
         self.pages: int | None = None
@@ -847,6 +941,7 @@ class RevalidationLog:
     def write(self) -> None:
         _github_output({
             "revalidate_reclears": self.reclears,
+            "revalidate_recovery_rounds": self.recovery_rounds,
             "revalidate_retries": self.retries,
             "revalidate_fallback_pages": " ".join(self.fallback_pages),
             "revalidate_pages": "" if self.pages is None else self.pages,
@@ -892,11 +987,12 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
     backoff (no answer, 502, 504, 409 run_in_progress) and which fail at
     once (401 and 503: the token or the portal's setting is wrong; 409
     upstream_serving_fixtures: the API is not on its database). A page
-    that renders from the portal's fixtures or with another date is
-    cached that way, so it leads to a re-clear and a second pass over
-    every page (RECLEAR_WAIT_BUDGET_SECONDS). The list is read once, after
-    the first clear: the portal has just woken the API, and the data does
-    not change during the run."""
+    rendered from the portal's fixtures is recovered on its own
+    (recover_pages); a page from the database with another date leads to
+    a re-clear and a second pass over every page
+    (RECLEAR_WAIT_BUDGET_SECONDS). The list is read once, after the first
+    clear: the portal has just woken the API, and the data does not
+    change during the run."""
     secret = os.environ.get("REVALIDATE_SECRET")
     if not secret:
         raise JobError("REVALIDATE_SECRET is not set")
@@ -912,31 +1008,152 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
               f"alone, then {PAGE_CONCURRENCY} at a time", flush=True)
         waits = reclear_waits()
         while True:
-            wrong = warm_pages(args.portal_url, through, log, pages)
-            if not wrong:
-                break
-            for page in wrong:
-                path = page.split(" ", 1)[0]
+            wrong = _warm(args.portal_url, through, log, pages)
+            for path, _ in wrong:
                 if path not in log.fallback_pages:
                     log.fallback_pages.append(path)
-            if log.reclears == len(waits):
-                raise JobError(
-                    f"portal pages not built from the database through {through} after "
-                    f"{log.reclears} re-clear(s): " + "; ".join(wrong))
-            wait = waits[log.reclears]
-            log.reclears += 1
-            print(f"revalidate: {len(wrong)} page(s) cached a render that is not from the "
-                  f"database through {through}: {'; '.join(wrong)}. Re-clear {log.reclears} "
-                  f"of at most {len(waits)} in {wait:g} s, then every page is warmed again",
-                  flush=True)
-            time.sleep(wait)
-            through = _clear_portal(args.portal_url, secret, args.through, log)
-        if log.reclears:
+            other_date = [_shown(p, a) for p, a in wrong if a.get("data-source") == "database"]
+            fell_back = [p for p, a in wrong if a.get("data-source") != "database"]
+            if other_date:
+                if log.reclears == len(waits):
+                    raise JobError(
+                        f"portal pages not built from the database through {through} after "
+                        f"{log.reclears} re-clear(s): " + "; ".join(other_date))
+                wait = waits[log.reclears]
+                log.reclears += 1
+                print(f"revalidate: {len(other_date)} page(s) show the database through "
+                      f"another date and stay cached until a clear: {'; '.join(other_date)}. "
+                      f"Re-clear {log.reclears} of at most {len(waits)} in {wait:g} s, then "
+                      "every page is warmed again", flush=True)
+                time.sleep(wait)
+                through = _clear_portal(args.portal_url, secret, args.through, log)
+                continue
+            if fell_back:
+                still = recover_pages(args.portal_url, through, log, fell_back)
+                if still:
+                    raise JobError(
+                        f"portal pages not built from the database through {through} after "
+                        f"{log.recovery_rounds} recovery round(s): " + "; ".join(still))
+            break
+        if log.reclears or log.recovery_rounds:
             print(f"revalidate: every page is from the database through {through} after "
-                  f"{log.reclears} re-clear(s)")
+                  f"{log.reclears} re-clear(s) and {log.recovery_rounds} recovery round(s)")
         return 0
     finally:
         log.write()
+
+
+def recover_pages(portal_url: str, through: str, log: RevalidationLog,
+                  pages: Sequence[str]) -> list[str]:
+    """Bring back pages the portal rendered from its fixtures, without a
+    clear: wait out the fallback's lifetime, then read each page until it
+    shows the database through ``through`` (the first read starts the new
+    render). Up to RECOVERY_ROUNDS rounds; returns the pages still wrong,
+    each as "path (what it showed)"."""
+    remaining = list(pages)
+    problems: list[str] = []
+    for _ in range(RECOVERY_ROUNDS):
+        wait = FALLBACK_RETRY_SECONDS + RECOVERY_MARGIN_SECONDS
+        log.recovery_rounds += 1
+        print(f"revalidate: {len(remaining)} page(s) built from the portal's fixtures: "
+              f"{' '.join(remaining)}. Recovery round {log.recovery_rounds} of at most "
+              f"{RECOVERY_ROUNDS}: the portal renders them again after {FALLBACK_RETRY_SECONDS}"
+              f" s, so reading them again in {wait:g} s", flush=True)
+        time.sleep(wait)
+
+        def visit(path: str) -> str | None:
+            found = "no answer"
+            for read in range(RECOVERY_READS):
+                if read:
+                    time.sleep(RECOVERY_READ_WAIT_SECONDS)
+                status, attrs = _page_freshness(portal_url, path)
+                if (status == 200 and attrs.get("data-source") == "database"
+                        and attrs.get("data-through") == through):
+                    print(f"page {path}: database through {through} (recovered)", flush=True)
+                    return None
+                found = _describe(status, attrs)
+            return f"{path} ({found})"
+
+        results = _each_page(remaining, visit)
+        problems = [problem for problem in results if problem]
+        remaining = [path for path, problem in zip(remaining, results) if problem]
+        if not remaining:
+            return []
+    return problems
+
+
+# A run that loads nothing changes neither the marts nor any page when
+# the earlier runs left both up to date. A scheduled run (the Cloud
+# Scheduler dispatch or the GitHub backup cron) then skips the dbt build
+# and the warm-up; the check of the pages still runs. It reads all of it
+# from the API's /health (grocery_pipeline): on_target, so the data
+# reaches its freshness target; the run before this one in recent_runs
+# succeeded, so no dbt build or warm-up was left failed; and every mart
+# is current, that is, built from the newest load (marts.mart_builds,
+# as the API checks it). Anything else, a manual run included, means the
+# whole run: a backup after a run that loaded the day and then failed in
+# dbt or the warm-up must repair it.
+QUIET_TRIGGERS = ("github-schedule", "cloud-scheduler")
+
+
+def quiet_run(days: int | None, trigger: str, health: dict,
+              run_id: int | None) -> tuple[bool, str]:
+    """Whether a run may skip the dbt build and the warm-up, and why.
+    ``run_id`` is this run's own row, which /health lists first."""
+    if days is None:
+        return False, "the plan gave no date count"
+    if days:
+        return False, f"{days} date(s) loaded"
+    if trigger not in QUIET_TRIGGERS:
+        return False, f"started by {trigger or 'an unnamed trigger'}"
+    pipeline = health.get("grocery_pipeline") or {}
+    if pipeline.get("on_target") is not True:
+        return False, (f"the API is not on its freshness target (on_target "
+                       f"{pipeline.get('on_target')!r})")
+    if run_id is None:
+        return False, "this run's id is unknown, so the run before it cannot be found"
+    earlier = [r for r in pipeline.get("recent_runs") or []
+               if isinstance(r, dict) and r.get("run_id") != run_id]
+    if not earlier:
+        return False, "the API lists no run before this one"
+    previous = earlier[0]
+    if previous.get("status") != "succeeded":
+        return False, (f"the run before this one, run {previous.get('run_id')}, is "
+                       f"{previous.get('status')!r}")
+    marts = pipeline.get("marts")
+    if not isinstance(marts, dict) or not marts:
+        return False, "the API reports no marts"
+    behind = sorted(name for name, mart in marts.items()
+                    if not (isinstance(mart, dict) and mart.get("current") is True))
+    if behind:
+        return False, f"marts not built from the newest load: {', '.join(behind)}"
+    return True, (f"nothing to load, run {previous.get('run_id')} succeeded, every mart "
+                  f"is current and the API serves the database through "
+                  f"{pipeline.get('data_through')}, its target")
+
+
+def _optional_int(value: str) -> int | None:
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number, got {value!r}") from None
+
+
+def cmd_quiet_check(args: argparse.Namespace) -> int:
+    health: dict = {}
+    if args.days == 0 and args.trigger in QUIET_TRIGGERS:
+        try:
+            health = _get_json(args.api_url.rstrip("/") + "/health", "the API's /health")
+        except JobError as exc:
+            print(f"quiet-check: {exc}; running the build and the warm-up", flush=True)
+    skip, reason = quiet_run(args.days, args.trigger, health, args.run_id)
+    print(f"quiet-check: {'skipping' if skip else 'running'} the dbt build and the "
+          f"warm-up: {reason}")
+    _github_output({"skip_build": "true" if skip else "false", "skip_reason": reason})
+    return 0
 
 
 # The element that states what a page was built from: the data-freshness
@@ -1019,13 +1236,13 @@ def _describe(status: int, attrs: dict[str, str]) -> str:
     return "no element with data-source"
 
 
-def warm_pages(portal_url: str, through: str, log: RevalidationLog,
-               pages: Sequence[str]) -> list[str]:
+def _warm(portal_url: str, through: str, log: RevalidationLog,
+          pages: Sequence[str]) -> list[tuple[str, dict[str, str]]]:
     """Render every page in ``pages`` once, right after a clear, and
     return the pages that answered 200 but were not built from the
-    database through ``through`` (each as "path (what it showed)"): the
-    portal now caches that render, so trying the page again cannot help;
-    the caller clears again. No answer, 502 or 504 is waited out with the
+    database through ``through``, with what their freshness element
+    said: the portal now caches that render, so reading the page again
+    at once cannot help. No answer, 502 or 504 is waited out with the
     job's backoff, and any other status gets PAGE_ATTEMPTS tries; a page
     that still answers an error, or has no element saying what it was
     built from, fails the step. Each page's time, retries included, is
@@ -1059,18 +1276,29 @@ def warm_pages(portal_url: str, through: str, log: RevalidationLog,
             print(f"page {path}: {found} ({elapsed} ms)", flush=True)
         return path, status, attrs
 
-    wrong: list[str] = []
+    wrong: list[tuple[str, dict[str, str]]] = []
     broken: list[str] = []
     for path, status, attrs in _each_page(pages, visit):
-        found = _describe(status, attrs)
         if status != 200 or not attrs:
-            broken.append(f"{path} ({found})")
+            broken.append(f"{path} ({_describe(status, attrs)})")
         elif not (attrs.get("data-source") == "database" and attrs.get("data-through") == through):
-            wrong.append(f"{path} ({found})")
+            wrong.append((path, attrs))
     if broken:
         raise JobError(f"portal pages not built from the database through {through}: "
-                       + "; ".join(broken + wrong))
+                       + "; ".join(broken + [_shown(p, a) for p, a in wrong]))
     return wrong
+
+
+def _shown(path: str, attrs: dict[str, str]) -> str:
+    return f"{path} ({_describe(200, attrs)})"
+
+
+def warm_pages(portal_url: str, through: str, log: RevalidationLog,
+               pages: Sequence[str]) -> list[str]:
+    """Render every page in ``pages`` once (``_warm``) and return those
+    that answered 200 but were not built from the database through
+    ``through``, each as "path (what it showed)"."""
+    return [_shown(p, a) for p, a in _warm(portal_url, through, log, pages)]
 
 
 def check_pages(portal_url: str, through: str, pages: Sequence[str]) -> None:
@@ -1234,9 +1462,10 @@ def build_parser() -> argparse.ArgumentParser:
     gen = sub.add_parser("generate")
     load = sub.add_parser("load")
     rep = sub.add_parser("replace")
-    for p in (gen, rep):
-        p.add_argument("--start", type=_iso, required=True)
-        p.add_argument("--end", type=_iso, required=True)
+    rep.add_argument("--start", type=_iso, required=True)
+    rep.add_argument("--end", type=_iso, required=True)
+    gen.add_argument("--start", type=_iso)
+    gen.add_argument("--end", type=_iso)
     for p in (gen, load, rep):
         p.add_argument("--output", type=Path, required=True)
     for p in (gen, chain):
@@ -1269,6 +1498,12 @@ def build_parser() -> argparse.ArgumentParser:
     mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)
     mark.add_argument("--trigger", type=_trigger_name)
+    quiet = sub.add_parser("quiet-check")
+    quiet.add_argument("--api-url", required=True)
+    quiet.add_argument("--days", type=_optional_int, required=True)
+    quiet.add_argument("--trigger", default="")
+    quiet.add_argument("--run-id", type=_optional_int, default=None,
+                       help="this run's own run id (the status step's run_id)")
     trig = sub.add_parser("trigger")
     trig.add_argument("--event", required=True)
     trig.add_argument("--requested", default="")
@@ -1281,6 +1516,7 @@ COMMANDS = {
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
     "trigger": cmd_trigger, "build-marts": cmd_build_marts, "chain-check": cmd_chain_check,
+    "quiet-check": cmd_quiet_check,
 }
 
 

@@ -27,30 +27,35 @@ def no_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class FakeSim:
     """subprocess.run in place of the sim: records each command and writes
-    the date folders a ``run --date D`` writes (D and the six days before)."""
+    the date folders a ``backfill --start-date D --days N`` writes (D and
+    the N - 1 days after it)."""
 
-    def __init__(self) -> None:
+    def __init__(self, chain_id: str = "rural-edge") -> None:
         self.commands: list[list[str]] = []
+        # The id the sim's loader reads from a chain folder's chain.yaml.
+        self.chain_id = chain_id
 
     def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "-c" and "load_chain" in argv[2]:  # a chain folder's id
+            return subprocess.CompletedProcess(argv, 0, self.chain_id + "\n")
         if argv[1] == "-c":  # the calendar probe
             return subprocess.CompletedProcess(argv, 0, "2030-12-31\n")
         cli = argv[3:]
         self.commands.append(cli)
-        if cli[0] == "run":
+        if cli[0] == "backfill":
             out = Path(cli[cli.index("--output") + 1])
-            anchor = date.fromisoformat(cli[cli.index("--date") + 1])
-            for back in range(7):
-                day = date.fromordinal(anchor.toordinal() - back)
+            first = date.fromisoformat(cli[cli.index("--start-date") + 1])
+            for n in range(int(cli[cli.index("--days") + 1])):
+                day = date.fromordinal(first.toordinal() + n)
                 folder = out / "daily" / f"{day:%Y}" / f"{day:%m}" / f"{day:%d}"
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / "store_summary.csv").write_text("x\n")
         return subprocess.CompletedProcess(argv, 0, "")
 
 
-def generate(tmp_path: Path, chain: str | None = None) -> argparse.Namespace:
-    argv = ["generate", "--start", "2026-04-12", "--end", "2026-04-14",
-            "--output", str(tmp_path / "sim")]
+def generate(tmp_path: Path, chain: str | None = None, start: str = "2026-04-12",
+             end: str = "2026-04-14") -> argparse.Namespace:
+    argv = ["generate", "--start", start, "--end", end, "--output", str(tmp_path / "sim")]
     if chain:
         argv += ["--chain", chain]
     return daily_job.build_parser().parse_args(argv)
@@ -63,11 +68,57 @@ def test_every_sim_command_names_the_chain_from_ks_chain(
     monkeypatch.setattr(daily_job.subprocess, "run", sim)
     monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
     assert daily_job.cmd_generate(generate(tmp_path)) == 0
-    assert [c[0] for c in sim.commands] == ["init", "run"]
+    assert [c[0] for c in sim.commands] == ["init", "backfill"]
     for command in sim.commands:
         assert command[command.index("--chain") + 1] == "knot-shore"
         # The chain file holds the seed; the job does not pass another.
         assert "--seed" not in command
+
+
+@pytest.mark.parametrize(("start", "end", "days"), [
+    ("2026-04-14", "2026-04-14", "1"),
+    # The knot-shore history the cut-over built: 1,073 dates, which the
+    # job used to generate with 154 sim processes.
+    ("2024-01-01", "2026-12-08", "1073"),
+])
+def test_the_whole_range_is_generated_by_one_sim_process(
+    start: str, end: str, days: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    assert daily_job.cmd_generate(generate(tmp_path, start=start, end=end)) == 0
+    assert [c[0] for c in sim.commands] == ["init", "backfill"]
+    backfill = sim.commands[1]
+    assert backfill[backfill.index("--start-date") + 1] == start
+    assert backfill[backfill.index("--days") + 1] == days
+
+
+def test_without_dates_only_the_store_dimension_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run with nothing to load: the sim's init alone writes the chain's
+    # stores, from which the ETL refreshes grocery.dim_stores.
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    args = daily_job.build_parser().parse_args(["generate", "--output", str(tmp_path / "sim")])
+    assert daily_job.cmd_generate(args) == 0
+    assert [c[0] for c in sim.commands] == ["init"]
+    assert sim.commands[0][sim.commands[0].index("--chain") + 1] == "knot-shore"
+
+
+def test_a_start_without_an_end_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "knot-shore")
+    args = daily_job.build_parser().parse_args(
+        ["generate", "--start", "2026-04-12", "--output", str(tmp_path / "sim")])
+    with pytest.raises(daily_job.JobError, match="both start and end, or neither"):
+        daily_job.cmd_generate(args)
+    assert sim.commands == []
 
 
 def test_the_chain_option_wins_over_the_setting(
@@ -90,7 +141,7 @@ def test_without_a_chain_nothing_is_generated(
     assert sim.commands == []
 
 
-@pytest.mark.parametrize("bad", ["Knot-Shore", "../chains/x", "-x", "a b"])
+@pytest.mark.parametrize("bad", ["Knot-Shore", "-x", "a b", "knot-shore\nx=1"])
 def test_a_chain_that_is_not_a_chain_id_is_refused(
     bad: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -98,6 +149,86 @@ def test_a_chain_that_is_not_a_chain_id_is_refused(
     monkeypatch.setenv(daily_job.CHAIN_ENV, bad)
     with pytest.raises(daily_job.JobError, match="not a chain id"):
         daily_job.cmd_generate(generate(tmp_path))
+
+
+# A chain the repositories do not ship: a folder holding chain.yaml (and,
+# for a chain with a trade-area profile of its own, detection_rules.yaml),
+# given to KS_CHAIN by its path.
+
+
+def chain_folder(tmp_path: Path, rules: bool = True) -> Path:
+    folder = tmp_path / "chains" / "rural-edge"
+    folder.mkdir(parents=True)
+    (folder / "chain.yaml").write_text("chain_id: rural-edge\n", encoding="utf-8")
+    if rules:
+        (folder / "detection_rules.yaml").write_text("rules: {}\n", encoding="utf-8")
+    return folder
+
+
+def test_a_chain_folder_is_given_to_the_sim_by_its_full_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = chain_folder(tmp_path)
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, "chains/rural-edge")
+    assert daily_job.cmd_generate(generate(tmp_path)) == 0
+    assert [c[0] for c in sim.commands] == ["init", "backfill"]
+    for command in sim.commands:
+        assert command[command.index("--chain") + 1] == str(folder.resolve())
+
+
+@pytest.mark.parametrize("bad", ["../chains/x", "./missing", "chains/rural-edge/chain.yaml"])
+def test_a_path_that_is_not_a_chain_folder_is_refused(
+    bad: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain_folder(tmp_path)
+    sim = FakeSim()
+    monkeypatch.setattr(daily_job.subprocess, "run", sim)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, bad)
+    with pytest.raises(daily_job.JobError, match="not a folder holding chain.yaml"):
+        daily_job.cmd_generate(generate(tmp_path))
+    assert sim.commands == []
+
+
+def test_a_chain_path_with_a_control_character_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The chain is written to $GITHUB_OUTPUT as key=value lines, and a
+    # line break would add a key of its own.
+    monkeypatch.setattr(daily_job.subprocess, "run", FakeSim())
+    monkeypatch.setenv(daily_job.CHAIN_ENV, str(chain_folder(tmp_path)) + "\nchain_id=x")
+    with pytest.raises(daily_job.JobError, match="control character"):
+        daily_job.cmd_generate(generate(tmp_path))
+
+
+def test_a_chain_folder_whose_id_breaks_the_rule_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(daily_job.subprocess, "run", FakeSim(chain_id="Rural Edge"))
+    monkeypatch.setenv(daily_job.CHAIN_ENV, str(chain_folder(tmp_path)))
+    recorded(monkeypatch, None, rows=False)
+    with pytest.raises(daily_job.JobError, match="not a chain id"):
+        daily_job.cmd_chain_check(daily_job.build_parser().parse_args(["chain-check"]))
+
+
+def test_chain_check_compares_the_id_in_a_chain_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(daily_job.subprocess, "run", FakeSim())
+    monkeypatch.setenv(daily_job.CHAIN_ENV, str(chain_folder(tmp_path)))
+    recorded(monkeypatch, "rural-edge", rows=True)
+    args = daily_job.build_parser().parse_args(["chain-check"])
+    assert daily_job.cmd_chain_check(args) == 0
+    assert "chain_id=rural-edge" in out.read_text().splitlines()
+    recorded(monkeypatch, "knot-shore", rows=True)
+    with pytest.raises(daily_job.JobError, match="holds the knot-shore chain"):
+        daily_job.cmd_chain_check(args)
 
 
 class FakeEtl:
@@ -123,6 +254,34 @@ def test_the_etl_picks_the_chains_rules_from_the_manifest(
     args = daily_job.build_parser().parse_args(argv)
     assert daily_job.COMMANDS[args.command](args) == 0
     assert etl.runs and all("--rules-path" not in run for run in etl.runs)
+
+
+@pytest.mark.parametrize("command", ["load", "replace"])
+def test_a_chain_folder_hands_the_etl_its_own_rules_file(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = chain_folder(tmp_path)
+    etl = FakeEtl()
+    monkeypatch.setattr(daily_job, "_etl", etl)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, str(folder))
+    dates = (["--through", "2026-04-14"] if command == "load"
+             else ["--start", "2026-04-12", "--end", "2026-04-14"])
+    args = daily_job.build_parser().parse_args([command, "--output", "/tmp/sim", *dates])
+    assert daily_job.COMMANDS[command](args) == 0
+    load = etl.runs[-1]
+    assert load[load.index("--rules-path") + 1] == str(folder.resolve() / "detection_rules.yaml")
+
+
+def test_a_chain_folder_without_a_rules_file_leaves_the_choice_to_the_etl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    etl = FakeEtl()
+    monkeypatch.setattr(daily_job, "_etl", etl)
+    monkeypatch.setenv(daily_job.CHAIN_ENV, str(chain_folder(tmp_path, rules=False)))
+    args = daily_job.build_parser().parse_args(
+        ["load", "--output", "/tmp/sim", "--through", "2026-04-14"])
+    assert daily_job.cmd_load(args) == 0
+    assert all("--rules-path" not in run for run in etl.runs)
 
 
 # chain_problem(wanted, recorded, has_rows): the rule behind chain-check.

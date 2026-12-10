@@ -30,7 +30,8 @@ def test_every_run_names_its_trigger_and_hands_it_to_the_load() -> None:
     assert "      trigger:\n" in text and "        default: manual\n" in text
     assert 'daily_job.py trigger --event "$EVENT" --requested "$REQUESTED"' in text
     assert "EVENT: ${{ github.event_name }}" in text
-    assert text.count("KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}") == 2
+    # The load, the quiet check and the failure record.
+    assert text.count("KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}") == 3
     loads = [line for line in text.splitlines()
              if "daily_job.py load " in line or "daily_job.py replace " in line]
     assert len(loads) == 2
@@ -68,9 +69,9 @@ def test_the_page_steps_have_their_own_time_limits_within_the_jobs() -> None:
     job = int(text.split("    timeout-minutes: ", 1)[1].split()[0])
     revalidate = step_block(text, "Revalidate the portal and warm its pages")
     verify = step_block(text, "Check that the API and the portal show the new data")
-    assert "        timeout-minutes: 20\n" in revalidate
+    assert "        timeout-minutes: 30\n" in revalidate
     assert "        timeout-minutes: 10\n" in verify
-    assert 20 + 10 < job
+    assert 30 + 10 < job
     assert "REVALIDATE_OUTCOME: ${{ steps.revalidate.outcome }}" in text
 
 
@@ -111,3 +112,74 @@ def test_ci_runs_both_acceptance_modes_and_rebuilds_the_canonical_files() -> Non
     assert "run: bash scripts/acceptance.sh --chain knot-shore" in e2e
     identity = (WORKFLOWS / "byte-identity.yml").read_text(encoding="utf-8")
     assert "run: bash scripts/check_byte_identity.sh --rebuild" in identity
+
+
+def test_the_scripts_workflow_runs_when_any_workflow_changes() -> None:
+    """This file's tests guard the other workflows, so a change to any of
+    them must run it."""
+    text = (WORKFLOWS / "scripts.yml").read_text(encoding="utf-8")
+    assert text.count('      - ".github/workflows/*.yml"\n') == 2
+    assert '".github/workflows/scripts.yml"' not in text
+
+
+def test_the_scripts_tests_also_run_on_windows_with_git_bash() -> None:
+    text = (WORKFLOWS / "scripts.yml").read_text(encoding="utf-8")
+    windows = text[text.index("  windows-tests:"):]
+    assert "runs-on: windows-latest" in windows
+    assert "python -m pytest -q -rs" in windows
+    assert 'grep -q "no usable bash"' in windows
+
+
+def test_one_backup_cron_and_one_sim_process() -> None:
+    text = daily()
+    assert [line.strip() for line in text.splitlines()
+            if line.strip().startswith("- cron:")] == ['- cron: "23 11 * * *"']
+    generate = step_block(text, "Generate the dates with the sim")
+    # Every run generates: with nothing to load, the sim's dimension
+    # files only, from which the load refreshes the store dimension.
+    assert "        if:" not in generate
+    assert '[ "$DAYS" != 0 ] || dates=()' in generate
+
+
+def test_a_quiet_scheduled_run_skips_only_the_build_and_the_warm_up() -> None:
+    text = daily()
+    quiet = step_block(text, "Decide whether the build and the warm-up can be skipped")
+    assert "daily_job.py quiet-check" in quiet and "&& env.TARGET == 'production'" in quiet
+    # This run's own row, so the check can look at the run before it.
+    assert '--run-id "$JOB_RUN_ID"' in quiet
+    assert "JOB_RUN_ID: ${{ steps.status.outputs.run_id }}" in quiet
+    skip = "steps.quiet.outputs.skip_build != 'true'"
+    assert skip in step_block(text, "Build the dbt marts")
+    assert skip in step_block(text, "Revalidate the portal and warm its pages")
+    assert skip not in step_block(text, "Check that the API and the portal show the new data")
+    assert text.index("- name: Read the run's outcome") < text.index(
+        "- name: Decide whether the build and the warm-up can be skipped") < text.index(
+        "- name: Build the dbt marts")
+
+
+def test_the_environments_come_from_a_cache_keyed_on_what_they_install() -> None:
+    text = daily()
+    cache = step_block(text, "Restore the sim, ETL and dbt environments")
+    for name in ("docker/requirements-sim-engine.txt", "services/sim-engine/requirements.txt",
+                 "services/sim-engine/pyproject.toml", "services/etl/requirements.txt",
+                 "services/etl/requirements-warehouse.txt",
+                 "steps.python.outputs.python-version"):
+        assert name in cache, name
+    install = step_block(text, "Install the sim, the ETL and dbt")
+    assert 'if [ "$RESTORED" = true ]' in install
+
+
+def test_a_failed_run_opens_or_updates_an_issue() -> None:
+    text = daily()
+    alert = text[text.index("\n  alert:\n"):]
+    assert "    needs: load\n" in alert
+    assert "needs.load.result == 'failure' || needs.load.result == 'cancelled'" in alert
+    assert "      issues: write\n" in alert
+    assert "gh issue create" in alert and "gh issue comment" in alert
+
+
+def test_the_knot_shore_acceptance_has_node_and_pnpm_for_the_portal_test() -> None:
+    e2e = (WORKFLOWS / "e2e-smoke.yml").read_text(encoding="utf-8")
+    assert e2e.index("uses: pnpm/action-setup") < e2e.index(
+        "run: bash scripts/acceptance.sh --chain knot-shore")
+    assert "node-version: 22" in e2e
