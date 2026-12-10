@@ -543,6 +543,17 @@ for path in $PAGES; do
     /about/*) ;;
     *) case $fresh in *'data-served-from="mart"'*) ;; *) fail "portal $path: freshness does not say the summary came from a mart: $fresh" ;; esac ;;
   esac
+  # /exceptions reads its filters and page number from the URL, so Next
+  # renders it on every request; the API answers it uses are cached under
+  # the data tag instead. Check a filtered view from the database rather
+  # than a page-cache hit.
+  if [ "$path" = /exceptions ]; then
+    html=$(curl -fsS --max-time 60 "$PORTAL/exceptions?severity=critical") || fail "portal /exceptions?severity=critical did not answer 200"
+    fresh=$(printf '%s' "$html" | grep -o '<[^>]*[[:space:]]data-source="[^"]*"[^>]*>' | head -n 1)
+    case $fresh in *'data-source="database"'*"data-through=\"$DATA_THROUGH\""*|*"data-through=\"$DATA_THROUGH\""*'data-source="database"'*) ;; *) fail "portal /exceptions?severity=critical: freshness is not from the database through $DATA_THROUGH: $fresh" ;; esac
+    echo "  ok  portal $path built from the database through $DATA_THROUGH, rendered per request with its filters"
+    continue
+  fi
   # next start marks a page served from its cache with x-nextjs-cache:
   # HIT. Right after a revalidation Next can render a page twice, so up to
   # three repeat requests may reach the cached copy.
