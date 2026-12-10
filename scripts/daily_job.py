@@ -42,6 +42,9 @@ Commands::
                                                  and check each page in the warm list
     verify --api-url URL --portal-url URL --through D [--run-id N]
                                                  check the API and every page in the warm list
+    quiet-check --api-url URL --days N --trigger NAME
+                                                 whether a scheduled run with nothing to load
+                                                 may skip the dbt build and the warm-up
     macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
                                                  refresh failures in a row
     mark-failed --run-ids IDS --reason TEXT [--trigger NAME]
@@ -58,7 +61,7 @@ index and insight pages, then a drilldown for every store in
 ``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
 
 ``trigger``, ``chain-check``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
-``macro-check`` and ``mark-failed`` also write their results as
+``quiet-check``, ``macro-check`` and ``mark-failed`` also write their results as
 ``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
 prints the database URL, any part of it or the revalidation secret;
 database errors are reported by exception type only.
@@ -1069,6 +1072,55 @@ def recover_pages(portal_url: str, through: str, log: RevalidationLog,
     return problems
 
 
+# A run that loads nothing changes neither the marts nor any page when the
+# API already serves the data through its freshness target (/health
+# grocery_pipeline.on_target): an earlier run built and warmed them. A
+# scheduled run (the Cloud Scheduler dispatch or the GitHub backup cron)
+# then skips the dbt build and the warm-up; the check of the pages still
+# runs. A run started by hand always does everything.
+QUIET_TRIGGERS = ("github-schedule", "cloud-scheduler")
+
+
+def quiet_run(days: int | None, trigger: str, health: dict) -> tuple[bool, str]:
+    """Whether a run may skip the dbt build and the warm-up, and why."""
+    if days is None:
+        return False, "the plan gave no date count"
+    if days:
+        return False, f"{days} date(s) loaded"
+    if trigger not in QUIET_TRIGGERS:
+        return False, f"started by {trigger or 'an unnamed trigger'}"
+    pipeline = health.get("grocery_pipeline") or {}
+    if pipeline.get("on_target") is not True:
+        return False, (f"the API is not on its freshness target (on_target "
+                       f"{pipeline.get('on_target')!r})")
+    return True, (f"nothing to load and the API serves the database through "
+                  f"{pipeline.get('data_through')}, its target")
+
+
+def _day_count(value: str) -> int | None:
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a day count, got {value!r}") from None
+
+
+def cmd_quiet_check(args: argparse.Namespace) -> int:
+    health: dict = {}
+    if args.days == 0 and args.trigger in QUIET_TRIGGERS:
+        try:
+            health = _get_json(args.api_url.rstrip("/") + "/health", "the API's /health")
+        except JobError as exc:
+            print(f"quiet-check: {exc}; running the build and the warm-up", flush=True)
+    skip, reason = quiet_run(args.days, args.trigger, health)
+    print(f"quiet-check: {'skipping' if skip else 'running'} the dbt build and the "
+          f"warm-up: {reason}")
+    _github_output({"skip_build": "true" if skip else "false", "skip_reason": reason})
+    return 0
+
+
 # The element that states what a page was built from: the data-freshness
 # line on most pages, the evaluation-window note on
 # /about/detection-quality. Either carries data-source and data-through.
@@ -1410,6 +1462,10 @@ def build_parser() -> argparse.ArgumentParser:
     mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)
     mark.add_argument("--trigger", type=_trigger_name)
+    quiet = sub.add_parser("quiet-check")
+    quiet.add_argument("--api-url", required=True)
+    quiet.add_argument("--days", type=_day_count, required=True)
+    quiet.add_argument("--trigger", default="")
     trig = sub.add_parser("trigger")
     trig.add_argument("--event", required=True)
     trig.add_argument("--requested", default="")
@@ -1422,6 +1478,7 @@ COMMANDS = {
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
     "trigger": cmd_trigger, "build-marts": cmd_build_marts, "chain-check": cmd_chain_check,
+    "quiet-check": cmd_quiet_check,
 }
 
 
