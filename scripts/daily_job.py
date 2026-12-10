@@ -331,16 +331,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 f"end {args.end} is after {last}, the last date the sim's calendar supports"
             )
 
-    # The chain's file holds its seed, so none is passed here.
+    # The chain's file holds its seed, so none is passed here. backfill
+    # writes exactly the range, in one process; the sim's tests show its
+    # files equal those of run for the same dates.
+    days = (args.end - args.start).days + 1
     run("init", "--chain", chain, "--output", str(out))
-    # run --date D writes D, the six days before it and the date a year
-    # earlier, so one anchor every seven days covers the range.
-    anchor = args.end
-    while True:
-        run("run", "--chain", chain, "--date", anchor.isoformat(), "--output", str(out))
-        if anchor - timedelta(days=6) <= args.start:
-            break
-        anchor -= timedelta(days=7)
+    run("backfill", "--chain", chain, "--start-date", args.start.isoformat(),
+        "--days", str(days), "--output", str(out))
     missing = [
         d.isoformat()
         for d in (args.start + timedelta(days=i) for i in range((args.end - args.start).days + 1))
