@@ -866,16 +866,30 @@ def revalidate_decision(status: int, reason: str) -> tuple[bool, str]:
 
 
 # A page rendered while the API is slow is built from the portal's
-# fixtures, and the portal keeps that render for its FALLBACK_RETRY_SECONDS
-# (300 s, lib/api-mode.ts) under the same data tag as every other page
-# (lib/upstream.ts). Reading the page again only returns the cached
-# render; clearing the tag again drops it, and the next request renders
-# it anew. So when a warmed page is not from the database through the
-# expected date, the job waits for the API, clears the portal again (a
-# re-clear) and warms every page again, because a clear drops all of
-# them. The waits before each re-clear double from
-# RECLEAR_FIRST_WAIT_SECONDS and together never exceed this budget, so a
-# real outage still fails the step within a few minutes.
+# fixtures, and the portal keeps that render for FALLBACK_RETRY_SECONDS
+# (lib/api-mode.ts) instead of until the next clear. Reading it again
+# within that time returns the cached render. The first request after it
+# returns the old render once more and renders the page again in the
+# background (Next's stale-while-revalidate), and a request after that
+# gets the new render. So such a page is recovered on its own: the job
+# waits the lifetime out, plus a margin, then reads only the pages that
+# fell back, RECOVERY_READS times RECOVERY_READ_WAIT_SECONDS apart, and
+# does that for at most RECOVERY_ROUNDS rounds (a render can fall back
+# again). A clear would drop every page, and at a few hundred pages
+# rendering them all again costs more than the step's time and the API's
+# connection pool allow.
+FALLBACK_RETRY_SECONDS = 300
+RECOVERY_MARGIN_SECONDS = 15
+RECOVERY_ROUNDS = 2
+RECOVERY_READS = 4
+RECOVERY_READ_WAIT_SECONDS = 10
+
+# A page that says it was built from the database through another date
+# is kept until the next clear, so waiting cannot recover it: the job
+# clears the portal again (a re-clear) and warms every page again. The
+# waits before each re-clear double from RECLEAR_FIRST_WAIT_SECONDS and
+# together never exceed this budget, so a real outage still fails the
+# step within a few minutes.
 RECLEAR_WAIT_BUDGET_SECONDS = 210
 RECLEAR_FIRST_WAIT_SECONDS = 30
 
@@ -893,12 +907,14 @@ def reclear_waits(budget: float = RECLEAR_WAIT_BUDGET_SECONDS) -> list[float]:
 
 class RevalidationLog:
     """What the revalidate step had to do, for the job summary: how often
-    it cleared the portal again, how many requests it repeated after a
-    wait, and which pages came back built from something other than the
-    database through the expected date."""
+    it cleared the portal again, how many recovery rounds it ran, how
+    many requests it repeated after a wait, and which pages came back
+    built from something other than the database through the expected
+    date."""
 
     def __init__(self) -> None:
         self.reclears = 0
+        self.recovery_rounds = 0
         self.retries = 0
         self.fallback_pages: list[str] = []
         self.pages: int | None = None
@@ -912,6 +928,7 @@ class RevalidationLog:
     def write(self) -> None:
         _github_output({
             "revalidate_reclears": self.reclears,
+            "revalidate_recovery_rounds": self.recovery_rounds,
             "revalidate_retries": self.retries,
             "revalidate_fallback_pages": " ".join(self.fallback_pages),
             "revalidate_pages": "" if self.pages is None else self.pages,
@@ -957,11 +974,12 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
     backoff (no answer, 502, 504, 409 run_in_progress) and which fail at
     once (401 and 503: the token or the portal's setting is wrong; 409
     upstream_serving_fixtures: the API is not on its database). A page
-    that renders from the portal's fixtures or with another date is
-    cached that way, so it leads to a re-clear and a second pass over
-    every page (RECLEAR_WAIT_BUDGET_SECONDS). The list is read once, after
-    the first clear: the portal has just woken the API, and the data does
-    not change during the run."""
+    rendered from the portal's fixtures is recovered on its own
+    (recover_pages); a page from the database with another date leads to
+    a re-clear and a second pass over every page
+    (RECLEAR_WAIT_BUDGET_SECONDS). The list is read once, after the first
+    clear: the portal has just woken the API, and the data does not
+    change during the run."""
     secret = os.environ.get("REVALIDATE_SECRET")
     if not secret:
         raise JobError("REVALIDATE_SECRET is not set")
@@ -977,31 +995,78 @@ def cmd_revalidate(args: argparse.Namespace) -> int:
               f"alone, then {PAGE_CONCURRENCY} at a time", flush=True)
         waits = reclear_waits()
         while True:
-            wrong = warm_pages(args.portal_url, through, log, pages)
-            if not wrong:
-                break
-            for page in wrong:
-                path = page.split(" ", 1)[0]
+            wrong = _warm(args.portal_url, through, log, pages)
+            for path, _ in wrong:
                 if path not in log.fallback_pages:
                     log.fallback_pages.append(path)
-            if log.reclears == len(waits):
-                raise JobError(
-                    f"portal pages not built from the database through {through} after "
-                    f"{log.reclears} re-clear(s): " + "; ".join(wrong))
-            wait = waits[log.reclears]
-            log.reclears += 1
-            print(f"revalidate: {len(wrong)} page(s) cached a render that is not from the "
-                  f"database through {through}: {'; '.join(wrong)}. Re-clear {log.reclears} "
-                  f"of at most {len(waits)} in {wait:g} s, then every page is warmed again",
-                  flush=True)
-            time.sleep(wait)
-            through = _clear_portal(args.portal_url, secret, args.through, log)
-        if log.reclears:
+            other_date = [_shown(p, a) for p, a in wrong if a.get("data-source") == "database"]
+            fell_back = [p for p, a in wrong if a.get("data-source") != "database"]
+            if other_date:
+                if log.reclears == len(waits):
+                    raise JobError(
+                        f"portal pages not built from the database through {through} after "
+                        f"{log.reclears} re-clear(s): " + "; ".join(other_date))
+                wait = waits[log.reclears]
+                log.reclears += 1
+                print(f"revalidate: {len(other_date)} page(s) show the database through "
+                      f"another date and stay cached until a clear: {'; '.join(other_date)}. "
+                      f"Re-clear {log.reclears} of at most {len(waits)} in {wait:g} s, then "
+                      "every page is warmed again", flush=True)
+                time.sleep(wait)
+                through = _clear_portal(args.portal_url, secret, args.through, log)
+                continue
+            if fell_back:
+                still = recover_pages(args.portal_url, through, log, fell_back)
+                if still:
+                    raise JobError(
+                        f"portal pages not built from the database through {through} after "
+                        f"{log.recovery_rounds} recovery round(s): " + "; ".join(still))
+            break
+        if log.reclears or log.recovery_rounds:
             print(f"revalidate: every page is from the database through {through} after "
-                  f"{log.reclears} re-clear(s)")
+                  f"{log.reclears} re-clear(s) and {log.recovery_rounds} recovery round(s)")
         return 0
     finally:
         log.write()
+
+
+def recover_pages(portal_url: str, through: str, log: RevalidationLog,
+                  pages: Sequence[str]) -> list[str]:
+    """Bring back pages the portal rendered from its fixtures, without a
+    clear: wait out the fallback's lifetime, then read each page until it
+    shows the database through ``through`` (the first read starts the new
+    render). Up to RECOVERY_ROUNDS rounds; returns the pages still wrong,
+    each as "path (what it showed)"."""
+    remaining = list(pages)
+    problems: list[str] = []
+    for _ in range(RECOVERY_ROUNDS):
+        wait = FALLBACK_RETRY_SECONDS + RECOVERY_MARGIN_SECONDS
+        log.recovery_rounds += 1
+        print(f"revalidate: {len(remaining)} page(s) built from the portal's fixtures: "
+              f"{' '.join(remaining)}. Recovery round {log.recovery_rounds} of at most "
+              f"{RECOVERY_ROUNDS}: the portal renders them again after {FALLBACK_RETRY_SECONDS}"
+              f" s, so reading them again in {wait:g} s", flush=True)
+        time.sleep(wait)
+
+        def visit(path: str) -> str | None:
+            found = "no answer"
+            for read in range(RECOVERY_READS):
+                if read:
+                    time.sleep(RECOVERY_READ_WAIT_SECONDS)
+                status, attrs = _page_freshness(portal_url, path)
+                if (status == 200 and attrs.get("data-source") == "database"
+                        and attrs.get("data-through") == through):
+                    print(f"page {path}: database through {through} (recovered)", flush=True)
+                    return None
+                found = _describe(status, attrs)
+            return f"{path} ({found})"
+
+        results = _each_page(remaining, visit)
+        problems = [problem for problem in results if problem]
+        remaining = [path for path, problem in zip(remaining, results) if problem]
+        if not remaining:
+            return []
+    return problems
 
 
 # The element that states what a page was built from: the data-freshness
@@ -1084,13 +1149,13 @@ def _describe(status: int, attrs: dict[str, str]) -> str:
     return "no element with data-source"
 
 
-def warm_pages(portal_url: str, through: str, log: RevalidationLog,
-               pages: Sequence[str]) -> list[str]:
+def _warm(portal_url: str, through: str, log: RevalidationLog,
+          pages: Sequence[str]) -> list[tuple[str, dict[str, str]]]:
     """Render every page in ``pages`` once, right after a clear, and
     return the pages that answered 200 but were not built from the
-    database through ``through`` (each as "path (what it showed)"): the
-    portal now caches that render, so trying the page again cannot help;
-    the caller clears again. No answer, 502 or 504 is waited out with the
+    database through ``through``, with what their freshness element
+    said: the portal now caches that render, so reading the page again
+    at once cannot help. No answer, 502 or 504 is waited out with the
     job's backoff, and any other status gets PAGE_ATTEMPTS tries; a page
     that still answers an error, or has no element saying what it was
     built from, fails the step. Each page's time, retries included, is
@@ -1124,18 +1189,29 @@ def warm_pages(portal_url: str, through: str, log: RevalidationLog,
             print(f"page {path}: {found} ({elapsed} ms)", flush=True)
         return path, status, attrs
 
-    wrong: list[str] = []
+    wrong: list[tuple[str, dict[str, str]]] = []
     broken: list[str] = []
     for path, status, attrs in _each_page(pages, visit):
-        found = _describe(status, attrs)
         if status != 200 or not attrs:
-            broken.append(f"{path} ({found})")
+            broken.append(f"{path} ({_describe(status, attrs)})")
         elif not (attrs.get("data-source") == "database" and attrs.get("data-through") == through):
-            wrong.append(f"{path} ({found})")
+            wrong.append((path, attrs))
     if broken:
         raise JobError(f"portal pages not built from the database through {through}: "
-                       + "; ".join(broken + wrong))
+                       + "; ".join(broken + [_shown(p, a) for p, a in wrong]))
     return wrong
+
+
+def _shown(path: str, attrs: dict[str, str]) -> str:
+    return f"{path} ({_describe(200, attrs)})"
+
+
+def warm_pages(portal_url: str, through: str, log: RevalidationLog,
+               pages: Sequence[str]) -> list[str]:
+    """Render every page in ``pages`` once (``_warm``) and return those
+    that answered 200 but were not built from the database through
+    ``through``, each as "path (what it showed)"."""
+    return [_shown(p, a) for p, a in _warm(portal_url, through, log, pages)]
 
 
 def check_pages(portal_url: str, through: str, pages: Sequence[str]) -> None:
