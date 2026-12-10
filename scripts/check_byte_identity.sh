@@ -50,11 +50,17 @@ window_start=2024-01-01
 window_days=731
 
 etl_chain=$(sed -n 's/^CANONICAL_CHAIN_ID = "\([a-z0-9-]*\)".*/\1/p' services/etl/src/grocery_load.py)
-read -r api_chain api_rules < <(python3 -c '
+# Git Bash on Windows usually has python but not python3.
+PYTHON_BIN=${PYTHON_BIN:-$(command -v python3 || command -v python || true)}
+if [ -z "$PYTHON_BIN" ]; then
+  echo "MISSING    a Python interpreter (python3 or python) to read the API contract" >&2
+  exit 1
+fi
+read -r api_chain api_rules < <("$PYTHON_BIN" -c '
 import json, sys
 fixtures = json.load(open(sys.argv[1], encoding="utf-8")).get("fixtures") or {}
 print(fixtures.get("chain_id", ""), (fixtures.get("detection_rules") or {}).get("file", ""))
-' services/api/tests/contracts/etl_contract.json)
+' services/api/tests/contracts/etl_contract.json | tr -d '\r')
 if [ -z "$etl_chain" ] || [ -z "$api_chain" ]; then
   echo "MISSING    the ETL's CANONICAL_CHAIN_ID or the API contract's fixtures.chain_id" >&2
   exit 1
