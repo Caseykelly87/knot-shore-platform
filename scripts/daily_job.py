@@ -25,8 +25,9 @@ Commands::
     migrate                                      alembic upgrade head
     chain-check [--chain C]                      stop unless the database holds chain C
     plan [--through D | --start D --end D]       which dates to load (JSON)
-    generate --start D --end D --output DIR [--chain C]
-                                                 run the sim for chain C into a fresh folder
+    generate [--start D --end D] --output DIR [--chain C]
+                                                 run the sim for chain C into a fresh folder;
+                                                 without dates, only its dimension files
     trigger --event NAME [--requested NAME]      name what started this run
     load --output DIR --through D [--with-macro] [--trigger NAME]
                                                  run-daily (gap-fill)
@@ -309,7 +310,9 @@ def _date_folder(root: Path, day: date) -> Path:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
-    if args.end < args.start:
+    if (args.start is None) != (args.end is None):
+        raise JobError("give both start and end, or neither")
+    if args.start is not None and args.end < args.start:
         raise JobError(f"end {args.end} is before start {args.start}")
     chain = _chain(args)
     out: Path = args.output
@@ -323,6 +326,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
         done = subprocess.run([*sim, *cli], env=env, check=False)
         if done.returncode != 0:
             raise JobError(f"sim {cli[0]} exited {done.returncode}")
+
+    if args.start is None:
+        # Nothing to load: the sim's init writes the chain's stores, from
+        # which the ETL refreshes the store dimension on every run.
+        run("init", "--chain", chain, "--output", str(out))
+        print(f"generate: {chain} dimension files written to {out}")
+        return 0
 
     # The sim's calendar, and so the range it can generate, ends at
     # knot_shore.config.CALENDAR_END.
@@ -1427,9 +1437,10 @@ def build_parser() -> argparse.ArgumentParser:
     gen = sub.add_parser("generate")
     load = sub.add_parser("load")
     rep = sub.add_parser("replace")
-    for p in (gen, rep):
-        p.add_argument("--start", type=_iso, required=True)
-        p.add_argument("--end", type=_iso, required=True)
+    rep.add_argument("--start", type=_iso, required=True)
+    rep.add_argument("--end", type=_iso, required=True)
+    gen.add_argument("--start", type=_iso)
+    gen.add_argument("--end", type=_iso)
     for p in (gen, load, rep):
         p.add_argument("--output", type=Path, required=True)
     for p in (gen, chain):
