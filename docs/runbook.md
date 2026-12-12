@@ -1014,6 +1014,18 @@ business dates through then and no later; `daily_job.py generate`
 refuses a later date by name. Running past it needs a longer calendar in
 the simulator and a new pin.
 
+## The local stack stops at sim-engine with "holds date folders but its manifest.json is missing or unreadable"
+
+That sim service's volume (`sim-output` for seed 42, `sim-output-seed43`
+for the holdout) has date folders but lost the manifest that says which
+chain, seed and realism source made them, so the sim refuses to add to
+it (exit 2). Remove that volume (`docker volume rm
+knot-shore-platform_sim-output`, or `docker compose down -v` for all of
+them) and start the stack again, or, if the folders are known to be
+right, run that service's `init` and `backfill` once by hand with
+`--rebuild-manifest`. Nothing else in this repository runs the sim on a
+folder it did not just create.
+
 ## Re-enable a paused schedule
 
 GitHub disables a public repository's scheduled workflows after 60 days
