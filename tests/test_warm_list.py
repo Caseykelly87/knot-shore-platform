@@ -194,3 +194,45 @@ def test_verify_checks_the_pages_the_api_lists(
                               through=daily_job._iso(THROUGH), run_id=4)
     assert daily_job.cmd_verify(args) == 0
     assert http.count(PORTAL + "/stores/25") == 1
+
+
+# What the API answers while its database is configured but not serving:
+# no answer from its bundled files for a list that reaches the present.
+NOT_SERVING = (503, {"Retry-After": "30"}, json.dumps({
+    "detail": "The database is not serving and the bundled files end on 2025-12-31, "
+              "so this range cannot be answered. Retry shortly.",
+    "reason": "unreachable", "data_through": "2025-12-31"}))
+
+
+def test_a_list_the_api_cannot_serve_is_waited_out_with_its_retry_after(
+    http: FakeHttp, sleeps: list[float]
+) -> None:
+    lists(http, store_ids=(1, 2))
+    good = http.script[API + "/summary/stores"][0]
+    http.on(API + "/summary/stores", NOT_SERVING, good)
+    pages = daily_job.warm_list(API)
+    assert "/stores/2" in pages
+    assert sleeps == [30.0]
+
+
+def test_a_list_the_api_never_serves_fails_the_step_instead_of_warming_nothing(
+    http: FakeHttp, sleeps: list[float]
+) -> None:
+    lists(http)
+    http.on(API + "/summary/stores", NOT_SERVING)
+    with pytest.raises(daily_job.JobError, match="/summary/stores answered 503"):
+        daily_job.warm_list(API)
+    assert sleeps and all(wait <= 30.0 for wait in sleeps)
+
+
+def test_verify_fails_while_the_api_answers_from_its_files(
+    http: FakeHttp, sleeps: list[float]
+) -> None:
+    http.on(API + "/freshness", (200, {}, json.dumps({
+        "source": "fixture", "reason": "unreachable", "data_through": "2025-12-31",
+        "last_run": None, "stale": True})))
+    args = argparse.Namespace(api_url=API, portal_url=PORTAL,
+                              through=daily_job._iso(THROUGH), run_id=None)
+    with pytest.raises(daily_job.JobError, match="source 'fixture' \\(unreachable\\)"):
+        daily_job.cmd_verify(args)
+    assert not [url for _, url in http.calls if url.startswith(PORTAL)]
