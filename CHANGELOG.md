@@ -19,15 +19,15 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine 92f09e3, etl d3df0ee, api e8bad89, portal b75d095
-  (the sim refuses a folder made with another chain, seed or realism
-  source, or one with date folders and no readable manifest, and writes
-  its files atomically; the ETL loads the quarterly
-  wage index, fails a macro run on an empty series and records a run
-  before the macro refresh; the API answers 503 instead of its files
-  while a configured database is not serving and names its source and
-  date on every answer; the portal passes those answers on and shows
-  unknown values as unknown).
+- Pins: sim-engine 9dee153, etl d3df0ee, api e8bad89, portal b75d095
+  (the sim's init, run and backfill refuse a folder made with another
+  chain, seed or realism source, or one with date folders and no
+  readable manifest, and the sim writes its files atomically; the ETL
+  loads the quarterly wage index, fails a macro run on an empty series
+  and records a run before the macro refresh; the API answers 503
+  instead of its files while a configured database is not serving and
+  names its source and date on every answer; the portal passes those
+  answers on and shows unknown values as unknown).
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
