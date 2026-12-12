@@ -4,9 +4,8 @@
 # as the daily service to rehearse the job against the local database,
 # dbt build included.
 #
-# Build context: services/etl. compose.yml adds three named contexts:
-# sim-engine (services/sim-engine), platform-scripts (scripts/) and
-# platform-docker (docker/).
+# Build context: services/etl. compose.yml adds two named contexts:
+# sim-engine (services/sim-engine) and platform-scripts (scripts/).
 
 FROM python:3.12-slim
 
@@ -16,15 +15,16 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     LOG_FORMAT=json
 
-# The sim, installed editable so the realism layer finds its bundled
-# economic fixture next to the package (see sim-engine.Dockerfile), with
-# the pinned numeric libraries.
-COPY --from=sim-engine pyproject.toml /app/sim/pyproject.toml
+# The sim's runtime pins from its own requirements.txt, then the sim
+# itself, editable and without dependencies, so the realism layer finds
+# its bundled economic fixture next to the package (see
+# sim-engine.Dockerfile).
+COPY --from=sim-engine requirements.txt pyproject.toml /app/sim/
 COPY --from=sim-engine src /app/sim/src
 COPY --from=sim-engine seed_data /app/sim/seed_data
-COPY --from=platform-docker requirements-sim-engine.txt /tmp/requirements-sim-engine.txt
 RUN python -m venv /opt/sim \
- && /opt/sim/bin/pip install -e /app/sim -r /tmp/requirements-sim-engine.txt
+ && /opt/sim/bin/pip install -r /app/sim/requirements.txt \
+ && /opt/sim/bin/pip install --no-deps -e /app/sim
 
 # The ETL's runtime pins only, then the code the job runs: migrations,
 # the grocery commands and the detection rules.

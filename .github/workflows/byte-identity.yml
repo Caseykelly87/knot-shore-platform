@@ -65,16 +65,17 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: |
-            docker/requirements-sim-engine.txt
+            services/sim-engine/requirements.txt
             services/etl/requirements.txt
 
-      # The sim with the pins the canonical files were made with, and the
+      # The sim with the runtime pins in its requirements.txt, and the
       # ETL's runtime pins, as the daily workflow installs them.
       - name: Install the sim and the ETL
         shell: bash
         run: |
           python -m venv .venv-sim
-          .venv-sim/bin/pip install --disable-pip-version-check -q -e services/sim-engine -r docker/requirements-sim-engine.txt
+          .venv-sim/bin/pip install --disable-pip-version-check -q -r services/sim-engine/requirements.txt
+          .venv-sim/bin/pip install --disable-pip-version-check -q --no-deps -e services/sim-engine
           python -m venv .venv-etl
           .venv-etl/bin/pip install --disable-pip-version-check -q -r services/etl/requirements.txt
 

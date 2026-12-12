@@ -160,7 +160,7 @@ def test_a_quiet_scheduled_run_skips_only_the_build_and_the_warm_up() -> None:
 def test_the_environments_come_from_a_cache_keyed_on_what_they_install() -> None:
     text = daily()
     cache = step_block(text, "Restore the sim, ETL and dbt environments")
-    for name in ("docker/requirements-sim-engine.txt", "services/sim-engine/requirements.txt",
+    for name in ("services/sim-engine/requirements.txt",
                  "services/sim-engine/pyproject.toml", "services/etl/requirements.txt",
                  "services/etl/requirements-warehouse.txt",
                  "steps.python.outputs.python-version"):

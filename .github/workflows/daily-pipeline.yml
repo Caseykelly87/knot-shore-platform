@@ -188,13 +188,12 @@ jobs:
             .venv-sim
             .venv-etl
             .venv-dbt
-          key: daily-venvs-${{ runner.os }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('docker/requirements-sim-engine.txt', 'services/sim-engine/requirements.txt', 'services/sim-engine/pyproject.toml', 'services/etl/requirements.txt', 'services/etl/requirements-warehouse.txt') }}
+          key: daily-venvs-${{ runner.os }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('services/sim-engine/requirements.txt', 'services/sim-engine/pyproject.toml', 'services/etl/requirements.txt', 'services/etl/requirements-warehouse.txt') }}
 
       # Three environments, as the daily image in compose.yml builds them:
-      # the sim with its runtime pins (the sim's requirements.txt where the
-      # pinned sim has one, else the pins the canonical data was made
-      # with), the ETL's runtime pins, and dbt, whose pins conflict with
-      # the ETL's. A restored set is used only if all three start.
+      # the sim with the runtime pins in its requirements.txt, the ETL's
+      # runtime pins, and dbt, whose pins conflict with the ETL's. A
+      # restored set is used only if all three start.
       - name: Install the sim, the ETL and dbt
         shell: bash
         env:
@@ -210,12 +209,8 @@ jobs:
           rm -rf .venv-sim .venv-etl .venv-dbt
           pip=(--disable-pip-version-check -q)
           python -m venv .venv-sim
-          if [ -f services/sim-engine/requirements.txt ]; then
-            .venv-sim/bin/pip install "${pip[@]}" -r services/sim-engine/requirements.txt
-            .venv-sim/bin/pip install "${pip[@]}" --no-deps -e services/sim-engine
-          else
-            .venv-sim/bin/pip install "${pip[@]}" -e services/sim-engine -r docker/requirements-sim-engine.txt
-          fi
+          .venv-sim/bin/pip install "${pip[@]}" -r services/sim-engine/requirements.txt
+          .venv-sim/bin/pip install "${pip[@]}" --no-deps -e services/sim-engine
           python -m venv .venv-etl
           .venv-etl/bin/pip install "${pip[@]}" -r services/etl/requirements.txt
           python -m venv .venv-dbt

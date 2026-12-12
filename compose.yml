@@ -195,7 +195,6 @@ services:
       additional_contexts:
         sim-engine: ./services/sim-engine
         platform-scripts: ./scripts
-        platform-docker: ./docker
     environment:
       DATABASE_URL: *local-database-url
       API_BASE_URL: http://api:8000

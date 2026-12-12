@@ -14,19 +14,18 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install the package editable so knot_shore stays under src/ next to
-# seed_data/. The realism layer finds its bundled economic fixture by a
-# path relative to the package; a regular install moves the package into
-# site-packages and breaks that lookup.
-#
-# pyproject.toml only sets lower bounds. The numeric libraries are pinned
-# here to the versions the committed canonical files were generated with,
-# so a fresh build produces the same CSVs.
-COPY pyproject.toml ./
+# The sim's own requirements.txt pins its runtime libraries (pyproject.toml
+# sets lower bounds only); it is the one list, installed here, in the
+# daily image and in both workflows that run the sim. Then the package,
+# editable and without dependencies, so knot_shore stays under src/ next
+# to seed_data/: the realism layer finds its bundled economic fixture by
+# a path relative to the package, and a regular install moves the
+# package into site-packages and breaks that lookup.
+COPY requirements.txt pyproject.toml ./
 COPY src ./src
 COPY seed_data ./seed_data
-RUN pip install --no-cache-dir -e . \
-    numpy==2.5.5 pandas==3.1.1 pyarrow==26.0.1 structlog==26.1.0
+RUN pip install --no-cache-dir -r requirements.txt \
+ && pip install --no-cache-dir --no-deps -e .
 
 # Run as a non-root user. The mount points are created and chowned here
 # because an empty named volume takes the ownership of the image

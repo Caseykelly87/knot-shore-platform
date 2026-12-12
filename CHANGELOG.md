@@ -73,6 +73,11 @@ pins are part of this repository, so a pin change is listed as a change.
   store-dimension refresh on every run, only from output that names its
   chain; the API's exceptions filters; the portal's paged exceptions
   page; each at the merge of that work into its main).
+- The sim's library pins have one source, the sim's own
+  `requirements.txt`: the sim and daily images, the daily workflow and
+  the `byte-identity` rebuild install it, then the sim editable without
+  dependencies. `docker/requirements-sim-engine.txt` and the README
+  guard's check that compared it with the sim image are gone.
 - The pages the job warms and checks come from the API at run time: the
   five index pages, every store in `/summary/stores` and every
   department in `/summary/departments`. The copied list of 23 paths and

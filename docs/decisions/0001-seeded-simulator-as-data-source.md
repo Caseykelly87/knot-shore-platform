@@ -18,4 +18,4 @@ The engine also writes `anomaly_log.csv`, the list of injected anomalies the ETL
 - Detection can be scored against ground truth, which is the reason for the choice.
 - The stage ids are part of the key. Changing one changes every number that stage produces, so they cannot be renumbered casually.
 - The data is synthetic. Its patterns are the ones I wrote into the generator, so results on it say little about real stores.
-- A new numpy or pandas major version can change output. The platform's sim image pins the library versions the canonical data was made with.
+- A new numpy or pandas major version can change output. The sim's own `requirements.txt` pins the library versions the canonical data was made with, and every image and workflow that runs the sim installs that file.
