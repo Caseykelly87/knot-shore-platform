@@ -1,6 +1,6 @@
 # Decision records
 
-Short records of the choices that shape this platform. Each says what the situation was, what I decided, and what it costs. They describe the current code and cite the files that show it.
+Short records of the choices that shape this platform. Each says what the situation was, what I decided, and what it costs. Each describes the decision as it was made and cites the files that showed it. When later work changed part of a decision, a note at the top of the record says which part and where the current rule is; the rest still holds.
 
 | Record | Decision |
 |---|---|

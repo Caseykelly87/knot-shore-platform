@@ -1,6 +1,6 @@
 # 0014. Offline mode replays captured API responses
 
-Supersedes the offline half of [0004](0004-two-portal-modes.md).
+Supersedes the offline half of [0004](0004-two-portal-modes.md). Changed since: the public site runs online against the live API ([0009](0009-daily-pipeline-design.md)), so offline mode is no longer its default; the snapshots are what a page shows when the API is unreachable.
 
 ## Context
 

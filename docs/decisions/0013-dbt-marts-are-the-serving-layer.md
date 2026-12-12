@@ -1,6 +1,6 @@
 # 0013. dbt marts are the serving layer
 
-Supersedes the parts of [0011](0011-dbt-on-postgres.md) that say the API reads one mart and that nothing waits for the build.
+Supersedes the parts of [0011](0011-dbt-on-postgres.md) that say the API reads one mart and that nothing waits for the build. Changed since: a mart's currency is read from `marts.mart_builds`, one row per mart that each dbt build writes with the landing load it read, not from a `source_load_id` column on every row (`services/etl/warehouse/macros/incremental_dates.sql`). The rule in the fourth bullet below is otherwise the same: a mart is current when that load is the newest in `grocery.store_daily_metrics`.
 
 ## Context
 
