@@ -914,8 +914,9 @@ that succeeds replaces the failed one as the last run.
 - `landing`: at least one mart is not, so summaries are computed from the
   landing tables at request time. The figures are the same (the platform
   compares them on every acceptance run) but the queries are heavier and
-  the answers are not cached, so a busy database is more likely to answer
-  503 with `Retry-After`.
+  each answer is reused for at most 60 seconds per API instance
+  (`LANDING_TTL_SECONDS` in the API), so a busy database is more likely
+  to answer 503 with `Retry-After`.
 - `fixture`: the API is not serving its database at all; see "When the
   portal shows fixtures".
 

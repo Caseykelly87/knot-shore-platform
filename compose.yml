@@ -182,9 +182,9 @@ services:
 
   # The daily job's steps (scripts/daily_job.py, as the scheduled
   # workflow runs them) for the three business dates after the frozen
-  # window: a fresh sim folder, init, run --date, run-daily, a re-run of
-  # the last date, then the API wake-up, the portal revalidation and the
-  # check of both. It starts once the portal is up, so the api and the
+  # window: a fresh sim folder, the sim's init and one backfill over the
+  # dates (the job's generate), the load, a re-run of the last date, then
+  # the API wake-up, the portal revalidation and the check of both. It starts once the portal is up, so the api and the
   # portal see the data grow while they run. The two read-only canonical mounts
   # are for scripts/check_db_matches_canonical.py, which the acceptance
   # script runs in this image.
