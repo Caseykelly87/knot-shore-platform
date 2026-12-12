@@ -371,10 +371,10 @@ should read, so a later deploy keeps the API where the switch left it.
 
 Who does what: steps marked **owner** handle a connection string or a
 password and are done by the owner in the Neon, GitHub or Google Cloud
-console. Steps marked **agent** pass only names, flags and non-secret
-values and can be run by the owner's terminal agent, signed in to `gh`
-and `gcloud` as the owner. No connection string passes through the
-agent: the backfill runs as a dispatch of this repository's workflow,
+console. Steps marked **operator** pass only names, flags and
+non-secret values and are run from the command line, signed in to `gh`
+and `gcloud` as the owner. No connection string passes through that
+shell: the backfill runs as a dispatch of this repository's workflow,
 which reads the branch's URL from a GitHub environment secret, rather
 than as a local command, which would need the URL in the shell running
 it.
@@ -433,7 +433,7 @@ expect the load and the build to take longer, within the job's hour.
 
 ### 2. Point a cutover environment at the branch
 
-1. **agent:** create the environment and its variables.
+1. **operator:** create the environment and its variables.
 
    ```bash
    gh api -X PUT repos/Caseykelly87/knot-shore-platform/environments/cutover
@@ -443,7 +443,7 @@ expect the load and the build to take longer, within the job's hour.
 
 2. **owner:** GitHub, the repository, Settings, Environments, `cutover`,
    add the secret `DATABASE_URL_DIRECT` with the branch's direct URL.
-3. **agent:** check the names are there (the commands print names, not
+3. **operator:** check the names are there (the commands print names, not
    values): `KS_CHAIN` and `KS_READ_ROLE` as variables,
    `DATABASE_URL_DIRECT` as the secret. Without `KS_READ_ROLE` the
    build does not grant the marts to the API's role, and step 5.3 shows
@@ -454,7 +454,7 @@ expect the load and the build to take longer, within the job's hour.
    gh secret list --env cutover --repo Caseykelly87/knot-shore-platform
    ```
 
-### 3. Build the knot-shore history in the branch (agent)
+### 3. Build the knot-shore history in the branch (operator)
 
 ```bash
 gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform \
@@ -481,7 +481,7 @@ cancelled, dispatch it again.
 gh run list --workflow daily-pipeline.yml --repo Caseykelly87/knot-shore-platform --limit 3
 ```
 
-### 4. Pin the live API to the secret version it reads (agent)
+### 4. Pin the live API to the secret version it reads (operator)
 
 The API's Deploy workflow gives the service
 `DATABASE_URL=DATABASE_URL:<version>`, where the version is the API
@@ -532,7 +532,7 @@ on the same day.
    is the value the API already reads, so `<API_BASE_URL>/health` still
    says `chain_id: reference-8`.
 
-### 5. Check the branch through a second API revision (agent, after one owner step)
+### 5. Check the branch through a second API revision (operator, after one owner step)
 
 From here until step 6.5, merge nothing to the API's `main`: the
 revision below takes no traffic, which holds all traffic on the step 4
@@ -541,7 +541,7 @@ serves nothing and that 6.5 would send traffic to.
 
 1. **owner:** Google Cloud console, Secret Manager, create the secret
    `DATABASE_URL_CUTOVER` with the branch's pooled read-only URL.
-2. **agent:** let the API's runtime account read it, and deploy a
+2. **operator:** let the API's runtime account read it, and deploy a
    revision that reads it and takes no traffic.
 
    ```bash
@@ -554,7 +554,7 @@ serves nothing and that 6.5 would send traffic to.
    ```
 
    The last command lists the tag's URL, `https://cutover---<service host>`.
-3. **agent:** check it. `/health` must say `mode: database`,
+3. **operator:** check it. `/health` must say `mode: database`,
    `served_from: mart`, `chain_id: knot-shore` and the end date as
    `data_through`; `/summary/stores` must list the stores open by then
    (26 from 2026-10-19 to 2027-03-14) and `/summary/stores/<an unopened
@@ -571,11 +571,11 @@ Start after the day's runs have finished (the dispatch at 10:07 UTC and
 the cron at 11:23 UTC). Nothing live changes until 6.5; 6.5 and 6.6 go
 back to back.
 
-1. **agent:** if the branch is behind yesterday, run step 3's command
+1. **operator:** if the branch is behind yesterday, run step 3's command
    with `-f target=cutover` only, and wait for it. This must come
    before the pause: the workflow skips every run, a cutover run too,
    while `LIVE_PIPELINE_ENABLED` is not `true`.
-2. **agent:** pause the job, wait until no run is in flight, then set
+2. **operator:** pause the job, wait until no run is in flight, then set
    its chain. The pause stops only runs that have not started: GitHub
    has started a scheduled run hours after its cron time, and such a
    run could still write the old branch after 6.3 records its last run.
@@ -600,7 +600,7 @@ back to back.
      `SELECT max(run_id) AS last_run FROM ops.pipeline_runs;` and write
      the number down. Rollback checks that nothing wrote the old branch
      after the switch.
-4. **agent:** find the new version's number (call it M; it must be
+4. **operator:** find the new version's number (call it M; it must be
    greater than N), deploy a revision that reads it with no traffic,
    check it as in step 5.3, and only then set the API's variable to M so
    every later deploy reads it.
@@ -620,7 +620,7 @@ back to back.
    corrected version and this step is repeated with its number. If the
    switch stops here, the variable still names N, so a later Deploy run
    keeps the API on the old branch. Nothing live has changed yet.
-5. **agent:** the switch. This command moves the live API to the
+5. **operator:** the switch. This command moves the live API to the
    branch, and it is the only one that does:
 
    ```bash
@@ -631,7 +631,7 @@ back to back.
    Check `<API_BASE_URL>/health`: `chain_id: knot-shore`. Traffic now
    follows the latest revision again, and a Deploy run reads M, so
    merges to the API's `main` are safe from here.
-6. **agent:** at once, resume and run the job:
+6. **operator:** at once, resume and run the job:
    `gh variable set LIVE_PIPELINE_ENABLED --body true --repo Caseykelly87/knot-shore-platform`,
    then `gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform`.
    Until its revalidation step finishes, the portal mixes the chains:
@@ -655,7 +655,7 @@ was made: the API's variable back to N, and traffic to a revision pinned
 to N. The job then fills the reference-8 dates missed in between. Merge
 nothing to the API's `main` from step 3 to step 4.
 
-1. **agent:** pause the job, wait until no run is in flight (the two
+1. **operator:** pause the job, wait until no run is in flight (the two
    `gh run list` commands of 6.2 both print nothing), then set the chain
    back:
    `gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform`,
@@ -669,7 +669,7 @@ nothing to the API's `main` from step 3 to step 4.
      the switch: look at `SELECT run_id, started_at, status, detail FROM
      ops.pipeline_runs WHERE run_id > <that number> ORDER BY run_id;`
      before going on.
-3. **agent:** deploy a revision pinned to N with no traffic, check it,
+3. **operator:** deploy a revision pinned to N with no traffic, check it,
    then set the API's variable back to N:
 
    ```bash
@@ -681,7 +681,7 @@ nothing to the API's `main` from step 3 to step 4.
 
    `/health` must say `chain_id: reference-8` (or `null` if the old
    branch's runs predate the chain column) before the variable is set.
-4. **agent:** the rollback, then at once resume and run the job with no
+4. **operator:** the rollback, then at once resume and run the job with no
    dates (it loads the missed dates and revalidates the portal; the
    portal mixes the chains until it has):
 
