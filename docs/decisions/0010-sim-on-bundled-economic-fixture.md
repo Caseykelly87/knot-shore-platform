@@ -1,6 +1,6 @@
 # 0010. The sim stays on its bundled economic fixture
 
-Changed since: the simulator no longer has a database source. From sim commit b22b032 (to be pinned here once merged), realism always comes from the bundled fixture, and a set `KNOT_SHORE_DB_URL` is ignored with a log line, so the choice below is now the only behaviour rather than a setting this repository holds. The platform still removes the variable from the sim's environment, which is harmless on both sides of that change.
+Changed since: the simulator no longer has a database source. From sim commit b22b032, which this repository pins, realism always comes from the bundled fixture, and a set `KNOT_SHORE_DB_URL` is ignored with a log line, so the choice below is now the only behaviour rather than a setting this repository holds. The platform still removes the variable from the sim's environment, which is harmless on both sides of that change.
 
 ## Context
 

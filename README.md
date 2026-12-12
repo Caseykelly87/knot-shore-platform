@@ -65,9 +65,11 @@ first. Then open `http://localhost:3000` for the portal and
 
 `docker compose down` stops the stack and keeps the data volumes.
 `docker compose down -v` also deletes them, so the next `up` regenerates
-everything. Run `down -v` after you change a submodule pin: the sim
-engine skips dates whose folder already exists, so an old volume would
-otherwise keep serving old data.
+everything. Run `down -v` after you change a submodule pin or
+`KS_CHAIN`: the sim engine skips dates whose folder already exists, so
+an old volume would keep serving old data, and it refuses (exit 2) a
+volume whose manifest names another chain, seed or realism source, so
+sim-engine stops the stack until the volume is removed.
 
 ## Acceptance test
 

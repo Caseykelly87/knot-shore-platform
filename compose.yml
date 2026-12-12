@@ -81,8 +81,9 @@ x-api-environment: &api-environment
 
 x-api-healthcheck: &api-healthcheck
   # The image's own check, run more often so the stack starts sooner.
-  # /health answers 503 only when no source can serve the grocery data,
-  # and urlopen raises on any non-2xx status.
+  # /health answers 503 when no source can serve the grocery data or the
+  # database is busy (starting up, too many connections), and urlopen
+  # raises on any non-2xx status.
   test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
   interval: 5s
   timeout: 5s

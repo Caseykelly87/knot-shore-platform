@@ -40,9 +40,11 @@ USER appuser
 # init writes the chain's dimensions (every store, open or not), the
 # calendar and the promotion schedule; backfill writes one folder per
 # date under daily/YYYY/MM/DD/, with rows for the stores open that day.
-# Both skip files that already exist, so on a reused volume this run
-# changes nothing. KNOT_SHORE_DB_URL is not set, so realism comes from
-# the bundled fixture. KS_CHAIN, KS_WINDOW_START and KS_WINDOW_DAYS
+# Both skip files that already exist, so on a reused volume made with the
+# same chain and seed this run changes nothing; a volume whose manifest
+# names another chain, seed or realism source is refused (exit 2), and
+# `docker compose down -v` starts afresh. Realism comes from the bundled
+# fixture, the sim's only source. KS_CHAIN, KS_WINDOW_START and KS_WINDOW_DAYS
 # choose the chain and the window; the defaults are the reference run.
 CMD python -m knot_shore init --chain "${KS_CHAIN:-reference-8}" --seed 42 --output /data/sim-output \
  && python -m knot_shore backfill --chain "${KS_CHAIN:-reference-8}" --seed 42 \

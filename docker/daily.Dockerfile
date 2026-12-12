@@ -49,8 +49,9 @@ RUN useradd --create-home --uid 1000 appuser \
  && chown -R appuser:appuser /app
 USER appuser
 
-# KNOT_SHORE_DB_URL is never set here; daily_job.py also removes it from
-# the sim's environment, so the sim uses its bundled economic fixture.
+# The sim reads only its bundled economic fixture (it ignores
+# KNOT_SHORE_DB_URL with a warning); nothing here sets that variable, and
+# daily_job.py removes it from the sim's environment as well.
 # dbt makes no calls outside the stack and writes plain text to the log
 # the acceptance script reads.
 ENV ETL_DIR=/app/etl \
