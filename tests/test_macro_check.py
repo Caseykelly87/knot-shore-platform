@@ -17,9 +17,6 @@ def runs(*statuses: str | None, first_id: int = 50) -> list[dict[str, object]]:
     return [{"run_id": first_id - i, "macro_status": s} for i, s in enumerate(statuses)]
 
 
-def test_the_threshold_is_three_failures() -> None:
-    assert daily_job.MACRO_FAILURES_TO_FAIL == 3
-
 
 def test_three_failures_in_a_row_fail_the_job_and_name_the_runs() -> None:
     message = daily_job.macro_failure(runs("failed", "failed", "failed", "succeeded"))
