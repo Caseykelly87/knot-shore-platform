@@ -81,6 +81,9 @@ pins are part of this repository, so a pin change is listed as a change.
   the `byte-identity` rebuild install it, then the sim editable without
   dependencies. `docker/requirements-sim-engine.txt` and the README
   guard's check that compared it with the sim image are gone.
+- Every workflow gives its token read-only contents permission by
+  default (the alert job alone may write issues), and every action is
+  pinned to a full commit hash with its release in a comment.
 - The pages the job warms and checks come from the API at run time: the
   five index pages, every store in `/summary/stores` and every
   department in `/summary/departments`. The copied list of 23 paths and
