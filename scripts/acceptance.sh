@@ -334,8 +334,10 @@ for when in before after; do
     || fail "daily: expected two 'rehearsal trade areas $when the load' lines (api and api-landing), got: $lines"
   echo "  ok  trade areas $when the load: $(printf '%s' "$lines" | tr '\n' ';')"
 done
-line=$(rehearsal_line "warm list")
-echo "  ok  warm list: $line"
+# The rehearsal's page count is compared with the API's lists below,
+# once they are read.
+warmed=$(rehearsal_line "warm list" | sed -n "s/^\([0-9][0-9]*\) pages from the API's lists\$/\1/p")
+[ -n "$warmed" ] || fail "daily: no 'rehearsal warm list: <n> pages from the API's lists' line (got '$(rehearsal_line "warm list")')"
 last_status=$(sql "SELECT status FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1" | tr -d '\r') || fail "database: could not read ops.pipeline_runs"
 [ "$last_status" = succeeded ] || fail "database: latest pipeline run is '$last_status', expected succeeded"
 echo "  ok  latest pipeline run succeeded"
@@ -527,7 +529,9 @@ set -- $store_ids
 for want in /stores/1 /departments/1 ${OPENING:+/stores/$OPENING}; do
   printf '%s\n' $PAGES | grep -qx "$want" || fail "portal: the warm list from the API does not hold $want, so its freshness would not be checked"
 done
-echo "  ok  the API lists $STORES_AT_END stores: $(printf '%s\n' $PAGES | wc -l | tr -d ' ') pages to warm, the drilldowns included"
+pages=$(printf '%s\n' $PAGES | wc -l | tr -d ' ')
+[ "$warmed" = "$pages" ] || fail "daily: the rehearsal warmed $warmed pages; the API's lists through $DATA_THROUGH give $pages"
+echo "  ok  the API lists $STORES_AT_END stores: $pages pages to warm, the drilldowns included, as many as the rehearsal warmed"
 for path in $PAGES; do
   html=$(curl -fsS --max-time 60 "$PORTAL$path") || fail "portal $path did not answer 200 after the revalidation"
   # The data-freshness line on most pages, the evaluation-window note on
