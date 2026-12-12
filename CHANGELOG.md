@@ -70,12 +70,14 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine d9da1ca, etl 84688f1, api 15adee7, portal 2777bca
-  (the sim's 64-character chain id, dependency lock and an init manifest
-  that names the chain; the ETL's fourth-profile support and a
-  store-dimension refresh on every run, only from output that names its
-  chain; the API's exceptions filters; the portal's paged exceptions
-  page; each at the merge of that work into its main).
+- Pins: sim-engine b22b032, etl f77e372, api e8bad89, portal 0cb8e57
+  (the sim refuses a folder made with another chain, seed or realism
+  source and writes its files atomically; the ETL loads the quarterly
+  wage index, fails a run on an empty series and records a run before
+  the macro refresh; the API answers 503 instead of its files while a
+  configured database is not serving and names its source and date on
+  every answer; the portal passes those answers on and shows unknown
+  values as unknown).
 - The sim's library pins have one source, the sim's own
   `requirements.txt`: the sim and daily images, the daily workflow and
   the `byte-identity` rebuild install it, then the sim editable without
