@@ -7,6 +7,9 @@ refresh do not count either way."""
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
+from pathlib import Path
 
 import daily_job
 import pytest
@@ -75,3 +78,35 @@ def test_the_command_fails_after_three_failures(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(daily_job, "_query", lambda sql, params=None: rows)
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     assert daily_job.main(["macro-check"]) == daily_job.EXIT_FAILED
+
+
+def test_a_load_whose_macro_refresh_exits_1_is_still_a_green_load(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The ETL's macro command exits 1 when a source fails or a configured
+    series loads no rows; the grocery CLI records that as macro_status
+    failed and exits 0 for a good grocery load. The job must pass that on
+    as a green load step, so only macro-check's streak can fail the run.
+    The lines are the ETL's own events from such a run."""
+    stdout = "\n".join(json.dumps(event) for event in (
+        {"event": "run_started", "run_id": 7, "trigger": None},
+        {"event": "macro_refresh_finished", "macro_status": "failed", "exit_code": 1},
+        {"event": "run_finished", "run_id": 7, "status": "succeeded",
+         "macro_status": "failed"},
+    )) + "\n"
+    calls: list[tuple[str, ...]] = []
+
+    def etl(*args: str, **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(list(args), 0, stdout=stdout)
+
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.delenv("KS_RUN_TRIGGER", raising=False)
+    monkeypatch.setattr(daily_job, "_etl", etl)
+    monkeypatch.setattr(daily_job, "_chain_rules", lambda: [])
+    code = daily_job.main(["load", "--output", str(tmp_path), "--through", "2026-04-14",
+                           "--with-macro"])
+    assert code == 0
+    assert "--with-macro" in calls[0]
+    assert "run_ids=7" in output.read_text(encoding="utf-8").splitlines()
