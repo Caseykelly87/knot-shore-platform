@@ -19,9 +19,10 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine b22b032, etl f77e372, api e8bad89, portal 0cb8e57
+- Pins: sim-engine 92f09e3, etl d3df0ee, api e8bad89, portal b75d095
   (the sim refuses a folder made with another chain, seed or realism
-  source and writes its files atomically; the ETL loads the quarterly
+  source, or one with date folders and no readable manifest, and writes
+  its files atomically; the ETL loads the quarterly
   wage index, fails a macro run on an empty series and records a run
   before the macro refresh; the API answers 503 instead of its files
   while a configured database is not serving and names its source and
