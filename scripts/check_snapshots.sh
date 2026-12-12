@@ -9,7 +9,9 @@
 #                                        its offline mode replays
 #
 # Any other chain or window has no recorded manifest; the script says so
-# and exits 0. compose.yml's frozen-window-checks service runs it.
+# and exits 0. compose.yml's frozen-window-checks service runs it. The
+# byte-identity workflow compares the portal's manifest with the pinned
+# API on its bundled files on every pin change, without the stack.
 #
 #   check_snapshots.sh <api url>
 #

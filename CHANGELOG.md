@@ -64,6 +64,9 @@ pins are part of this repository, so a pin change is listed as a change.
   schema test against the stack's API and fails on a skipped test; the
   `e2e-smoke` workflow sets up Node 22 and pnpm for it (workflow patch).
 - A Windows job in the `scripts` workflow (workflow patch).
+- A `compare-portal-snapshots` job in the `byte-identity` workflow: the
+  pinned API's `export_summary_snapshots.py --check`, run on its bundled
+  files, must equal the portal's committed offline snapshots.
 
 ### Changed
 
