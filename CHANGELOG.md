@@ -84,6 +84,9 @@ pins are part of this repository, so a pin change is listed as a change.
 - Every workflow gives its token read-only contents permission by
   default (the alert job alone may write issues), and every action is
   pinned to a full commit hash with its release in a comment.
+- The `scripts` workflow audits `requirements-dev.txt` with pip-audit and
+  fails on any advisory not accepted, with a reason, in
+  `.github/pip-audit-allowlist.txt` (none today).
 - The pages the job warms and checks come from the API at run time: the
   five index pages, every store in `/summary/stores` and every
   department in `/summary/departments`. The copied list of 23 paths and
