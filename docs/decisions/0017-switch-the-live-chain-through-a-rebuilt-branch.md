@@ -1,6 +1,6 @@
 # 0017. Switch the live chain through a rebuilt Neon branch
 
-Status: accepted. The steps are in the runbook, "Switching the live chain". Builds on [0015](0015-the-chain-is-data-not-code.md), the hosting in [0008](0008-hosting-on-free-tiers.md) and the daily job in [0009](0009-daily-pipeline-design.md).
+Status: accepted, and carried out on 2026-12-10: the live database holds the knot-shore chain. The steps are in the runbook, "Switching the live chain". Builds on [0015](0015-the-chain-is-data-not-code.md), the hosting in [0008](0008-hosting-on-free-tiers.md) and the daily job in [0009](0009-daily-pipeline-design.md).
 
 ## Context
 

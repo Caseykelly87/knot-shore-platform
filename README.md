@@ -21,10 +21,11 @@ the API on Cloud Run, which reads a Neon Postgres database that this
 repository's daily job loads (see [The live pipeline](#the-live-pipeline)).
 If the API or the database is unavailable, the portal serves its bundled
 JSON fixtures, which hold the knot-shore chain, and says so on the page.
-The live database holds the reference chain until the switch the
-[runbook](docs/runbook.md#switching-the-live-chain) describes, which
-rebuilds the knot-shore history in a Neon branch and moves the live API
-and the daily job to it ([0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)).
+The live database has held the knot-shore chain since 2026-12-10, when
+its history was rebuilt in a Neon branch and the live API and the daily
+job were moved to it, as the
+[runbook](docs/runbook.md#switching-the-live-chain) describes
+([0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)).
 This repository also runs the whole pipeline locally and serves data
 produced during the run.
 
@@ -45,6 +46,8 @@ What one run of the stack produces with the default chain, `reference-8`:
 weeks of the live chain instead (see [Acceptance test](#acceptance-test)).
 
 ![Platform dashboard](docs/images/dashboard.png)
+
+_Dashboard, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
 
 ## Quick start
 
@@ -351,6 +354,8 @@ exception counts by severity.
 
 ![Dashboard](docs/images/dashboard.png)
 
+_Dashboard, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
 Each store the API lists has its own page (`/stores/1` to `/stores/8`
 for the reference chain) with its sales, departments and flags; a store
 that opens after the portal was built gets its page on the first
@@ -358,14 +363,27 @@ request, and a store that has not opened is a 404.
 
 ![Stores drilldown](docs/images/stores-drilldown.png)
 
+_Store 1 (Kirkwood), knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
+Each department has a page of the same kind (`/departments/1` to
+`/departments/10`).
+
+![Department drilldown](docs/images/department-drilldown.png)
+
+_Department 1 (Produce), knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
 The exceptions page (`/exceptions`) lists the detection flags and
 filters them by severity, store and rule.
 
 ![Exceptions](docs/images/exceptions.png)
 
+_Exceptions, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
 The about pages explain the engineering choices.
 
 ![About: engineering decisions](docs/images/about-decisions.png)
+
+_About: decisions, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
 
 ## Data contract
 
@@ -493,6 +511,8 @@ ones for every seed. `detection_quality.json` states these limits in its
 `scope` field.
 
 ![Detection quality](docs/images/detection-quality.png)
+
+_Detection quality, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._ The figures above it are the reference chain's; the page shows the knot-shore chain's own.
 
 Decision record
 [0005](docs/decisions/0005-thresholds-from-clean-store-days.md) explains
