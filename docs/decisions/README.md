@@ -13,7 +13,7 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0007](0007-one-shot-batch-regeneration.md) | One-shot batch regeneration in the compose stack (partly superseded by 0009 and 0011) |
 | [0008](0008-hosting-on-free-tiers.md) | Hosting the live system on Vercel, Cloud Run, Neon and GitHub Actions free tiers, and not on GitHub Pages |
 | [0009](0009-daily-pipeline-design.md) | The daily pipeline: one transform path, landing tables that keep duplicates, gap-fill and a non-blocking macro refresh |
-| [0010](0010-sim-on-bundled-economic-fixture.md) | The simulator stays on its bundled economic fixture |
+| [0010](0010-sim-on-bundled-economic-fixture.md) | The simulator stays on its bundled economic fixture (now its only source) |
 | [0011](0011-dbt-on-postgres.md) | dbt runs on Postgres only, granting the marts to the API's read role |
 | [0012](0012-dated-threshold-revision.md) | Detection thresholds revised from 2026-01-01, and how the drift was noticed |
 | [0013](0013-dbt-marts-are-the-serving-layer.md) | Every `/summary/*` endpoint reads a dbt mart, and says which source answered (partly supersedes 0011) |
