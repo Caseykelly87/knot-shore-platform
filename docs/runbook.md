@@ -144,25 +144,12 @@ Why a scheduler outside GitHub, and what was weighed against it, is in
 
 ### The dispatch token
 
-A fine-grained personal access token, created in GitHub under Settings,
-Developer settings, Personal access tokens, Fine-grained tokens:
-
-- Token name: `knot-shore-daily-dispatch`.
-- Resource owner: `Caseykelly87`.
-- Expiration: a custom date 90 days out. Note the date; GitHub also
-  emails before a token expires.
-- Repository access: Only select repositories, `knot-shore-platform`.
-- Repository permissions: Actions, Read and write. GitHub adds Metadata,
-  Read-only, by itself. Nothing else, and no account permissions.
-
-With Actions read and write it can do anything to this repository's
-workflow runs: start (dispatch), re-run and cancel them, read them and
-their logs, and delete runs and logs; it can also enable or disable a
-workflow. It can do nothing outside Actions on this repository, so it
-cannot read or change the code, settings or secrets. It is stored in
-one place, the scheduler job's `Authorization` header, which anyone who
-can view the job's configuration in the Google Cloud project (its
-owners and editors, or a role with `cloudscheduler.jobs.get`) can read.
+A fine-grained personal access token limited to this repository's
+workflow runs. Its exact settings, its expiry date and the date to
+rotate it by are kept in the owner's private notes, not in this
+repository. It is stored in one place, the scheduler job's
+`Authorization` header, which anyone who can view the job's
+configuration in the Google Cloud project can read.
 
 ### Set up or change the job
 
@@ -288,17 +275,16 @@ then follow "No run appears" below.
 
 ### Rotate the token
 
-Before the expiry date: create a new token with the same settings, run
-`bash scripts/setup_cloud_scheduler.sh` again and paste the new one (it
-replaces the header in place; add `--run-now` to prove it), then delete
-the old token in GitHub. If the token has already expired, the 10:07
+Before the expiry date: create a new token with the settings in the
+owner's private notes, run `bash scripts/setup_cloud_scheduler.sh`
+again and paste the new one (it replaces the header in place; add
+`--run-now` to prove it), then delete the old token in GitHub. If the token has already expired, the 10:07
 dispatch fails with 401 and the cron backup still loads the day; rotate
 the same way.
 
-The token was created about 2026-12-05 with 90 days, so it expires
-about 2027-03-05: rotate it in the week before, by 2027-02-26. GitHub
-emails the owner a week before a token expires; the dispatch alert
-("Alerts") reports the 401 if it expires anyway.
+The rotation date is in the owner's private notes. GitHub emails the
+owner a week before a token expires; the dispatch alert ("Alerts")
+reports the 401 if it expires anyway.
 
 ### Pause or remove the dispatch
 
@@ -782,8 +768,8 @@ anyone to watch the Actions tab.
   `gcloud logging read` command; run it to see that the job's attempts
   are logged under that resource. Run the script again to change the
   channel; it updates the policy in place.
-- **Dates to remember**: the dispatch token expires about 2027-03-05
-  (rotate by 2027-02-26, "Rotate the token"), and the scheduled
+- **Dates to remember**: the dispatch token's rotation date (kept in
+  the owner's private notes; "Rotate the token"), and the scheduled
   workflow is disabled 60 days after the last commit on `main` ("Re-enable
   a paused schedule" gives the command for the date).
 
