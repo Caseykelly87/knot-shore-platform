@@ -578,8 +578,9 @@ and in `ops.pipeline_runs.trigger`.
   after the portal's pages are refreshed.
 - The dbt build is incremental (no `--full-refresh`) and runs under the
   ETL's run lock, so no load can commit between two marts' watermark
-  reads; the job summary shows how long it took and dbt's pass, warning
-  and error counts.
+  reads. If the lock's session is lost during the build and a load
+  commits meanwhile, the step fails. The job summary shows how long it
+  took and dbt's pass, warning and error counts.
 - After the load and the dbt build, the job clears the portal's cached
   pages, reads the warm list from the API (the five index pages, every
   store in `/summary/stores` and every department in

@@ -616,7 +616,10 @@ def cmd_replace(args: argparse.Namespace) -> int:
 # ETL load holds the session-level run lock (src.grocery_load.RUN_LOCK_KEY)
 # for its whole run, so the build holds it too: a load started meanwhile
 # stops as busy, and the build waits for a load that is still running, up
-# to BUILD_LOCK_WAIT_SECONDS.
+# to BUILD_LOCK_WAIT_SECONDS. If the lock's session is lost during the
+# build, the server releases the lock, so the build compares the newest
+# landing load id from before the build with the one after it and fails
+# when a load committed in between.
 BUILD_LOCK_WAIT_SECONDS = 600
 BUILD_LOCK_POLL_SECONDS = 10
 # The lock's session is idle for the whole build. libpq's TCP keepalives
@@ -679,6 +682,22 @@ def _run_lock_session(key: int) -> Any:
     return _RunLock(key)
 
 
+NEWEST_LOAD_ID_SQL = (
+    "SELECT greatest("
+    "(SELECT max(load_id) FROM grocery.store_daily_metrics), "
+    "(SELECT max(load_id) FROM grocery.department_daily_metrics), "
+    "(SELECT max(load_id) FROM grocery.anomaly_flags), "
+    "(SELECT max(load_id) FROM grocery.promotions)) AS load_id"
+)
+
+
+def _newest_load_id() -> int | None:
+    """The newest load id in the grocery landing tables (None when they
+    are empty), read on a connection of its own."""
+    value = _query(NEWEST_LOAD_ID_SQL)[0]["load_id"]
+    return None if value is None else int(value)
+
+
 # dbt --vars for the build, as YAML or JSON. Only the compose stack's
 # short knot-shore mode sets it: its window holds a few weeks, and the
 # warehouse's published totals (expected_net_sales_by_chain) cover whole
@@ -717,9 +736,20 @@ def cmd_build_marts(args: argparse.Namespace) -> int:
         locked = True
         print("build-marts: holding the grocery run lock; no load can start until the "
               "build ends", flush=True)
+        before = _newest_load_id()
         code = _dbt_build(args.dbt_python)
+        locked = False
+        released = _release(lock)
         if code != 0:
             raise JobError(f"dbt build exited {code}")
+        if not released:
+            after = _newest_load_id()
+            if after != before:
+                raise JobError(
+                    f"the grocery run lock's session was lost and load {after} committed "
+                    f"during the build (the newest load before it was {before}); a mart "
+                    "may have read part of it, so the marts must be built again"
+                )
         return 0
     finally:
         try:
@@ -729,17 +759,19 @@ def cmd_build_marts(args: argparse.Namespace) -> int:
             lock.close()
 
 
-def _release(lock: Any) -> None:
-    """Release the run lock. A failure here does not decide the build's
-    result: it means the session was lost, and the server releases a
-    session's locks when the session ends, as close() then makes sure."""
+def _release(lock: Any) -> bool:
+    """Release the run lock; False when that failed. A failure means the
+    session was lost: the server releases a session's locks when the
+    session ends, as close() then makes sure, but a load may have taken
+    the lock during the build, which cmd_build_marts then checks."""
     try:
         lock.unlock()
     except JobError as exc:
         print(f"build-marts: warning: could not release the grocery run lock ({exc}); "
               "it is released when the session closes", file=sys.stderr, flush=True)
-        return
+        return False
     print("build-marts: released the grocery run lock", flush=True)
+    return True
 
 
 COUNTS_SQL = (

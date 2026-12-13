@@ -57,6 +57,14 @@ pins are part of this repository, so a pin change is listed as a change.
   command-line steps "operator" steps and keeps the dispatch token's
   settings and dates in the owner's private notes.
 
+### Fixed
+
+- `build-marts` reads the newest load id in the grocery landing tables
+  before the dbt build. If releasing the run lock fails afterwards (its
+  session was lost, so the server let the lock go during the build), it
+  reads it again and fails the step when a load committed in between,
+  instead of only warning.
+
 ### Removed
 
 - `docker/requirements-sim-engine.txt` and the README guard's check that
