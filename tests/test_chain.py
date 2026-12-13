@@ -391,7 +391,7 @@ def test_status_reports_the_chain_the_database_holds(
         return [{"store": 1, "department": 2, "flags": 3}]
 
     monkeypatch.setattr(daily_job, "_query", query)
-    assert daily_job.cmd_status(argparse.Namespace()) == 0
+    assert daily_job.cmd_status(daily_job.build_parser().parse_args(["status"])) == 0
     assert "chain_id=knot-shore" in out.read_text().splitlines()
 
 

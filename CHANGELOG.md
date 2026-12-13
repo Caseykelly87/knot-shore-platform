@@ -64,6 +64,10 @@ pins are part of this repository, so a pin change is listed as a change.
   session was lost, so the server let the lock go during the build), it
   reads it again and fails the step when a load committed in between,
   instead of only warning.
+- `status` takes the load step's run ids (`--run-ids`) and reports the
+  newest of those runs, so a load started elsewhere after this job's
+  load is not checked as this job's run by `quiet-check` and `verify`.
+  Without ids it still reports the newest run row.
 
 ### Removed
 

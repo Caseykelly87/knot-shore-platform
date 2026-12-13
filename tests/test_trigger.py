@@ -194,9 +194,61 @@ def test_status_reports_the_trigger_the_run_row_recorded(
         return [{"store": 1, "department": 2, "flags": 3}]
 
     monkeypatch.setattr(daily_job, "_query", query)
-    assert daily_job.cmd_status(argparse.Namespace()) == 0
+    assert daily_job.cmd_status(daily_job.build_parser().parse_args(["status"])) == 0
     assert "run_trigger=cloud-scheduler\n" in out.read_text(encoding="utf-8")
     assert '"trigger": "cloud-scheduler"' in capsys.readouterr().out
+
+
+def status_rows(sqls: list[tuple[str, dict[str, object] | None]]) -> Query:
+    """ops.pipeline_runs holds run 9, this job's, and run 10, started from
+    a laptop after this job's load."""
+    rows = {9: {"run_id": 9, "status": "succeeded", "macro_status": "succeeded",
+                "trigger": "cloud-scheduler", "rows_store": 8, "rows_department": 80,
+                "rows_flags": 1},
+            10: {"run_id": 10, "status": "failed", "macro_status": None,
+                 "trigger": "manual", "rows_store": 0, "rows_department": 0,
+                 "rows_flags": 0}}
+
+    def query(sql: str, params: dict[str, object] | None = None, *, write: bool = False
+              ) -> list[dict[str, Any]]:
+        if "information_schema.columns" in sql:
+            return [{"present": 1}]
+        if "max(date)" in sql:
+            return [{"d": date(2026, 1, 3)}]
+        if "SELECT chain_id" in sql:
+            return []
+        if "FROM ops.pipeline_runs" in sql:
+            sqls.append((sql, params))
+            ids = (params or {}).get("ids")
+            wanted = sorted(rows) if ids is None else sorted(set(rows) & set(ids))  # type: ignore[call-overload]
+            return [rows[wanted[-1]]] if wanted else []
+        return [{"store": 1, "department": 2, "flags": 3}]
+    return query
+
+
+def test_status_reports_this_jobs_run_not_a_newer_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    sqls: list[tuple[str, dict[str, object] | None]] = []
+    monkeypatch.setattr(daily_job, "_query", status_rows(sqls))
+    args = daily_job.build_parser().parse_args(["status", "--run-ids", "8,9"])
+    assert daily_job.cmd_status(args) == 0
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert "run_id=9" in lines and "run_status=succeeded" in lines
+    assert sqls[0][1] == {"ids": [8, 9]}
+
+
+def test_status_without_run_ids_reports_the_newest_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run by hand, with no ids, status reports the newest run row."""
+    out = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(daily_job, "_query", status_rows([]))
+    assert daily_job.cmd_status(daily_job.build_parser().parse_args(["status"])) == 0
+    assert "run_id=10" in out.read_text(encoding="utf-8").splitlines()
 
 
 @pytest.mark.parametrize(("name", "accepted"), [

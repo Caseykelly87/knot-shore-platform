@@ -34,7 +34,8 @@ Commands::
     replace --output DIR --start D --end D [--with-macro] [--trigger NAME]
                                                  backfill (re-load a range)
     build-marts --dbt-python PY                  dbt build (incremental) under the ETL's run lock
-    status                                       data through, last run, row counts (JSON)
+    status [--run-ids IDS]                       data through, this job's run (the newest of
+                                                 IDS, else the newest run), row counts (JSON)
     counts                                       row counts as one line
     clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
     warm --api-url URL                           wait for the API's /health
@@ -789,14 +790,22 @@ def _has_trigger_column() -> bool:
     ))
 
 
-def cmd_status(_: argparse.Namespace) -> int:
+def cmd_status(args: argparse.Namespace) -> int:
+    """Data through, a run row and row counts. With ``--run-ids`` (the load
+    step's ``run_ids``), the run row is the newest of those, so a load
+    started elsewhere after this job's load is not reported as this job's
+    run; without them, the newest run row."""
+    ids = [int(x) for x in args.run_ids.split(",") if x.strip()]
     through = _query("SELECT max(date) AS d FROM grocery.store_daily_metrics")[0]["d"]
     trigger_column = ', "trigger"' if _has_trigger_column() else ""
-    runs = _query(
-        "SELECT run_id, status, macro_status, business_date_from, business_date_to, "
-        f"rows_store, rows_department, rows_flags, started_at, finished_at{trigger_column} "
-        "FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1"
-    )
+    columns = ("SELECT run_id, status, macro_status, business_date_from, business_date_to, "
+               f"rows_store, rows_department, rows_flags, started_at, finished_at{trigger_column} "
+               "FROM ops.pipeline_runs ")
+    if ids:
+        runs = _query(columns + "WHERE run_id = ANY(:ids) ORDER BY run_id DESC LIMIT 1",
+                      {"ids": ids})
+    else:
+        runs = _query(columns + "ORDER BY run_id DESC LIMIT 1")
     counts = dict(_query(COUNTS_SQL)[0])
     chain = _recorded_chain()[0]
     last = None
@@ -1508,7 +1517,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--trigger", type=_trigger_name)
     marts = sub.add_parser("build-marts")
     marts.add_argument("--dbt-python", required=True)
-    sub.add_parser("status")
+    status = sub.add_parser("status")
+    status.add_argument("--run-ids", default="",
+                        help="this job's run ids (the load step's run_ids), comma separated")
     sub.add_parser("counts")
     clean = sub.add_parser("clean-day-flags")
     clean.add_argument("--output", type=Path, required=True)

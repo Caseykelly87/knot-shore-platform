@@ -306,8 +306,9 @@ jobs:
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          RUN_IDS: ${{ steps.load.outputs.run_ids }}
         run: |
-          "$ETL_PY" scripts/daily_job.py status
+          "$ETL_PY" scripts/daily_job.py status --run-ids "$RUN_IDS"
           macro=$(grep '^macro_status=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2)
           if [ "$macro" = failed ]; then
             echo "::warning::The macro refresh failed; the grocery load succeeded. ops.pipeline_runs.macro_status is 'failed'."
