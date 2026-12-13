@@ -13,6 +13,7 @@ on:
       - "tests/**"
       - "pyproject.toml"
       - "requirements-dev.txt"
+      - ".github/pip-audit-allowlist.txt"
       # tests/test_workflows.py checks the other workflows too.
       - ".github/workflows/*.yml"
   pull_request:
@@ -22,6 +23,7 @@ on:
       - "tests/**"
       - "pyproject.toml"
       - "requirements-dev.txt"
+      - ".github/pip-audit-allowlist.txt"
       # tests/test_workflows.py checks the other workflows too.
       - ".github/workflows/*.yml"
   workflow_dispatch:
@@ -40,13 +42,13 @@ jobs:
     steps:
       # The scripts' tests do not read the submodules.
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -68,18 +70,31 @@ jobs:
         shell: bash
         run: python -m pytest -q
 
+      # Fails on any known advisory in requirements-dev.txt that is not
+      # accepted, with a reason, in .github/pip-audit-allowlist.txt. The
+      # services audit their own requirements in their repositories.
+      - name: Audit the pinned tools for known vulnerabilities
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check -q pip-audit==2.10.1
+          ignored=()
+          while read -r id _; do
+            ignored+=(--ignore-vuln "$id")
+          done < <(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' .github/pip-audit-allowlist.txt)
+          pip-audit --strict -r requirements-dev.txt "${ignored[@]}"
+
   windows-tests:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip

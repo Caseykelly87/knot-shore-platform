@@ -15,6 +15,10 @@ on:
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
+# Read-only token: no job here writes to the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -34,7 +38,7 @@ jobs:
     timeout-minutes: 50
     steps:
       - name: Check out repository with submodules
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 1
@@ -49,12 +53,12 @@ jobs:
       # The knot-shore run also runs the portal's live schema test
       # against the stack's API, with the portal's own Node and pnpm.
       - name: Set up pnpm 9 for the portal's live schema test
-        uses: pnpm/action-setup@v3
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3.0.0
         with:
           version: 9
 
       - name: Set up Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: pnpm

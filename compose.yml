@@ -81,8 +81,9 @@ x-api-environment: &api-environment
 
 x-api-healthcheck: &api-healthcheck
   # The image's own check, run more often so the stack starts sooner.
-  # /health answers 503 only when no source can serve the grocery data,
-  # and urlopen raises on any non-2xx status.
+  # /health answers 503 when no source can serve the grocery data or the
+  # database is busy (starting up, too many connections), and urlopen
+  # raises on any non-2xx status.
   test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
   interval: 5s
   timeout: 5s
@@ -182,9 +183,9 @@ services:
 
   # The daily job's steps (scripts/daily_job.py, as the scheduled
   # workflow runs them) for the three business dates after the frozen
-  # window: a fresh sim folder, init, run --date, run-daily, a re-run of
-  # the last date, then the API wake-up, the portal revalidation and the
-  # check of both. It starts once the portal is up, so the api and the
+  # window: a fresh sim folder, the sim's init and one backfill over the
+  # dates (the job's generate), the load, a re-run of the last date, then
+  # the API wake-up, the portal revalidation and the check of both. It starts once the portal is up, so the api and the
   # portal see the data grow while they run. The two read-only canonical mounts
   # are for scripts/check_db_matches_canonical.py, which the acceptance
   # script runs in this image.
@@ -195,7 +196,6 @@ services:
       additional_contexts:
         sim-engine: ./services/sim-engine
         platform-scripts: ./scripts
-        platform-docker: ./docker
     environment:
       DATABASE_URL: *local-database-url
       API_BASE_URL: http://api:8000

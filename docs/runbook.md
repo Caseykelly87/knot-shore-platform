@@ -144,25 +144,12 @@ Why a scheduler outside GitHub, and what was weighed against it, is in
 
 ### The dispatch token
 
-A fine-grained personal access token, created in GitHub under Settings,
-Developer settings, Personal access tokens, Fine-grained tokens:
-
-- Token name: `knot-shore-daily-dispatch`.
-- Resource owner: `Caseykelly87`.
-- Expiration: a custom date 90 days out. Note the date; GitHub also
-  emails before a token expires.
-- Repository access: Only select repositories, `knot-shore-platform`.
-- Repository permissions: Actions, Read and write. GitHub adds Metadata,
-  Read-only, by itself. Nothing else, and no account permissions.
-
-With Actions read and write it can do anything to this repository's
-workflow runs: start (dispatch), re-run and cancel them, read them and
-their logs, and delete runs and logs; it can also enable or disable a
-workflow. It can do nothing outside Actions on this repository, so it
-cannot read or change the code, settings or secrets. It is stored in
-one place, the scheduler job's `Authorization` header, which anyone who
-can view the job's configuration in the Google Cloud project (its
-owners and editors, or a role with `cloudscheduler.jobs.get`) can read.
+A fine-grained personal access token limited to this repository's
+workflow runs. Its exact settings, its expiry date and the date to
+rotate it by are kept in the owner's private notes, not in this
+repository. It is stored in one place, the scheduler job's
+`Authorization` header, which anyone who can view the job's
+configuration in the Google Cloud project can read.
 
 ### Set up or change the job
 
@@ -288,17 +275,16 @@ then follow "No run appears" below.
 
 ### Rotate the token
 
-Before the expiry date: create a new token with the same settings, run
-`bash scripts/setup_cloud_scheduler.sh` again and paste the new one (it
-replaces the header in place; add `--run-now` to prove it), then delete
-the old token in GitHub. If the token has already expired, the 10:07
+Before the expiry date: create a new token with the settings in the
+owner's private notes, run `bash scripts/setup_cloud_scheduler.sh`
+again and paste the new one (it replaces the header in place; add
+`--run-now` to prove it), then delete the old token in GitHub. If the token has already expired, the 10:07
 dispatch fails with 401 and the cron backup still loads the day; rotate
 the same way.
 
-The token was created about 2026-12-05 with 90 days, so it expires
-about 2027-03-05: rotate it in the week before, by 2027-02-26. GitHub
-emails the owner a week before a token expires; the dispatch alert
-("Alerts") reports the 401 if it expires anyway.
+The rotation date is in the owner's private notes. GitHub emails the
+owner a week before a token expires; the dispatch alert ("Alerts")
+reports the 401 if it expires anyway.
 
 ### Pause or remove the dispatch
 
@@ -385,10 +371,10 @@ should read, so a later deploy keeps the API where the switch left it.
 
 Who does what: steps marked **owner** handle a connection string or a
 password and are done by the owner in the Neon, GitHub or Google Cloud
-console. Steps marked **agent** pass only names, flags and non-secret
-values and can be run by the owner's terminal agent, signed in to `gh`
-and `gcloud` as the owner. No connection string passes through the
-agent: the backfill runs as a dispatch of this repository's workflow,
+console. Steps marked **operator** pass only names, flags and
+non-secret values and are run from the command line, signed in to `gh`
+and `gcloud` as the owner. No connection string passes through that
+shell: the backfill runs as a dispatch of this repository's workflow,
 which reads the branch's URL from a GitHub environment secret, rather
 than as a local command, which would need the URL in the shell running
 it.
@@ -447,7 +433,7 @@ expect the load and the build to take longer, within the job's hour.
 
 ### 2. Point a cutover environment at the branch
 
-1. **agent:** create the environment and its variables.
+1. **operator:** create the environment and its variables.
 
    ```bash
    gh api -X PUT repos/Caseykelly87/knot-shore-platform/environments/cutover
@@ -457,7 +443,7 @@ expect the load and the build to take longer, within the job's hour.
 
 2. **owner:** GitHub, the repository, Settings, Environments, `cutover`,
    add the secret `DATABASE_URL_DIRECT` with the branch's direct URL.
-3. **agent:** check the names are there (the commands print names, not
+3. **operator:** check the names are there (the commands print names, not
    values): `KS_CHAIN` and `KS_READ_ROLE` as variables,
    `DATABASE_URL_DIRECT` as the secret. Without `KS_READ_ROLE` the
    build does not grant the marts to the API's role, and step 5.3 shows
@@ -468,7 +454,7 @@ expect the load and the build to take longer, within the job's hour.
    gh secret list --env cutover --repo Caseykelly87/knot-shore-platform
    ```
 
-### 3. Build the knot-shore history in the branch (agent)
+### 3. Build the knot-shore history in the branch (operator)
 
 ```bash
 gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform \
@@ -495,7 +481,7 @@ cancelled, dispatch it again.
 gh run list --workflow daily-pipeline.yml --repo Caseykelly87/knot-shore-platform --limit 3
 ```
 
-### 4. Pin the live API to the secret version it reads (agent)
+### 4. Pin the live API to the secret version it reads (operator)
 
 The API's Deploy workflow gives the service
 `DATABASE_URL=DATABASE_URL:<version>`, where the version is the API
@@ -546,7 +532,7 @@ on the same day.
    is the value the API already reads, so `<API_BASE_URL>/health` still
    says `chain_id: reference-8`.
 
-### 5. Check the branch through a second API revision (agent, after one owner step)
+### 5. Check the branch through a second API revision (operator, after one owner step)
 
 From here until step 6.5, merge nothing to the API's `main`: the
 revision below takes no traffic, which holds all traffic on the step 4
@@ -555,7 +541,7 @@ serves nothing and that 6.5 would send traffic to.
 
 1. **owner:** Google Cloud console, Secret Manager, create the secret
    `DATABASE_URL_CUTOVER` with the branch's pooled read-only URL.
-2. **agent:** let the API's runtime account read it, and deploy a
+2. **operator:** let the API's runtime account read it, and deploy a
    revision that reads it and takes no traffic.
 
    ```bash
@@ -568,7 +554,7 @@ serves nothing and that 6.5 would send traffic to.
    ```
 
    The last command lists the tag's URL, `https://cutover---<service host>`.
-3. **agent:** check it. `/health` must say `mode: database`,
+3. **operator:** check it. `/health` must say `mode: database`,
    `served_from: mart`, `chain_id: knot-shore` and the end date as
    `data_through`; `/summary/stores` must list the stores open by then
    (26 from 2026-10-19 to 2027-03-14) and `/summary/stores/<an unopened
@@ -585,11 +571,11 @@ Start after the day's runs have finished (the dispatch at 10:07 UTC and
 the cron at 11:23 UTC). Nothing live changes until 6.5; 6.5 and 6.6 go
 back to back.
 
-1. **agent:** if the branch is behind yesterday, run step 3's command
+1. **operator:** if the branch is behind yesterday, run step 3's command
    with `-f target=cutover` only, and wait for it. This must come
    before the pause: the workflow skips every run, a cutover run too,
    while `LIVE_PIPELINE_ENABLED` is not `true`.
-2. **agent:** pause the job, wait until no run is in flight, then set
+2. **operator:** pause the job, wait until no run is in flight, then set
    its chain. The pause stops only runs that have not started: GitHub
    has started a scheduled run hours after its cron time, and such a
    run could still write the old branch after 6.3 records its last run.
@@ -614,7 +600,7 @@ back to back.
      `SELECT max(run_id) AS last_run FROM ops.pipeline_runs;` and write
      the number down. Rollback checks that nothing wrote the old branch
      after the switch.
-4. **agent:** find the new version's number (call it M; it must be
+4. **operator:** find the new version's number (call it M; it must be
    greater than N), deploy a revision that reads it with no traffic,
    check it as in step 5.3, and only then set the API's variable to M so
    every later deploy reads it.
@@ -634,7 +620,7 @@ back to back.
    corrected version and this step is repeated with its number. If the
    switch stops here, the variable still names N, so a later Deploy run
    keeps the API on the old branch. Nothing live has changed yet.
-5. **agent:** the switch. This command moves the live API to the
+5. **operator:** the switch. This command moves the live API to the
    branch, and it is the only one that does:
 
    ```bash
@@ -645,7 +631,7 @@ back to back.
    Check `<API_BASE_URL>/health`: `chain_id: knot-shore`. Traffic now
    follows the latest revision again, and a Deploy run reads M, so
    merges to the API's `main` are safe from here.
-6. **agent:** at once, resume and run the job:
+6. **operator:** at once, resume and run the job:
    `gh variable set LIVE_PIPELINE_ENABLED --body true --repo Caseykelly87/knot-shore-platform`,
    then `gh workflow run daily-pipeline.yml --repo Caseykelly87/knot-shore-platform`.
    Until its revalidation step finishes, the portal mixes the chains:
@@ -669,7 +655,7 @@ was made: the API's variable back to N, and traffic to a revision pinned
 to N. The job then fills the reference-8 dates missed in between. Merge
 nothing to the API's `main` from step 3 to step 4.
 
-1. **agent:** pause the job, wait until no run is in flight (the two
+1. **operator:** pause the job, wait until no run is in flight (the two
    `gh run list` commands of 6.2 both print nothing), then set the chain
    back:
    `gh variable set LIVE_PIPELINE_ENABLED --body false --repo Caseykelly87/knot-shore-platform`,
@@ -683,7 +669,7 @@ nothing to the API's `main` from step 3 to step 4.
      the switch: look at `SELECT run_id, started_at, status, detail FROM
      ops.pipeline_runs WHERE run_id > <that number> ORDER BY run_id;`
      before going on.
-3. **agent:** deploy a revision pinned to N with no traffic, check it,
+3. **operator:** deploy a revision pinned to N with no traffic, check it,
    then set the API's variable back to N:
 
    ```bash
@@ -695,7 +681,7 @@ nothing to the API's `main` from step 3 to step 4.
 
    `/health` must say `chain_id: reference-8` (or `null` if the old
    branch's runs predate the chain column) before the variable is set.
-4. **agent:** the rollback, then at once resume and run the job with no
+4. **operator:** the rollback, then at once resume and run the job with no
    dates (it loads the missed dates and revalidates the portal; the
    portal mixes the chains until it has):
 
@@ -782,8 +768,8 @@ anyone to watch the Actions tab.
   `gcloud logging read` command; run it to see that the job's attempts
   are logged under that resource. Run the script again to change the
   channel; it updates the policy in place.
-- **Dates to remember**: the dispatch token expires about 2027-03-05
-  (rotate by 2027-02-26, "Rotate the token"), and the scheduled
+- **Dates to remember**: the dispatch token's rotation date (kept in
+  the owner's private notes; "Rotate the token"), and the scheduled
   workflow is disabled 60 days after the last commit on `main` ("Re-enable
   a paused schedule" gives the command for the date).
 
@@ -914,8 +900,9 @@ that succeeds replaces the failed one as the last run.
 - `landing`: at least one mart is not, so summaries are computed from the
   landing tables at request time. The figures are the same (the platform
   compares them on every acceptance run) but the queries are heavier and
-  the answers are not cached, so a busy database is more likely to answer
-  503 with `Retry-After`.
+  each answer is reused for at most 60 seconds per API instance
+  (`LANDING_TTL_SECONDS` in the API), so a busy database is more likely
+  to answer 503 with `Retry-After`.
 - `fixture`: the API is not serving its database at all; see "When the
   portal shows fixtures".
 
@@ -1026,6 +1013,18 @@ The simulator's calendar ends at 2030-12-31, so the job can generate
 business dates through then and no later; `daily_job.py generate`
 refuses a later date by name. Running past it needs a longer calendar in
 the simulator and a new pin.
+
+## The local stack stops at sim-engine with "holds date folders but its manifest.json is missing or unreadable"
+
+That sim service's volume (`sim-output` for seed 42, `sim-output-seed43`
+for the holdout) has date folders but lost the manifest that says which
+chain, seed and realism source made them, so the sim refuses to add to
+it (exit 2). Remove that volume (`docker volume rm
+knot-shore-platform_sim-output`, or `docker compose down -v` for all of
+them) and start the stack again, or, if the folders are known to be
+right, run that service's `init` and `backfill` once by hand with
+`--rebuild-manifest`. Nothing else in this repository runs the sim on a
+folder it did not just create.
 
 ## Re-enable a paused schedule
 

@@ -8,6 +8,66 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- A `compare-portal-snapshots` job in the `byte-identity` workflow: the
+  pinned API's `export_summary_snapshots.py --check`, run on its bundled
+  files, must equal the portal's committed offline snapshots.
+- `.mailmap`, which shows the owner's older commit addresses under one
+  identity.
+- Tests for the `plan` command's date limits, for a load whose macro
+  command exits 1, and for the API's not-serving 503 on the warm list
+  and in `verify`.
+
+### Changed
+
+- Pins: sim-engine 9dee153, etl d3df0ee, api e8bad89, portal b75d095
+  (the sim's init, run and backfill refuse a folder made with another
+  chain, seed or realism source, or one with date folders and no
+  readable manifest, and the sim writes its files atomically; the ETL
+  loads the quarterly wage index, fails a macro run on an empty series
+  and records a run before the macro refresh; the API answers 503
+  instead of its files while a configured database is not serving and
+  names its source and date on every answer; the portal passes those
+  answers on and shows unknown values as unknown).
+- A sim output folder is tied to the chain, seed and realism source its
+  `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
+  `backfill` into a folder made with others. The daily job, the daily
+  rehearsal and `check_byte_identity.sh --rebuild` always write to a
+  fresh folder per chain and seed, so they are unaffected. A compose
+  volume reused after a change of `KS_CHAIN` or of the sim pin now stops
+  the stack at `sim-engine` instead of keeping old dates; `docker
+  compose down -v` starts afresh.
+- The ETL's revision 0006 adds `raw.dim_series.frequency`; the job's
+  `migrate` step applies it.
+- The sim's library pins have one source, the sim's own
+  `requirements.txt`: the sim and daily images, the daily workflow and
+  the `byte-identity` rebuild install it, then the sim editable without
+  dependencies.
+- Every workflow gives its token read-only contents permission by
+  default (the alert job alone may write issues), and every action is
+  pinned to a full commit hash with its release in a comment.
+- The `scripts` workflow audits `requirements-dev.txt` with pip-audit and
+  fails on any advisory not accepted, with a reason, in
+  `.github/pip-audit-allowlist.txt` (none today).
+- The acceptance script checks that the rehearsal warmed as many pages
+  as the API lists.
+- README: the live chain is knot-shore since 2026-12-10, and the
+  screenshots are of that chain, each captioned with chain and window.
+  Decision records 0004, 0007, 0010, 0013 and 0014 say what later work
+  changed; 0017 records the switch. The runbook calls the switch's
+  command-line steps "operator" steps and keeps the dispatch token's
+  settings and dates in the owner's private notes.
+
+### Removed
+
+- `docker/requirements-sim-engine.txt` and the README guard's check that
+  compared it with the sim image.
+
+## [2.1.0] - 2026-12-10
+
+The changes since 1.2.0, released as 1.3.0, 1.4.0, 2.0.0 and 2.1.0.
+
+### Added
+
 - `KS_CHAIN` chooses the chain everywhere in this repository. The compose
   stack reads it with `KS_WINDOW_START`, `KS_WINDOW_DAYS`,
   `KS_WINDOW_END`, `KS_REHEARSAL_THROUGH` and `KS_DBT_VARS` (defaults: the
@@ -27,7 +87,7 @@ pins are part of this repository, so a pin change is listed as a change.
   after it, that the trade areas count only the listed stores on both
   API instances, that `/health` names the chain and that an unopened
   store's page is a 404. The `e2e-smoke` workflow runs it after the
-  reference run (workflow patch).
+  reference run.
 - `rehearsal_figures.py openings`, `store`, `trade-areas` and `chain`,
   which the rehearsal uses for those checks in both modes.
 - `scripts/check_snapshots.sh` and `docker/snapshots/reference-8/manifest.json`:
@@ -36,9 +96,8 @@ pins are part of this repository, so a pin change is listed as a change.
   knot-shore).
 - `check_byte_identity.sh --rebuild` builds both chains' canonical files
   from the pinned sim and ETL and compares each with its committed copy;
-  the `byte-identity` workflow runs it as a second job (workflow patch).
-- A `cutover` target for a manual run of the daily workflow (workflow
-  patch): it loads and builds the database of the GitHub environment
+  the `byte-identity` workflow runs it as a second job.
+- A `cutover` target for a manual run of the daily workflow: it loads and builds the database of the GitHub environment
   `cutover` and touches nothing live. The runbook's "Switching the live
   chain" and decision record 0017 describe the cut-over that uses it:
   the live API is pinned to its secret version first (the API
@@ -54,16 +113,16 @@ pins are part of this repository, so a pin change is listed as a change.
 - `daily_job.py quiet-check`: a scheduled run with nothing to load,
   while the API's `/health` says `on_target: true`, the run before it
   succeeded and every mart is current, skips the dbt build and the
-  warm-up and still checks the pages (workflow patch).
+  warm-up and still checks the pages.
 - An `alert` job in the daily workflow opens an issue, or comments on
-  the open one, when a run fails (workflow patch).
+  the open one, when a run fails.
 - `scripts/setup_scheduler_alert.sh`: a Cloud Monitoring alert, set up
   by the owner, that emails when an attempt of the Cloud Scheduler
   dispatch fails (a disabled workflow, an expired token).
 - `scripts/acceptance.sh --chain knot-shore` runs the portal's live
   schema test against the stack's API and fails on a skipped test; the
-  `e2e-smoke` workflow sets up Node 22 and pnpm for it (workflow patch).
-- A Windows job in the `scripts` workflow (workflow patch).
+  `e2e-smoke` workflow sets up Node 22 and pnpm for it.
+- A Windows job in the `scripts` workflow.
 
 ### Changed
 
@@ -82,7 +141,7 @@ pins are part of this repository, so a pin change is listed as a change.
   and needs `--api-url`. The step's limit is 20 minutes (14.4 minutes
   worst case at 49 pages; the arithmetic is in the workflow).
 - The job summary shows the environment, `KS_CHAIN`, the chain the
-  database holds and the number of pages warmed (workflow patch).
+  database holds and the number of pages warmed.
 - `check_byte_identity.sh` no longer compares the ETL's canonical files
   with the API's fixtures, which now hold different chains; without
   options it checks that each set is complete. The API's copy of the
@@ -105,15 +164,15 @@ pins are part of this repository, so a pin change is listed as a change.
   page again, for at most two rounds, instead of clearing every page.
   A page from the database with another date still leads to a re-clear.
   The revalidate step writes its recovery rounds; its limit is 30
-  minutes, sized for 355 pages (workflow patch).
+  minutes, sized for 355 pages.
 - The daily workflow keeps one backup cron (11:23 UTC), restores the
   sim, ETL and dbt environments from the Actions cache keyed on their
   requirement files, and runs the sim's `init` on a run with nothing to
-  load, so the ETL refreshes the store dimension (workflow patch).
+  load, so the ETL refreshes the store dimension.
 - `daily_job.py generate` without `--start` and `--end` writes only the
   sim's dimension files (`init`).
 - The `scripts` workflow also runs when any workflow file changes, since
-  its tests check the workflows (workflow patch).
+  its tests check the workflows.
 - Runbook: wait for runs in flight after pausing the job in the switch
   and the rollback; set `DATABASE_URL_SECRET_VERSION` only after the
   tagged revision checks out; alerts and dated reminders for the token

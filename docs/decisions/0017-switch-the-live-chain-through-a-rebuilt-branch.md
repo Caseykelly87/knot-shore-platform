@@ -1,6 +1,6 @@
 # 0017. Switch the live chain through a rebuilt Neon branch
 
-Status: accepted. The steps are in the runbook, "Switching the live chain". Builds on [0015](0015-the-chain-is-data-not-code.md), the hosting in [0008](0008-hosting-on-free-tiers.md) and the daily job in [0009](0009-daily-pipeline-design.md).
+Status: accepted, and carried out on 2026-12-10: the live database holds the knot-shore chain. The steps are in the runbook, "Switching the live chain". Builds on [0015](0015-the-chain-is-data-not-code.md), the hosting in [0008](0008-hosting-on-free-tiers.md) and the daily job in [0009](0009-daily-pipeline-design.md).
 
 ## Context
 
@@ -13,7 +13,7 @@ Three ways were possible: reload the production database in place; create a seco
 Build the knot-shore history in a Neon branch of production, check it through an API revision that takes no traffic, then point the live settings at the branch:
 
 - The branch is a copy of production (schemas, roles and their passwords, grants, macro series). Its grocery tables, run log and marts are cleared by one SQL script before the load, so the chain guards see an empty database.
-- The history is built by this repository's own workflow, dispatched with `target=cutover`: a GitHub environment that holds the branch's direct URL and `KS_CHAIN=knot-shore`. That run migrates, generates, loads and builds, and touches nothing live. The connection strings are entered by the owner in the GitHub and Google Cloud consoles; the commands an agent runs carry only names and flags.
+- The history is built by this repository's own workflow, dispatched with `target=cutover`: a GitHub environment that holds the branch's direct URL and `KS_CHAIN=knot-shore`. That run migrates, generates, loads and builds, and touches nothing live. The connection strings are entered by the owner in the GitHub and Google Cloud consoles; the commands the operator runs carry only names and flags.
 - A Cloud Run revision tagged `cutover`, with no traffic, reads the branch through its own secret, so the API's answers on the new data are checked before anyone sees them.
 - Cloud Run reads a secret environment variable when each instance starts, and the API scales to zero, so with the Deploy workflow's `DATABASE_URL:latest` a new secret version would reach the live API at its next cold start. Before the switch the live API is therefore pinned to the version number it reads, through the API repository's variable `DATABASE_URL_SECRET_VERSION`, which the Deploy workflow passes instead of `latest`. Adding the new database's version then changes nothing live, and the variable is moved with each traffic move so a later deploy keeps the API where it is.
 - The switch is one command: traffic moves to a revision deployed with the new version's number, after that revision was checked through its own tag. The job's settings (GitHub `DATABASE_URL_DIRECT`, the production environment's `KS_CHAIN`) are changed while the job is paused, and the job runs at once after the switch to revalidate the portal; until it has, cached pages show the old chain and newly rendered ones the new.

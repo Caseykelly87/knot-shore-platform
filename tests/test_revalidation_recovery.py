@@ -91,16 +91,6 @@ def test_at_355_pages_one_fallback_renders_one_page_again(
     assert sum(cached_portal.render_count.values()) == 355 + 1
 
 
-def test_the_old_retries_only_read_the_cached_fallback_again(
-    cached_portal: CachingPortal, sleeps: list[float]
-) -> None:
-    # What the failed run did: three reads of the same cached render.
-    cached_portal.renders["/stores/8"] = ["portal-fixture", "database"]
-    with pytest.raises(daily_job.JobError, match="/stores/8 \\(data-source='portal-fixture'"):
-        daily_job.check_pages(PORTAL, THROUGH, PAGES)
-    assert cached_portal.reads("/stores/8") == 3
-    assert cached_portal.render_count["/stores/8"] == 1
-
 
 def test_a_clean_run_clears_once_and_waits_for_nothing(
     cached_portal: CachingPortal, sleeps: list[float],

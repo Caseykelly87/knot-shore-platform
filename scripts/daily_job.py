@@ -92,9 +92,9 @@ BUSINESS_TIMEZONE = ZoneInfo("America/Chicago")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ETL_DIR = Path(os.environ.get("ETL_DIR") or REPO_ROOT / "services" / "etl").resolve()
 SIM_PYTHON = os.environ.get("SIM_PYTHON") or "python3"
-# The sim's realism layer uses a database only when this is set. The
-# daily load must use the bundled economic fixture, so it is removed from
-# the sim's environment.
+# The sim's realism layer reads only its bundled economic fixture; it
+# ignores this setting and logs a warning when it is set. The job removes
+# it from the sim's environment so that warning never appears in a run.
 SIM_DATABASE_ENV = "KNOT_SHORE_DB_URL"
 
 # The chain is data: the sim reads its stores, their open dates and the

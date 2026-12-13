@@ -6,7 +6,9 @@ name: byte-identity
 # and the tables the API reads match the ETL's migrations and marts.
 # Rebuilt: the ETL commits the reference-8 chain's canonical files and
 # the API bundles the knot-shore chain's; each set must equal a fresh
-# build of its own chain from the pinned sim and ETL.
+# build of its own chain from the pinned sim and ETL. Snapshots: the
+# portal's offline pages replay the API's /summary answers, which must
+# equal a fresh export from the pinned API on its bundled files.
 on:
   push:
     branches: [dev, main]
@@ -15,6 +17,10 @@ on:
     branches: [dev, main]
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
+
+# Read-only token: no job here writes to the repository.
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,7 +32,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Check out repository with submodules
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 1
@@ -53,28 +59,29 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository with submodules
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 1
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: |
-            docker/requirements-sim-engine.txt
+            services/sim-engine/requirements.txt
             services/etl/requirements.txt
 
-      # The sim with the pins the canonical files were made with, and the
+      # The sim with the runtime pins in its requirements.txt, and the
       # ETL's runtime pins, as the daily workflow installs them.
       - name: Install the sim and the ETL
         shell: bash
         run: |
           python -m venv .venv-sim
-          .venv-sim/bin/pip install --disable-pip-version-check -q -e services/sim-engine -r docker/requirements-sim-engine.txt
+          .venv-sim/bin/pip install --disable-pip-version-check -q -r services/sim-engine/requirements.txt
+          .venv-sim/bin/pip install --disable-pip-version-check -q --no-deps -e services/sim-engine
           python -m venv .venv-etl
           .venv-etl/bin/pip install --disable-pip-version-check -q -r services/etl/requirements.txt
 
@@ -85,3 +92,37 @@ jobs:
           ETL_PYTHON: ${{ github.workspace }}/.venv-etl/bin/python
           LOG_FORMAT: json
         run: bash scripts/check_byte_identity.sh --rebuild
+
+  # The portal's committed snapshots of the API's /summary answers
+  # (knot-shore, 2024-01-01 to 2025-12-31) against a fresh export by the
+  # pinned API's own script, run in this process on the API's bundled
+  # files: no database, no Docker. --check writes nothing and exits 1 on
+  # any difference. It runs from the API folder because the API finds its
+  # bundled files relative to it.
+  compare-portal-snapshots:
+    runs-on: ubuntu-latest
+    # The export took 25 s on two cores; the install about a minute.
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository with submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/api/requirements-dev.txt
+
+      - name: Install the API
+        shell: bash
+        run: python -m pip install --disable-pip-version-check -q -r services/api/requirements-dev.txt
+
+      - name: Compare the portal's snapshots with a fresh export from the API
+        shell: bash
+        working-directory: services/api
+        run: python scripts/export_summary_snapshots.py --out ../portal/fixtures/api-snapshots --check

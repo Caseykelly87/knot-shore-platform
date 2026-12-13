@@ -14,19 +14,18 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install the package editable so knot_shore stays under src/ next to
-# seed_data/. The realism layer finds its bundled economic fixture by a
-# path relative to the package; a regular install moves the package into
-# site-packages and breaks that lookup.
-#
-# pyproject.toml only sets lower bounds. The numeric libraries are pinned
-# here to the versions the committed canonical files were generated with,
-# so a fresh build produces the same CSVs.
-COPY pyproject.toml ./
+# The sim's own requirements.txt pins its runtime libraries (pyproject.toml
+# sets lower bounds only); it is the one list, installed here, in the
+# daily image and in both workflows that run the sim. Then the package,
+# editable and without dependencies, so knot_shore stays under src/ next
+# to seed_data/: the realism layer finds its bundled economic fixture by
+# a path relative to the package, and a regular install moves the
+# package into site-packages and breaks that lookup.
+COPY requirements.txt pyproject.toml ./
 COPY src ./src
 COPY seed_data ./seed_data
-RUN pip install --no-cache-dir -e . \
-    numpy==2.5.5 pandas==3.1.1 pyarrow==26.0.1 structlog==26.1.0
+RUN pip install --no-cache-dir -r requirements.txt \
+ && pip install --no-cache-dir --no-deps -e .
 
 # Run as a non-root user. The mount points are created and chowned here
 # because an empty named volume takes the ownership of the image
@@ -41,9 +40,11 @@ USER appuser
 # init writes the chain's dimensions (every store, open or not), the
 # calendar and the promotion schedule; backfill writes one folder per
 # date under daily/YYYY/MM/DD/, with rows for the stores open that day.
-# Both skip files that already exist, so on a reused volume this run
-# changes nothing. KNOT_SHORE_DB_URL is not set, so realism comes from
-# the bundled fixture. KS_CHAIN, KS_WINDOW_START and KS_WINDOW_DAYS
+# Both skip files that already exist, so on a reused volume made with the
+# same chain and seed this run changes nothing; a volume whose manifest
+# names another chain, seed or realism source is refused (exit 2), and
+# `docker compose down -v` starts afresh. Realism comes from the bundled
+# fixture, the sim's only source. KS_CHAIN, KS_WINDOW_START and KS_WINDOW_DAYS
 # choose the chain and the window; the defaults are the reference run.
 CMD python -m knot_shore init --chain "${KS_CHAIN:-reference-8}" --seed 42 --output /data/sim-output \
  && python -m knot_shore backfill --chain "${KS_CHAIN:-reference-8}" --seed 42 \

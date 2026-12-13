@@ -3,6 +3,7 @@ other check noticing."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
@@ -160,7 +161,7 @@ def test_a_quiet_scheduled_run_skips_only_the_build_and_the_warm_up() -> None:
 def test_the_environments_come_from_a_cache_keyed_on_what_they_install() -> None:
     text = daily()
     cache = step_block(text, "Restore the sim, ETL and dbt environments")
-    for name in ("docker/requirements-sim-engine.txt", "services/sim-engine/requirements.txt",
+    for name in ("services/sim-engine/requirements.txt",
                  "services/sim-engine/pyproject.toml", "services/etl/requirements.txt",
                  "services/etl/requirements-warehouse.txt",
                  "steps.python.outputs.python-version"):
@@ -183,3 +184,17 @@ def test_the_knot_shore_acceptance_has_node_and_pnpm_for_the_portal_test() -> No
     assert e2e.index("uses: pnpm/action-setup") < e2e.index(
         "run: bash scripts/acceptance.sh --chain knot-shore")
     assert "node-version: 22" in e2e
+
+
+def test_every_workflow_has_a_read_only_default_token_and_pinned_actions() -> None:
+    """Each workflow sets its token's default permissions, and every action
+    is pinned to a full commit hash, so a moved tag cannot change what runs
+    beside the database URL or the dispatch token."""
+    pinned = re.compile(r"^\s*(?:- )?uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v[\d.]+$")
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        text = path.read_text(encoding="utf-8")
+        assert "\npermissions:\n  contents: read\n" in text, path.name
+        uses = [line for line in text.splitlines() if "uses:" in line]
+        assert uses, path.name
+        for line in uses:
+            assert pinned.match(line), f"{path.name}: {line.strip()}"

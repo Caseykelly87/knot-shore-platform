@@ -21,10 +21,11 @@ the API on Cloud Run, which reads a Neon Postgres database that this
 repository's daily job loads (see [The live pipeline](#the-live-pipeline)).
 If the API or the database is unavailable, the portal serves its bundled
 JSON fixtures, which hold the knot-shore chain, and says so on the page.
-The live database holds the reference chain until the switch the
-[runbook](docs/runbook.md#switching-the-live-chain) describes, which
-rebuilds the knot-shore history in a Neon branch and moves the live API
-and the daily job to it ([0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)).
+The live database has held the knot-shore chain since 2026-12-10, when
+its history was rebuilt in a Neon branch and the live API and the daily
+job were moved to it, as the
+[runbook](docs/runbook.md#switching-the-live-chain) describes
+([0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)).
 This repository also runs the whole pipeline locally and serves data
 produced during the run.
 
@@ -46,6 +47,8 @@ weeks of the live chain instead (see [Acceptance test](#acceptance-test)).
 
 ![Platform dashboard](docs/images/dashboard.png)
 
+_Dashboard, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
 ## Quick start
 
 You need Git and Docker with Compose v2 (the `docker compose` command).
@@ -62,9 +65,11 @@ first. Then open `http://localhost:3000` for the portal and
 
 `docker compose down` stops the stack and keeps the data volumes.
 `docker compose down -v` also deletes them, so the next `up` regenerates
-everything. Run `down -v` after you change a submodule pin: the sim
-engine skips dates whose folder already exists, so an old volume would
-otherwise keep serving old data.
+everything. Run `down -v` after you change a submodule pin or
+`KS_CHAIN`: the sim engine skips dates whose folder already exists, so
+an old volume would keep serving old data, and it refuses (exit 2) a
+volume whose manifest names another chain, seed or realism source, so
+sim-engine stops the stack until the volume is removed.
 
 ## Acceptance test
 
@@ -351,6 +356,8 @@ exception counts by severity.
 
 ![Dashboard](docs/images/dashboard.png)
 
+_Dashboard, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
 Each store the API lists has its own page (`/stores/1` to `/stores/8`
 for the reference chain) with its sales, departments and flags; a store
 that opens after the portal was built gets its page on the first
@@ -358,14 +365,27 @@ request, and a store that has not opened is a 404.
 
 ![Stores drilldown](docs/images/stores-drilldown.png)
 
+_Store 1 (Kirkwood), knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
+Each department has a page of the same kind (`/departments/1` to
+`/departments/10`).
+
+![Department drilldown](docs/images/department-drilldown.png)
+
+_Department 1 (Produce), knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
 The exceptions page (`/exceptions`) lists the detection flags and
 filters them by severity, store and rule.
 
 ![Exceptions](docs/images/exceptions.png)
 
+_Exceptions, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
+
 The about pages explain the engineering choices.
 
 ![About: engineering decisions](docs/images/about-decisions.png)
+
+_About: decisions, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._
 
 ## Data contract
 
@@ -493,6 +513,8 @@ ones for every seed. `detection_quality.json` states these limits in its
 `scope` field.
 
 ![Detection quality](docs/images/detection-quality.png)
+
+_Detection quality, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offline build, which replays the API's answers for that window._ The figures above it are the reference chain's; the page shows the knot-shore chain's own.
 
 Decision record
 [0005](docs/decisions/0005-thresholds-from-clean-store-days.md) explains
@@ -635,9 +657,9 @@ contracts moves the pins together.
 | Workflow | What it checks | Local equivalent |
 |---|---|---|
 | `e2e-smoke` | Builds and runs the stack and checks the database, the marts, the API, the portal and the marts' access and content as described under [Acceptance test](#acceptance-test), for the reference chain and then for a short knot-shore window, where it also runs the portal's live schema test against the stack's API (needs Node 22 and pnpm) | `bash scripts/acceptance.sh` and `bash scripts/acceptance.sh --chain knot-shore` |
-| `byte-identity` | Both canonical file sets are complete and the portal's copy of the API's `openapi.json` equals the API's; the constants the API copies from the ETL still match; the API's read models match the ETL's migrations, the marts' dbt contracts and `marts.mart_builds`; and, rebuilt from the pinned sim and ETL (about two minutes), the reference chain's files equal the ETL's and the knot-shore chain's equal the API's | `bash scripts/check_byte_identity.sh [--rebuild]`, `python3 services/api/scripts/check_etl_contract.py services/etl` and `python3 scripts/check_schema_contract.py` |
-| `readme-guard` | This README's rule names, counts, window and about links, the default window in compose and the Dockerfiles, the API paths and the sim pins, against the pinned services | `python3 scripts/check_platform_readme.py` |
-| `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database), on Ubuntu and on Windows with Git Bash; it also runs when any workflow file changes, since the tests check the workflows | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy` and `python -m pytest` |
+| `byte-identity` | Both canonical file sets are complete and the portal's copy of the API's `openapi.json` equals the API's; the constants the API copies from the ETL still match; the API's read models match the ETL's migrations, the marts' dbt contracts and `marts.mart_builds`; and, rebuilt from the pinned sim and ETL (about two minutes), the reference chain's files equal the ETL's and the knot-shore chain's equal the API's; and the portal's offline snapshots equal a fresh export from the pinned API | `bash scripts/check_byte_identity.sh [--rebuild]`, `python3 services/api/scripts/check_etl_contract.py services/etl`, `python3 scripts/check_schema_contract.py` and, in `services/api`, `python scripts/export_summary_snapshots.py --out ../portal/fixtures/api-snapshots --check` |
+| `readme-guard` | This README's rule names, counts, window and about links, the default window in compose and the Dockerfiles, and the API paths, against the pinned services | `python3 scripts/check_platform_readme.py` |
+| `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database), on Ubuntu and on Windows with Git Bash, and a pip-audit of `requirements-dev.txt` that fails on any advisory not accepted in `.github/pip-audit-allowlist.txt`; it also runs when any workflow file changes, since the tests check the workflows | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy`, `python -m pytest` and `pip-audit --strict -r requirements-dev.txt` |
 | `daily-pipeline` | Not a check: the live system's daily load, dispatched at 10:07 UTC by Cloud Scheduler with a cron at 11:23 UTC as the backup, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or

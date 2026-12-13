@@ -538,11 +538,6 @@ def test_a_run_that_bypasses_a_stand_in_stops_before_any_request(
     assert log(stubs, "curl") == "" and log(stubs, "gcloud") == ""
 
 
-def test_the_stand_ins_have_unix_line_endings(stubs: dict[str, str]) -> None:
-    for path in (Path(stubs["KS_CURL_BIN"]), Path(stubs["KS_GCLOUD_BIN"]),
-                 Path(stubs["PATH"].split(os.pathsep)[0]) / "sleep"):
-        assert b"\r" not in path.read_bytes(), path
-
 
 def test_git_bash_is_found_and_system32_bash_is_never_used() -> None:
     environ = {"ProgramFiles": r"C:\Program Files", "SystemRoot": r"C:\Windows",

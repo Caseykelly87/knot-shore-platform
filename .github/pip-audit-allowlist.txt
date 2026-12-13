@@ -1,0 +1,7 @@
+# Advisories accepted for the platform's own Python requirements
+# (requirements-dev.txt), which the scripts workflow audits with
+# pip-audit. One advisory id per line, then why it is accepted and the
+# date it was reviewed. pip-audit reports no severity, so any advisory
+# not listed here fails the job.
+#
+# None are accepted today (reviewed 2026-12-11).
