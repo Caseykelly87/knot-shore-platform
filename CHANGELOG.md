@@ -68,6 +68,9 @@ pins are part of this repository, so a pin change is listed as a change.
   newest of those runs, so a load started elsewhere after this job's
   load is not checked as this job's run by `quiet-check` and `verify`.
   Without ids it still reports the newest run row.
+- `check_schema_contract.py` compares nullability for the marts too: a
+  column the API declares NOT NULL must be NOT NULL in the dbt contract
+  (a `not_null` or `primary_key` constraint, or the model's primary key).
 
 ### Removed
 

@@ -436,8 +436,9 @@ decide whether a mart is current. A store counts from its `open_date`:
 trade areas and department store counts include only stores open in the
 window. `scripts/check_schema_contract.py` checks that the tables the API
 reads match the migrations, the marts' contracts and the table the
-warehouse's macros create, at the pinned commits, column by column and
-type by type.
+warehouse's macros create, at the pinned commits, column by column,
+type by type, and that a column the API declares NOT NULL is NOT NULL
+there too.
 
 ## Health and modes
 
