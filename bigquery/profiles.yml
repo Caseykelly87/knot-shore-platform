@@ -1,0 +1,47 @@
+# Targets for the dbt project in bigquery/.
+#
+# prod: the daily workflow's export job. method oauth reads Application
+# Default Credentials, which google-github-actions/auth writes for the
+# bq-export service account through Workload Identity Federation; there
+# is no key file. maximum_bytes_billed is set on every query job dbt
+# sends (dbt-bigquery 1.12.5, connections.py raw_execute), so a query
+# that would bill more fails before it runs and costs nothing.
+# tests/test_bigquery_project.py fails if a BigQuery target lacks it.
+#
+# adhoc: the same project for a person running dbt by hand (dbt show,
+# dbt build --select), with a 1 GB limit. Sign in with
+# gcloud auth application-default login first.
+#
+# ci: DuckDB, for tests/test_bigquery_models.py, which builds the models
+# against a small fixture. Same SQL: the few date functions that differ
+# go through macros/dates.sql.
+knot_shore_bigquery:
+  target: prod
+  outputs:
+    prod:
+      type: bigquery
+      method: oauth
+      project: "{{ env_var('BQ_PROJECT') }}"
+      dataset: ks_analytics
+      location: "{{ env_var('BQ_LOCATION', 'US') }}"
+      priority: interactive
+      threads: 4
+      job_execution_timeout_seconds: 300
+      job_retries: 1
+      maximum_bytes_billed: 200000000
+    adhoc:
+      type: bigquery
+      method: oauth
+      project: "{{ env_var('BQ_PROJECT') }}"
+      dataset: ks_analytics
+      location: "{{ env_var('BQ_LOCATION', 'US') }}"
+      priority: interactive
+      threads: 1
+      job_execution_timeout_seconds: 300
+      job_retries: 1
+      maximum_bytes_billed: 1000000000
+    ci:
+      type: duckdb
+      path: "{{ env_var('KS_DUCKDB_PATH', 'target/ci.duckdb') }}"
+      schema: ks_analytics
+      threads: 1

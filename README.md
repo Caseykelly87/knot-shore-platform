@@ -522,7 +522,7 @@ how the thresholds were derived and what the report does not show.
 
 ## Design decisions
 
-Seventeen short records in [`docs/decisions`](docs/decisions/README.md)
+Eighteen short records in [`docs/decisions`](docs/decisions/README.md)
 cover the choices behind this platform: the seeded simulator, files as
 the interface from the simulator to the ETL, the fixtures bundled in the
 API, the portal's two modes, how detection thresholds are derived, the
@@ -531,7 +531,8 @@ and its costs, the daily pipeline's design, the simulator's economic
 fixture, dbt on Postgres, the 2026 threshold revision, dbt marts as the
 serving layer, the portal's offline mode replaying captured API
 responses, the chain as data, the Cloud Scheduler dispatch of the daily
-run, and switching the live chain through a rebuilt Neon branch.
+run, switching the live chain through a rebuilt Neon branch, and the
+nightly copy to BigQuery for analysis.
 
 ## The live pipeline
 
@@ -606,14 +607,22 @@ and in `ops.pipeline_runs.trigger`.
 - Detection thresholds are revised from 2026-01-01, because the
   simulated economy moved out of the range the 2024 and 2025 bands were
   fitted on ([0012](docs/decisions/0012-dated-threshold-revision.md)).
+- After a successful load, a separate job copies the landing tables and
+  marts to BigQuery with free batch loads and builds the same-store
+  sales models in `bigquery/` there, every query capped in bytes billed.
+  It cannot fail or hold up the run, and it is off until the repository
+  variable `BQ_EXPORT_ENABLED` is `true` ([docs/bigquery.md](docs/bigquery.md),
+  [0018](docs/decisions/0018-nightly-bigquery-export.md)). The written
+  analysis is [Same-store sales](docs/analysis/same-store-sales.md).
 
 The job's steps are in `scripts/daily_job.py`, the same code the compose
 `daily` service runs. Setup, re-runs, backfills, failures, secret
 rotation and restores are in the [runbook](docs/runbook.md); the reasons
 are in decisions [0008](docs/decisions/0008-hosting-on-free-tiers.md) to
 [0012](docs/decisions/0012-dated-threshold-revision.md),
-[0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md)
-and [0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md).
+[0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md),
+[0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)
+and [0018](docs/decisions/0018-nightly-bigquery-export.md).
 
 ## Service repositories
 

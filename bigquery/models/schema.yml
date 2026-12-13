@@ -1,0 +1,43 @@
+version: 2
+
+models:
+  - name: stg_fiscal_day
+    columns:
+      - name: date
+        data_tests: [not_null, unique]
+  - name: stg_store_comparability
+    columns:
+      - name: is_comparable
+        data_tests: [not_null]
+  - name: comp_store_day
+    description: One row per store and day, with comparability and prior-year sales.
+    columns:
+      - name: date
+        data_tests: [not_null]
+      - name: store_id
+        data_tests: [not_null]
+      - name: is_comparable
+        data_tests: [not_null]
+      - name: sales
+        data_tests: [not_null]
+  - name: comp_department_day
+    columns:
+      - name: is_comparable
+        data_tests: [not_null]
+  - name: sss_by_fiscal_period
+    description: Same-store sales growth by fiscal period.
+    columns:
+      - name: fiscal_year
+        data_tests: [not_null]
+      - name: fiscal_period
+        data_tests: [not_null]
+  - name: sss_by_fiscal_year
+    columns:
+      - name: fiscal_year
+        data_tests: [not_null, unique]
+  - name: sss_by_department_period
+  - name: comp_vs_food_cpi_by_month
+    columns:
+      - name: month
+        data_tests: [not_null, unique]
+  - name: new_store_first_weeks

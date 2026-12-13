@@ -198,3 +198,52 @@ def test_every_workflow_has_a_read_only_default_token_and_pinned_actions() -> No
         assert uses, path.name
         for line in uses:
             assert pinned.match(line), f"{path.name}: {line.strip()}"
+
+
+def export_job() -> str:
+    text = daily()
+    return text[text.index("\n  export:\n"):text.index("\n  alert:\n")]
+
+
+def test_the_bigquery_export_cannot_fail_or_hold_up_the_daily_run() -> None:
+    """The export runs only after a successful production load, never fails
+    the run, and the alert job does not wait for it (decision 0018)."""
+    job = export_job()
+    assert "    name: Export to BigQuery\n" in job
+    assert "    needs: load\n" in job and "    continue-on-error: true\n" in job
+    assert ("if: needs.load.result == 'success' && vars.BQ_EXPORT_ENABLED == 'true' "
+            "&& (inputs.target || 'production') == 'production'") in job
+    alert = daily()[daily().index("\n  alert:\n"):]
+    assert "export" not in alert.split("    steps:")[0]
+
+
+def test_only_the_export_job_may_ask_for_a_google_token() -> None:
+    text = daily()
+    assert text.count("id-token: write") == 1
+    assert "      id-token: write\n" in export_job()
+    assert "credentials_json" not in text
+
+
+def test_the_export_installs_only_hashed_pins_and_builds_only_after_a_clean_copy() -> None:
+    job = export_job()
+    assert "--require-hashes -r requirements-bigquery.txt" in job
+    assert "hashFiles('requirements-bigquery.txt')" in job
+    build = step_block(job, "Build the same-store sales models")
+    assert "if: steps.export.outcome == 'success'" in build
+    assert "--target prod" in build
+
+
+def test_three_failed_exports_in_a_row_open_an_issue_and_a_success_closes_it() -> None:
+    job = export_job()
+    streak = step_block(job, "Count failed exports in a row")
+    assert "if: always()" in streak and "OUTCOME: ${{ job.status }}" in streak
+    issue = step_block(job, "Open, update or close the export issue")
+    assert 'title="BigQuery export failing"' in issue
+    assert "gh issue close" in issue and "gh issue create" in issue
+
+
+def test_the_export_job_name_matches_what_the_streak_looks_for() -> None:
+    import export_bigquery
+
+    assert f"    name: {export_bigquery.EXPORT_JOB_NAME}\n" in export_job()
+    assert export_bigquery.ISSUE_AT == 3

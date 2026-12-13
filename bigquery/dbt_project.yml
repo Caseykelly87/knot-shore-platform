@@ -1,0 +1,27 @@
+# Same-store sales and the growth analysis, built in BigQuery from the
+# tables scripts/export_bigquery.py copies there each night (decision
+# 0018). Postgres stays the serving database and the warehouse marts stay
+# on Postgres (services/etl/warehouse); nothing here is read by the API
+# or the portal.
+#
+# Every model is a table rebuilt whole each night: the inputs are small
+# (about 25,000 store-days), and a full rebuild has no state to repair.
+# Every query this project sends to BigQuery carries the
+# maximum_bytes_billed limit in profiles.yml.
+name: knot_shore_bigquery
+version: "1.0.0"
+config-version: 2
+profile: knot_shore_bigquery
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+analysis-paths: []
+seed-paths: []
+snapshot-paths: []
+target-path: target
+clean-targets: [target, logs]
+
+models:
+  knot_shore_bigquery:
+    +materialized: table
