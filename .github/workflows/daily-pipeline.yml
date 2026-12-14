@@ -15,7 +15,9 @@ name: daily-pipeline
 # finds nothing to load while the API already serves its target date
 # skips the dbt build and the warm-up (daily_job.py quiet-check) and
 # still checks the pages. When the job fails, the alert job opens an
-# issue, or comments on the open one, so the owner is emailed. Each step is a command
+# issue, or comments on the open one, so the owner is emailed. After a
+# successful production load, the export job copies the tables to
+# BigQuery (decision 0018); it cannot fail the run. Each step is a command
 # of scripts/daily_job.py, which the compose stack's daily service also
 # runs. docs/runbook.md covers setup and what to do when a run fails.
 #
@@ -72,6 +74,11 @@ on:
         options:
           - production
           - cutover
+      export_full:
+        description: "Copy every table to BigQuery whole tonight, not only the months that changed (the export job; docs/bigquery.md)."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -550,6 +557,158 @@ jobs:
               echo "| Recorded as failed | run ${FAILED_RUNS} |"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # A copy of the landing tables and marts in BigQuery, for analysis, and
+  # the same-store sales models in bigquery/ built from it (decision 0018,
+  # docs/bigquery.md). Postgres stays the serving database. The job runs
+  # after a successful production load and never fails the run: it has
+  # continue-on-error, the alert job does not wait for it, and a failure
+  # opens its own issue only after three failed runs in a row, which is
+  # closed by the next run that succeeds.
+  #
+  # Inert until configured: it runs only when the repository variable
+  # BQ_EXPORT_ENABLED is 'true'. Its settings live in the environment
+  # bigquery: the secret DATABASE_URL_EXPORT (the read-only ks_export
+  # role) and the variables BQ_PROJECT, GCP_EXPORT_WORKLOAD_IDENTITY_PROVIDER
+  # and GCP_EXPORT_SERVICE_ACCOUNT. Google Cloud is reached through
+  # Workload Identity Federation; there is no key.
+  export:
+    name: Export to BigQuery
+    needs: load
+    if: needs.load.result == 'success' && vars.BQ_EXPORT_ENABLED == 'true' && (inputs.target || 'production') == 'production'
+    runs-on: ubuntu-latest
+    environment: bigquery
+    continue-on-error: true
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      actions: read
+    env:
+      BQ_PROJECT: ${{ vars.BQ_PROJECT }}
+      BQ_LOCATION: US
+    steps:
+      - name: Check the settings and mask the parts of the database URL
+        shell: bash
+        env:
+          DATABASE_URL_EXPORT: ${{ secrets.DATABASE_URL_EXPORT }}
+          PROVIDER: ${{ vars.GCP_EXPORT_WORKLOAD_IDENTITY_PROVIDER }}
+          ACCOUNT: ${{ vars.GCP_EXPORT_SERVICE_ACCOUNT }}
+        run: |
+          missing=""
+          for name in DATABASE_URL_EXPORT BQ_PROJECT PROVIDER ACCOUNT; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set in the bigquery environment:$missing (see docs/bigquery.md, One-time setup)"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os
+          from urllib.parse import unquote, urlsplit
+          parts = urlsplit(os.environ["DATABASE_URL_EXPORT"].strip())
+          values = {parts.username, parts.password, parts.hostname, parts.path.lstrip("/")}
+          values |= {unquote(v) for v in values if v}
+          for value in sorted(v for v in values if v and len(v) > 3):
+              print(f"::add-mask::{value}")
+          PY
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Restore the export environment
+        id: venv
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .venv-bq
+          key: bq-venv-${{ runner.os }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('requirements-bigquery.txt') }}
+
+      # Every package and its hash is pinned in requirements-bigquery.txt.
+      - name: Install the export and dbt-bigquery
+        shell: bash
+        env:
+          RESTORED: ${{ steps.venv.outputs.cache-hit }}
+        run: |
+          if [ "$RESTORED" = true ] && .venv-bq/bin/python -c "import dbt.adapters.bigquery, pyarrow, psycopg"; then
+            echo "Restored the export environment from the cache"
+            exit 0
+          fi
+          rm -rf .venv-bq
+          python -m venv .venv-bq
+          .venv-bq/bin/pip install --disable-pip-version-check -q --require-hashes -r requirements-bigquery.txt
+
+      - name: Sign in to Google Cloud
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ vars.GCP_EXPORT_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_EXPORT_SERVICE_ACCOUNT }}
+
+      # Batch load jobs only (free); no query. Exits 1 if any table failed,
+      # after loading the others and recording each in ks_meta.export_runs.
+      - name: Copy the tables to BigQuery
+        id: export
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_EXPORT }}
+          FULL: ${{ inputs.export_full && '--full' || '' }}
+        run: .venv-bq/bin/python scripts/export_bigquery.py export $FULL
+
+      # Every query dbt sends carries maximum_bytes_billed from
+      # bigquery/profiles.yml.
+      - name: Build the same-store sales models
+        if: steps.export.outcome == 'success'
+        shell: bash
+        run: .venv-bq/bin/dbt build --target prod --project-dir bigquery --profiles-dir bigquery
+
+      - name: Count failed exports in a row
+        id: streak
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          python3 scripts/export_bigquery.py streak --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" --outcome "$OUTCOME"
+
+      - name: Open, update or close the export issue
+        if: always() && steps.streak.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OPEN_ISSUE: ${{ steps.streak.outputs.open_issue }}
+          COUNT: ${{ steps.streak.outputs.failures_in_a_row }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="BigQuery export failing"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ "$COUNT" = 0 ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "The export succeeded in $RUN_URL."
+              echo "Closed issue #$number"
+            fi
+            exit 0
+          fi
+          [ "$OPEN_ISSUE" = true ] || exit 0
+          body="The BigQuery export has failed in $COUNT runs in a row, the latest $RUN_URL. The daily load is not affected. The job summary lists each table's result; docs/bigquery.md, When the export fails, says what to do. The next successful export closes this issue."
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+            echo "Commented on issue #$number"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
 
   # A failed or cancelled run (a step failed, or the job hit its time
   # limit) opens an issue, or comments on the open one, with a link to

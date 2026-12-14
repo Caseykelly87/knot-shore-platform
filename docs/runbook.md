@@ -781,6 +781,10 @@ run row the job started as `failed` (or adds one, if it failed before
 loading), so `/freshness` on the API shows `last_run.status: failed`.
 Dates that `run-daily` committed before a failure stay loaded.
 
+The BigQuery export job is not part of this: a red export job leaves
+the run green and is covered in [docs/bigquery.md](bigquery.md), "When
+the export fails".
+
 To read the run log, with the direct URL in `DATABASE_URL`:
 
 ```sql
@@ -995,6 +999,11 @@ the workflow once with no dates to prove it.
   redeploy the portal, then set it in GitHub. Until both match, the
   revalidation step fails.
 - The dispatch token: see "Rotate the token" under "The daily trigger".
+- `DATABASE_URL_EXPORT` (environment `bigquery`): set a new password
+  for `ks_export` in the Neon SQL Editor (`ALTER ROLE ks_export WITH
+  PASSWORD ...`), update the secret, then dispatch the workflow; the
+  export job's summary shows whether it signed in. The BigQuery side
+  has no key to rotate.
 
 ## When the portal shows fixtures
 

@@ -8,6 +8,16 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- A nightly export to BigQuery: the `export` job in `daily-pipeline.yml`
+  runs after a successful production load, copies 21 tables with batch
+  loads (`scripts/export_bigquery.py`, schemas in
+  `scripts/bq_tables.py`), and builds the same-store sales models in
+  `bigquery/` with dbt, every query capped at 200,000,000 bytes billed.
+  It cannot fail the run, opens an issue after three failed exports in
+  a row, and is off until `BQ_EXPORT_ENABLED` is `true`. Setup is in
+  `docs/bigquery.md`, the reasons in decision 0018, the analysis in
+  `docs/analysis/same-store-sales.md`. A `bigquery` workflow tests the
+  export and builds the models on DuckDB from a hand-worked fixture.
 - A `compare-portal-snapshots` job in the `byte-identity` workflow: the
   pinned API's `export_summary_snapshots.py --check`, run on its bundled
   files, must equal the portal's committed offline snapshots.

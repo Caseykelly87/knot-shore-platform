@@ -1,0 +1,11 @@
+# The nightly BigQuery export's environment: scripts/export_bigquery.py and
+# the dbt project in bigquery/. The workflow installs the compiled file,
+# requirements-bigquery.txt, with --require-hashes, because this
+# environment runs beside a Google Cloud token. To change a pin, edit this
+# file and compile it again (docs/bigquery.md, Updating the pins):
+#   uv pip compile requirements-bigquery.in --python-version 3.12 \
+#     --generate-hashes -o requirements-bigquery.txt
+dbt-bigquery==1.12.5
+google-cloud-bigquery==3.47.2
+psycopg[binary]==3.3.10
+pyarrow==26.0.1

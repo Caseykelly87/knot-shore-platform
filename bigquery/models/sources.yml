@@ -1,0 +1,20 @@
+version: 2
+
+# The tables scripts/export_bigquery.py copies from Postgres each night.
+# Their columns are listed in scripts/bq_tables.py, which the export
+# checks against Postgres before it reads a table.
+sources:
+  - name: ks_landing
+    schema: ks_landing
+    tables:
+      - name: fact_economic_observations
+        description: >
+          raw.fact_economic_observations. date is text in YYYY-MM-DD form,
+          as the ETL writes it.
+  - name: ks_marts
+    schema: ks_marts
+    tables:
+      - name: store_day
+      - name: department_day
+      - name: dim_store
+      - name: dim_fiscal_date

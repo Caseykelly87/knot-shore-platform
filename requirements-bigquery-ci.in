@@ -1,0 +1,8 @@
+# CI only (.github/workflows/bigquery.yml): the export's environment, plus
+# dbt-duckdb to build the bigquery/ models against a small fixture, and
+# pytest. Compiled the same way into requirements-bigquery-ci.txt:
+#   uv pip compile requirements-bigquery-ci.in --python-version 3.12 \
+#     --generate-hashes -o requirements-bigquery-ci.txt
+-r requirements-bigquery.in
+dbt-duckdb==1.11.1
+pytest==9.2.0
