@@ -88,6 +88,66 @@ def test_a_mart_with_no_model_is_a_problem() -> None:
     assert len(problems) == 1 and "missing" in problems[0]
 
 
+def not_null(table: contract.Table, *names: str) -> contract.Table:
+    for column in table.columns:
+        if column.name in names:
+            column.nullable = False
+    return table
+
+
+def test_a_not_null_api_column_on_a_nullable_contract_column_is_a_problem() -> None:
+    """The API would promise a value the mart is allowed to leave null."""
+    api = not_null(api_table("marts.store_day", has_full_trailing_window="boolean"),
+                   "has_full_trailing_window")
+    problems = contract.compare_mart(api, contract.parse_mart_contracts(YAML))
+    assert problems == [
+        "marts.store_day.has_full_trailing_window: API declares NOT NULL, "
+        "the dbt contract allows NULL"
+    ]
+
+
+def test_a_not_null_api_column_on_a_not_null_contract_column_matches() -> None:
+    api = not_null(api_table("marts.store_day", total_sales="numeric(14, 2)"), "total_sales")
+    assert contract.compare_mart(api, contract.parse_mart_contracts(YAML)) == []
+
+
+KEYED = """models:
+  - name: store_day
+    config:
+      contract:
+        enforced: true
+    constraints:
+      - type: primary_key
+        columns: [date, store_id]
+    columns:
+      - name: date
+        data_type: date
+      - name: store_id
+        data_type: integer
+      - name: region
+        data_type: text
+        constraints:
+          - type: not_null
+      - name: note
+        data_type: text
+        data_tests: [not_null]
+"""
+
+
+def test_primary_key_and_block_not_null_constraints_count_as_not_null() -> None:
+    """A primary key column is NOT NULL in Postgres, and a not_null
+    constraint can be written as a block. A not_null data test is checked
+    after the build, not enforced on the table, so it does not count."""
+    marts = contract.parse_mart_contracts(KEYED)
+    assert marts["store_day"].not_null == {"date", "store_id", "region"}
+    api = not_null(api_table("marts.store_day", date="date", store_id="integer",
+                             region="text", note="text"),
+                   "date", "store_id", "region", "note")
+    assert contract.compare_mart(api, marts) == [
+        "marts.store_day.note: API declares NOT NULL, the dbt contract allows NULL"
+    ]
+
+
 def test_the_api_types_numeric_and_boolean_as_the_contract_spells_them() -> None:
     def kind(source: str) -> str:
         return contract._api_type(ast.parse(source, mode="eval").body)

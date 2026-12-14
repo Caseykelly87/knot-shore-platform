@@ -306,8 +306,9 @@ jobs:
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          RUN_IDS: ${{ steps.load.outputs.run_ids }}
         run: |
-          "$ETL_PY" scripts/daily_job.py status
+          "$ETL_PY" scripts/daily_job.py status --run-ids "$RUN_IDS"
           macro=$(grep '^macro_status=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2)
           if [ "$macro" = failed ]; then
             echo "::warning::The macro refresh failed; the grocery load succeeded. ops.pipeline_runs.macro_status is 'failed'."
@@ -395,14 +396,17 @@ jobs:
       # unless every page then says data-source="database" and the new
       # date. The summary shows the page count, the recovery rounds, the
       # re-clears, the retried requests and the pages that fell back.
-      # Its own limit, for 355 pages (ten times today's stores), each up
-      # to about 8 s (the portal's 7 s upstream budget plus the render):
-      # the two list reads, up to 60 s each, 120 s; one pass, the first
-      # page alone and 354 in 89 rounds of four, 8 + 712 = 720 s; two
-      # recovery rounds of 315 s of waiting and 30 s between reads, 690 s:
-      # 1,530 s, 25.5 minutes. 30 minutes leaves room for slow renders; a
-      # portal that keeps timing out page after page fails here instead
-      # of using the job's hour.
+      # A page can take up to 30 s: the portal waits at most 20 s for the
+      # API (15 s a request) and its data pages stop at their 30 s
+      # maxDuration. Each read here waits up to 60 s, so a slow page is
+      # still read to the end. Its own limit, for today's 41 pages each at
+      # those 30 s: the two list reads, up to 60 s each, 120 s; one pass,
+      # the first page alone and 40 in 10 rounds of four, 11 x 30 = 330 s;
+      # two recovery rounds of 315 s of waiting and 30 s between reads,
+      # 690 s: 1,140 s, 19 minutes (49 pages: 1,200 s). 30 minutes covers
+      # up to 129 pages at 30 s each (33 reads in a row); a portal that
+      # keeps timing out page after page fails here instead of using the
+      # job's hour.
       - name: Revalidate the portal and warm its pages
         id: revalidate
         if: steps.load.outputs.busy != 'true' && env.TARGET == 'production' && steps.quiet.outputs.skip_build != 'true'

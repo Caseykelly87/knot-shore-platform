@@ -347,9 +347,9 @@ services:
       API_BASE_URL: http://api:8000
       # Enables POST /api/revalidate, which clears the cached data pages.
       REVALIDATE_SECRET: *local-revalidate-secret
-      # Per-request limit for page loaders, within the portal's 7 s page
+      # Per-request limit for page loaders, within the portal's 20 s page
       # budget (its default, stated so it is visible here).
-      API_PAGE_TIMEOUT_MS: "5000"
+      API_PAGE_TIMEOUT_MS: "15000"
     depends_on:
       api:
         condition: service_healthy

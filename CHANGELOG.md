@@ -57,6 +57,27 @@ pins are part of this repository, so a pin change is listed as a change.
   command-line steps "operator" steps and keeps the dispatch token's
   settings and dates in the owner's private notes.
 
+### Fixed
+
+- `build-marts` reads the newest load id in the grocery landing tables
+  before the dbt build. If releasing the run lock fails afterwards (its
+  session was lost, so the server let the lock go during the build), it
+  reads it again and fails the step when a load committed in between,
+  instead of only warning.
+- `status` takes the load step's run ids (`--run-ids`) and reports the
+  newest of those runs, so a load started elsewhere after this job's
+  load is not checked as this job's run by `quiet-check` and `verify`.
+  Without ids it still reports the newest run row.
+- `check_schema_contract.py` compares nullability for the marts too: a
+  column the API declares NOT NULL must be NOT NULL in the dbt contract
+  (a `not_null` or `primary_key` constraint, or the model's primary key).
+- The page-wait figures in the runbook, `compose.yml`, the workflow's
+  comments and decision 0004 follow the portal's cold-start fix: 15
+  seconds a request, 20 seconds a page and a 30-second page limit
+  (`maxDuration`). The warm step's 30-minute limit, sized for 355 pages
+  at 8 seconds, now covers up to 129 pages at 30 seconds; today's 41
+  need at most 19 minutes.
+
 ### Removed
 
 - `docker/requirements-sim-engine.txt` and the README guard's check that

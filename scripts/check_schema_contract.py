@@ -302,6 +302,9 @@ def etl_tables() -> dict[str, Table]:
 class MartContract:
     enforced: bool = False
     columns: dict[str, str] = field(default_factory=dict)
+    # Columns the contract makes NOT NULL: a not_null or primary_key
+    # constraint on the column, or a model primary_key that lists it.
+    not_null: set[str] = field(default_factory=set)
 
 
 _MODEL = re.compile(r"^  - name: (\w+)\s*$")
@@ -309,22 +312,38 @@ _COLUMNS = re.compile(r"^    columns:\s*$")
 _COLUMN = re.compile(r"^      - name: (\w+)\s*$")
 _DATA_TYPE = re.compile(r"^        data_type: (.+?)\s*$")
 _ENFORCED = re.compile(r"^        enforced: (true|false)\s*$")
+_MODEL_CONSTRAINTS = re.compile(r"^    constraints:\s*$")
+_MODEL_CONSTRAINT_TYPE = re.compile(r"^      - type: (\w+)\s*$")
+_MODEL_CONSTRAINT_COLUMNS = re.compile(r"^        columns: \[(.*)\]\s*$")
+_COLUMN_CONSTRAINTS_INLINE = re.compile(r"^        constraints: \[(.*)\]\s*$")
+_COLUMN_CONSTRAINTS = re.compile(r"^        constraints:\s*$")
+_COLUMN_CONSTRAINT_TYPE = re.compile(r"^          - type: (\w+)\s*$")
+_COLUMN_KEY = re.compile(r"^        \w")
+# Constraint types that make a column NOT NULL in Postgres. A not_null
+# data test is not one: dbt runs it after the build, the table allows NULL.
+_NOT_NULL_TYPES = ("not_null", "primary_key")
 
 
 def parse_mart_contracts(text: str) -> dict[str, MartContract]:
-    """Models in a dbt schema file: whether the contract is enforced and
-    each column's ``data_type``, lower-cased. Reads the layout the ETL's
-    files use: a model at two spaces of indent, ``config: contract:
-    enforced:`` under it, ``columns:`` at four, each column at six with its
-    ``data_type`` at eight."""
+    """Models in a dbt schema file: whether the contract is enforced, each
+    column's ``data_type``, lower-cased, and the columns its constraints
+    make NOT NULL. Reads the layout the ETL's files use: a model at two
+    spaces of indent, ``config: contract: enforced:`` and a block of
+    model ``constraints:`` under it, ``columns:`` at four, each column at
+    six with its ``data_type`` and ``constraints`` (a list on one line or
+    a block of ``- type:`` items) at eight."""
     models: dict[str, MartContract] = {}
     model: MartContract | None = None
     column: str | None = None
     in_contract = False
+    # "model" inside a model's constraints block, "column" inside a
+    # column's; model_type is the type of the model constraint being read.
+    block: str | None = None
+    model_type: str | None = None
     for line in text.splitlines():
         if match := _MODEL.match(line):
             model = models.setdefault(match.group(1), MartContract())
-            column, in_contract = None, False
+            column, in_contract, block = None, False, None
         elif model is None:
             continue
         elif line.strip() == "contract:":
@@ -332,12 +351,31 @@ def parse_mart_contracts(text: str) -> dict[str, MartContract]:
         elif in_contract and (match := _ENFORCED.match(line)):
             model.enforced = match.group(1) == "true"
             in_contract = False
+        elif _MODEL_CONSTRAINTS.match(line):
+            column, block, model_type = None, "model", None
+        elif block == "model" and (match := _MODEL_CONSTRAINT_TYPE.match(line)):
+            model_type = match.group(1)
+        elif block == "model" and (match := _MODEL_CONSTRAINT_COLUMNS.match(line)):
+            if model_type == "primary_key":
+                model.not_null.update(c.strip() for c in match.group(1).split(",") if c.strip())
         elif _COLUMNS.match(line):
-            column = None
+            column, block = None, None
         elif match := _COLUMN.match(line):
-            column = match.group(1)
+            column, block = match.group(1), None
+        elif column and (match := _COLUMN_CONSTRAINTS_INLINE.match(line)):
+            if any(kind in match.group(1) for kind in _NOT_NULL_TYPES):
+                model.not_null.add(column)
+            block = None
+        elif column and _COLUMN_CONSTRAINTS.match(line):
+            block = "column"
+        elif column and block == "column" and (match := _COLUMN_CONSTRAINT_TYPE.match(line)):
+            if match.group(1) in _NOT_NULL_TYPES:
+                model.not_null.add(column)
         elif column and (match := _DATA_TYPE.match(line)):
             model.columns[column] = match.group(1).lower()
+            block = None
+        elif column and _COLUMN_KEY.match(line):
+            block = None
     return models
 
 
@@ -499,11 +537,17 @@ def compare_mart(api: Table, contracts: dict[str, MartContract]) -> list[str]:
             problems.append(
                 f"{api.name}.{column.name} ({api.source}): not a column of the dbt contract"
             )
-        elif declared != column.type:
-            problems.append(
-                f"{api.name}.{column.name}: API reads {column.type}, "
-                f"the dbt contract says {declared}"
-            )
+        else:
+            if declared != column.type:
+                problems.append(
+                    f"{api.name}.{column.name}: API reads {column.type}, "
+                    f"the dbt contract says {declared}"
+                )
+            if not column.nullable and column.name not in mart.not_null:
+                problems.append(
+                    f"{api.name}.{column.name}: API declares NOT NULL, "
+                    "the dbt contract allows NULL"
+                )
     return problems
 
 

@@ -50,7 +50,12 @@ def events(monkeypatch: pytest.MonkeyPatch, sleeps: list[float]) -> list[str]:
     return happened
 
 
-def use(monkeypatch: pytest.MonkeyPatch, lock: FakeLock, dbt_exit: int = 0) -> None:
+def use(
+    monkeypatch: pytest.MonkeyPatch, lock: FakeLock, dbt_exit: int = 0,
+    load_ids: tuple[int | None, ...] = (41,),
+) -> None:
+    """``load_ids`` are the newest landing load ids the job reads, in order;
+    the last one repeats."""
     def session(key: int):
         assert key == 0x4B535255
         return lock
@@ -59,8 +64,16 @@ def use(monkeypatch: pytest.MonkeyPatch, lock: FakeLock, dbt_exit: int = 0) -> N
         lock.events.append(f"dbt build with {python}")
         return dbt_exit
 
+    reads = list(load_ids)
+
+    def newest_load_id() -> int | None:
+        value = reads.pop(0) if len(reads) > 1 else reads[0]
+        lock.events.append(f"newest load id {value}")
+        return value
+
     monkeypatch.setattr(daily_job, "_run_lock_session", session)
     monkeypatch.setattr(daily_job, "_dbt_build", dbt)
+    monkeypatch.setattr(daily_job, "_newest_load_id", newest_load_id)
 
 
 def build() -> int:
@@ -72,7 +85,10 @@ def test_the_build_runs_while_the_run_lock_is_held(
 ) -> None:
     use(monkeypatch, FakeLock(events))
     assert build() == 0
-    assert events == ["locked", "dbt build with /venv-dbt/bin/python", "unlocked", "closed"]
+    assert events == [
+        "locked", "newest load id 41", "dbt build with /venv-dbt/bin/python",
+        "unlocked", "closed",
+    ]
     assert sleeps == []
 
 
@@ -133,9 +149,48 @@ def test_a_failed_unlock_after_a_successful_build_is_only_a_warning(
     releases it in any case, so the job must not fail."""
     use(monkeypatch, FakeLock(events, unlock_fails=True))
     assert build() == 0
-    assert events[-2:] == ["unlock failed", "closed"]
+    assert events[-3:] == ["unlock failed", "newest load id 41", "closed"]
     err = capsys.readouterr().err
     assert "warning" in err and "run lock query failed (OperationalError)" in err
+
+
+def test_a_load_that_committed_after_the_lock_was_lost_fails_the_build(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The lock's session was dropped during the build, so the server let
+    the lock go, and a load committed meanwhile: a mart may have read the
+    landing tables before that load and another after it. The step must
+    fail so the marts are built again, not served as current."""
+    use(monkeypatch, FakeLock(events, unlock_fails=True), load_ids=(41, 42))
+    assert build() == daily_job.EXIT_FAILED
+    assert events[-3:] == ["unlock failed", "newest load id 42", "closed"]
+    err = capsys.readouterr().err
+    assert "load 42 committed during the build" in err
+
+
+def test_a_held_lock_does_not_read_the_load_id_again(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the lock held, no load could commit, so the newest load id
+    is read once, before the build."""
+    use(monkeypatch, FakeLock(events), load_ids=(41, 42))
+    assert build() == 0
+    assert events.count("newest load id 41") == 1 and "newest load id 42" not in events
+
+
+def test_the_newest_load_id_reads_every_landing_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    def query(sql: str, params: dict | None = None) -> list[dict]:
+        seen.append(sql)
+        return [{"load_id": 7}]
+
+    monkeypatch.setattr(daily_job, "_query", query)
+    assert daily_job._newest_load_id() == 7
+    for table in ("store_daily_metrics", "department_daily_metrics", "anomaly_flags",
+                  "promotions"):
+        assert f"grocery.{table}" in seen[0]
 
 
 def test_a_failed_unlock_after_a_failed_build_keeps_the_builds_error(

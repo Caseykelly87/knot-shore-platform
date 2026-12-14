@@ -436,8 +436,9 @@ decide whether a mart is current. A store counts from its `open_date`:
 trade areas and department store counts include only stores open in the
 window. `scripts/check_schema_contract.py` checks that the tables the API
 reads match the migrations, the marts' contracts and the table the
-warehouse's macros create, at the pinned commits, column by column and
-type by type.
+warehouse's macros create, at the pinned commits, column by column,
+type by type, and that a column the API declares NOT NULL is NOT NULL
+there too.
 
 ## Health and modes
 
@@ -578,8 +579,9 @@ and in `ops.pipeline_runs.trigger`.
   after the portal's pages are refreshed.
 - The dbt build is incremental (no `--full-refresh`) and runs under the
   ETL's run lock, so no load can commit between two marts' watermark
-  reads; the job summary shows how long it took and dbt's pass, warning
-  and error counts.
+  reads. If the lock's session is lost during the build and a load
+  commits meanwhile, the step fails. The job summary shows how long it
+  took and dbt's pass, warning and error counts.
 - After the load and the dbt build, the job clears the portal's cached
   pages, reads the warm list from the API (the five index pages, every
   store in `/summary/stores` and every department in

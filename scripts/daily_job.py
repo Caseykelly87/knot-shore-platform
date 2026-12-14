@@ -34,7 +34,8 @@ Commands::
     replace --output DIR --start D --end D [--with-macro] [--trigger NAME]
                                                  backfill (re-load a range)
     build-marts --dbt-python PY                  dbt build (incremental) under the ETL's run lock
-    status                                       data through, last run, row counts (JSON)
+    status [--run-ids IDS]                       data through, this job's run (the newest of
+                                                 IDS, else the newest run), row counts (JSON)
     counts                                       row counts as one line
     clean-day-flags --output DIR --start D --end D         flags on store-days the sim left clean
     warm --api-url URL                           wait for the API's /health
@@ -616,7 +617,10 @@ def cmd_replace(args: argparse.Namespace) -> int:
 # ETL load holds the session-level run lock (src.grocery_load.RUN_LOCK_KEY)
 # for its whole run, so the build holds it too: a load started meanwhile
 # stops as busy, and the build waits for a load that is still running, up
-# to BUILD_LOCK_WAIT_SECONDS.
+# to BUILD_LOCK_WAIT_SECONDS. If the lock's session is lost during the
+# build, the server releases the lock, so the build compares the newest
+# landing load id from before the build with the one after it and fails
+# when a load committed in between.
 BUILD_LOCK_WAIT_SECONDS = 600
 BUILD_LOCK_POLL_SECONDS = 10
 # The lock's session is idle for the whole build. libpq's TCP keepalives
@@ -679,6 +683,22 @@ def _run_lock_session(key: int) -> Any:
     return _RunLock(key)
 
 
+NEWEST_LOAD_ID_SQL = (
+    "SELECT greatest("
+    "(SELECT max(load_id) FROM grocery.store_daily_metrics), "
+    "(SELECT max(load_id) FROM grocery.department_daily_metrics), "
+    "(SELECT max(load_id) FROM grocery.anomaly_flags), "
+    "(SELECT max(load_id) FROM grocery.promotions)) AS load_id"
+)
+
+
+def _newest_load_id() -> int | None:
+    """The newest load id in the grocery landing tables (None when they
+    are empty), read on a connection of its own."""
+    value = _query(NEWEST_LOAD_ID_SQL)[0]["load_id"]
+    return None if value is None else int(value)
+
+
 # dbt --vars for the build, as YAML or JSON. Only the compose stack's
 # short knot-shore mode sets it: its window holds a few weeks, and the
 # warehouse's published totals (expected_net_sales_by_chain) cover whole
@@ -717,9 +737,20 @@ def cmd_build_marts(args: argparse.Namespace) -> int:
         locked = True
         print("build-marts: holding the grocery run lock; no load can start until the "
               "build ends", flush=True)
+        before = _newest_load_id()
         code = _dbt_build(args.dbt_python)
+        locked = False
+        released = _release(lock)
         if code != 0:
             raise JobError(f"dbt build exited {code}")
+        if not released:
+            after = _newest_load_id()
+            if after != before:
+                raise JobError(
+                    f"the grocery run lock's session was lost and load {after} committed "
+                    f"during the build (the newest load before it was {before}); a mart "
+                    "may have read part of it, so the marts must be built again"
+                )
         return 0
     finally:
         try:
@@ -729,17 +760,19 @@ def cmd_build_marts(args: argparse.Namespace) -> int:
             lock.close()
 
 
-def _release(lock: Any) -> None:
-    """Release the run lock. A failure here does not decide the build's
-    result: it means the session was lost, and the server releases a
-    session's locks when the session ends, as close() then makes sure."""
+def _release(lock: Any) -> bool:
+    """Release the run lock; False when that failed. A failure means the
+    session was lost: the server releases a session's locks when the
+    session ends, as close() then makes sure, but a load may have taken
+    the lock during the build, which cmd_build_marts then checks."""
     try:
         lock.unlock()
     except JobError as exc:
         print(f"build-marts: warning: could not release the grocery run lock ({exc}); "
               "it is released when the session closes", file=sys.stderr, flush=True)
-        return
+        return False
     print("build-marts: released the grocery run lock", flush=True)
+    return True
 
 
 COUNTS_SQL = (
@@ -757,14 +790,22 @@ def _has_trigger_column() -> bool:
     ))
 
 
-def cmd_status(_: argparse.Namespace) -> int:
+def cmd_status(args: argparse.Namespace) -> int:
+    """Data through, a run row and row counts. With ``--run-ids`` (the load
+    step's ``run_ids``), the run row is the newest of those, so a load
+    started elsewhere after this job's load is not reported as this job's
+    run; without them, the newest run row."""
+    ids = [int(x) for x in args.run_ids.split(",") if x.strip()]
     through = _query("SELECT max(date) AS d FROM grocery.store_daily_metrics")[0]["d"]
     trigger_column = ', "trigger"' if _has_trigger_column() else ""
-    runs = _query(
-        "SELECT run_id, status, macro_status, business_date_from, business_date_to, "
-        f"rows_store, rows_department, rows_flags, started_at, finished_at{trigger_column} "
-        "FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1"
-    )
+    columns = ("SELECT run_id, status, macro_status, business_date_from, business_date_to, "
+               f"rows_store, rows_department, rows_flags, started_at, finished_at{trigger_column} "
+               "FROM ops.pipeline_runs ")
+    if ids:
+        runs = _query(columns + "WHERE run_id = ANY(:ids) ORDER BY run_id DESC LIMIT 1",
+                      {"ids": ids})
+    else:
+        runs = _query(columns + "ORDER BY run_id DESC LIMIT 1")
     counts = dict(_query(COUNTS_SQL)[0])
     chain = _recorded_chain()[0]
     last = None
@@ -1476,7 +1517,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--trigger", type=_trigger_name)
     marts = sub.add_parser("build-marts")
     marts.add_argument("--dbt-python", required=True)
-    sub.add_parser("status")
+    status = sub.add_parser("status")
+    status.add_argument("--run-ids", default="",
+                        help="this job's run ids (the load step's run_ids), comma separated")
     sub.add_parser("counts")
     clean = sub.add_parser("clean-day-flags")
     clean.add_argument("--output", type=Path, required=True)

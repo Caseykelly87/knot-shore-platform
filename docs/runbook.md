@@ -24,7 +24,7 @@ merged.
 | `KS_CHAIN` | variable | GitHub environment `production` (and `cutover` during a switch) | the chain the job generates and loads: `reference-8` or `knot-shore`, or the path, in the checkout, of a chain folder holding `chain.yaml` (and `detection_rules.yaml` for a chain with a trade-area profile of its own, which the job hands to the ETL); `knot-shore` when unset. The job stops before generating anything if the database holds another chain (see "Switching the live chain") |
 | `DATABASE_URL` | secret | Google Secret Manager, read by Cloud Run | the API (Neon pooled URL, read-only role) |
 | `DATABASE_URL_SECRET_VERSION` | variable | GitHub, the API repository | the version of `DATABASE_URL` the API's Deploy workflow deploys; `latest` when unset |
-| `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 5000) |
+| `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 15000; a page waits at most 20 seconds for the API in total) |
 | GitHub dispatch token | fine-grained personal access token | the `Authorization` header of the Cloud Scheduler job `daily-pipeline-dispatch` | the daily dispatch at 10:07 UTC (see "The daily trigger") |
 
 `LIVE_PIPELINE_ENABLED` must be a repository variable: GitHub decides
@@ -798,7 +798,7 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Work out which dates | the database is empty, or a manual range is invalid | seed it (setup step 2), or fix the dates |
 | Generate the dates with the sim | the sim failed or skipped a date, or `KS_CHAIN` names a path that is not a chain folder | the error names the first missing date or the setting; run the same `generate` locally |
 | Load the grocery data | validation, detection or the database failed | the run row's `detail` names the date and the error; fix, then run the workflow with no dates |
-| Build the dbt marts | a model or a data test failed; or "a grocery load held the grocery run lock for 600 s": the build runs under the ETL's run lock (so no load commits between two marts' watermark reads) and waited 10 minutes for another load that held it | the log names the test; for the lock, find the other load (a manual command or backfill) and run the workflow again once it ends; either way the data is loaded and the API still answers, from the landing tables (`served_from: landing`, see below). A warning "could not release the grocery run lock" after a good build is not a failure: the lock's session was lost, and the lock went with it |
+| Build the dbt marts | a model or a data test failed; or "a grocery load held the grocery run lock for 600 s": the build runs under the ETL's run lock (so no load commits between two marts' watermark reads) and waited 10 minutes for another load that held it | the log names the test; for the lock, find the other load (a manual command or backfill) and run the workflow again once it ends; either way the data is loaded and the API still answers, from the landing tables (`served_from: landing`, see below). A warning "could not release the grocery run lock" after a good build is not a failure by itself: the lock's session was lost, and the lock went with it. The step then reads the newest landing load id again and fails with "load N committed during the build" when a load committed while the lock was gone; run the workflow again (or `run_dbt.py build`) so every mart reads the same loads |
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
 | Revalidate the portal and warm its pages | the API's `/summary/stores` or `/summary/departments` lists nothing, so there is no warm list; 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200 after its tries, or has no element saying what it was built from; or "portal pages not built from the database ... after 2 recovery round(s)": a page kept rendering from the portal's fixtures through both recovery rounds; or "... after 3 re-clear(s)": a page kept showing the database with another date through three re-clears (see below) | the summary's Portal revalidation row names the pages and counts the recovery rounds, re-clears and retried requests; for fixture pages check the API's latency and logs, then run the workflow by hand with no dates |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
@@ -846,11 +846,16 @@ clears the portal again (a re-clear) after a wait (30 s, then 60 s, then
 120 s, 210 s in all, `RECLEAR_WAIT_BUDGET_SECONDS`) and warms every page
 again, at most three times.
 
-The step's limit is 30 minutes, sized for the 355 pages of ten times
-today's stores at 8 seconds a page: the two list reads (120 s), one pass
-(the first page alone, then 354 in 89 rounds of four: 720 s) and two
-recovery rounds (315 s of waiting and 30 s between reads each: 690 s), 1,530 s in
-all. Today's 41 pages take a pass of about a minute.
+The step's limit is 30 minutes. A page can take up to 30 seconds: the
+portal waits at most 20 seconds for the API (15 seconds a request) and
+its data pages stop at their 30-second `maxDuration`; the job reads each
+page for up to 60 seconds (`HTTP_TIMEOUT_SECONDS`), so it never gives up
+on a page the portal is still rendering. For today's 41 pages at 30
+seconds each that is the two list reads (120 s), one pass (the first page
+alone, then 40 in 10 rounds of four: 330 s) and two recovery rounds (315 s
+of waiting and 30 s between reads each: 690 s), 1,140 s in all; 49 pages
+take 1,200 s. The 30 minutes cover up to 129 pages at that rate. Today's
+41 pages take a pass of about a minute when the API is awake.
 
 A run that finds another load holding the ETL's run lock (a manual
 command on a laptop, for example) is not a failure: the load step warns
