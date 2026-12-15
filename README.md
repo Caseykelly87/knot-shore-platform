@@ -131,7 +131,8 @@ follow the list.
   `data-source="database"` and `data-through="2026-01-03"` in its
   freshness line, every page but the detection-quality page also says
   `data-served-from="mart"`, and a repeat request is served from the page
-  cache; the footer says Live Mode. The warm list is read from the API,
+  cache (up to ten requests half a second apart, since Next answers MISS
+  until it has written the page); the footer says Live Mode. The warm list is read from the API,
   as the daily job reads it: the five index pages, then a drilldown for
   every store in `/summary/stores` (8 here) and every department in
   `/summary/departments` (10). `/departments`, `/exceptions` and

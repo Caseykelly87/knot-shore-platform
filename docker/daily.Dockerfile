@@ -16,12 +16,11 @@ ENV PYTHONUNBUFFERED=1 \
     LOG_FORMAT=json
 
 # The sim's runtime pins from its own requirements.txt, then the sim
-# itself, editable and without dependencies, so the realism layer finds
-# its bundled economic fixture next to the package (see
+# itself, editable and without dependencies. Its bundled economic fixture
+# is package data under src/knot_shore/seed_data/ (see
 # sim-engine.Dockerfile).
 COPY --from=sim-engine requirements.txt pyproject.toml /app/sim/
 COPY --from=sim-engine src /app/sim/src
-COPY --from=sim-engine seed_data /app/sim/seed_data
 RUN python -m venv /opt/sim \
  && /opt/sim/bin/pip install -r /app/sim/requirements.txt \
  && /opt/sim/bin/pip install --no-deps -e /app/sim

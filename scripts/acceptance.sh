@@ -63,6 +63,8 @@
 # Set KEEP_UP=1 to leave the stack running after a pass.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+# page_cache_hit, the wait for a page to reach the portal's page cache.
+. scripts/page_cache.sh
 
 CHAIN=reference-8
 case "${1:-}" in
@@ -559,14 +561,16 @@ for path in $PAGES; do
     continue
   fi
   # next start marks a page served from its cache with x-nextjs-cache:
-  # HIT. Right after a revalidation Next can render a page twice, so up to
-  # three repeat requests may reach the cached copy.
-  for _ in 1 2 3; do
-    cache=$(curl -fsS --max-time 60 -D - -o /dev/null "$PORTAL$path" | tr -d '\r' | sed -n 's/^x-nextjs-cache:[[:space:]]*//Ip' | head -n 1)
-    [ "$cache" = HIT ] && break
-  done
-  [ "$cache" = HIT ] || fail "portal $path: three repeat requests were not served from the page cache (x-nextjs-cache '$cache', expected HIT)"
-  echo "  ok  portal $path built from the database through $DATA_THROUGH, then served from cache"
+  # HIT. The request above rendered the page; repeat requests reach the
+  # cached copy once Next has written it (scripts/page_cache.sh).
+  if seen=$(page_cache_hit "$PORTAL$path"); then
+    case $seen in
+      HIT) echo "  ok  portal $path built from the database through $DATA_THROUGH, then served from cache" ;;
+      *) echo "  ok  portal $path built from the database through $DATA_THROUGH, then served from cache (x-nextjs-cache per request: $seen)" ;;
+    esac
+  else
+    fail "portal $path: not served from the page cache on any of ${PAGE_CACHE_TRIES:-10} repeat requests ${PAGE_CACHE_PAUSE:-0.5} s apart (x-nextjs-cache per request: $seen; expected HIT)"
+  fi
 done
 home=$(curl -fsS --max-time 60 "$PORTAL/") || fail "portal dashboard page / did not answer 200"
 # The footer names the configured mode only; "Demo Mode" means the image
