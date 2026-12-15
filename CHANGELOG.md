@@ -29,7 +29,7 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine 9dee153, etl d3df0ee, api e8bad89, portal b75d095
+- Pins: sim-engine a8a43ac, etl bed86e7, api 98e83f6, portal 6599167
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -37,7 +37,14 @@ pins are part of this repository, so a pin change is listed as a change.
   and records a run before the macro refresh; the API answers 503
   instead of its files while a configured database is not serving and
   names its source and date on every answer; the portal passes those
-  answers on and shows unknown values as unknown).
+  answers on and shows unknown values as unknown). The 2.2.1 fixes on
+  top: the sim reports version 2.2.1 and refuses dates its manifest does
+  not list; the ETL writes series metadata atomically and reads a broken
+  file as empty; the API answers its documented body while the database
+  is busy and masks the message of an unhandled error; the portal waits
+  for a cold API before building from fixtures, does not retry a 503
+  that has no Retry-After, and carries the API's current OpenAPI
+  document.
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
