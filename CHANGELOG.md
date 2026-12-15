@@ -29,7 +29,7 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine a8a43ac, etl bed86e7, api 98e83f6, portal 6599167
+- Pins: sim-engine 2963b1c, etl 61b7508, api 98e83f6, portal 0cfaa48
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -44,7 +44,13 @@ pins are part of this repository, so a pin change is listed as a change.
   is busy and masks the message of an unhandled error; the portal waits
   for a cold API before building from fixtures, does not retry a 503
   that has no Retry-After, and carries the API's current OpenAPI
-  document.
+  document. Then: the sim ships its economic fixture inside the package
+  (`src/knot_shore/seed_data/economic`); the ETL runs the macro upserts
+  and the mart rebuild in one transaction and rejects infinite or NaN
+  sales and counts at ingest; the portal has error pages for the
+  dashboard, stores and departments index pages, and `/api/metrics`
+  answers only a bearer token that matches `METRICS_TOKEN` (404
+  otherwise).
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
