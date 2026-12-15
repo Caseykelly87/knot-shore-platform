@@ -148,3 +148,26 @@ def test_a_fixture_page_still_gets_three_tries_after_a_gateway_error(
     with pytest.raises(daily_job.JobError, match="data-source='portal-fixture'"):
         daily_job.check_pages(PORTAL, THROUGH, PAGES)
     assert portal.count(PORTAL + "/") == 4
+
+
+@pytest.mark.parametrize("value", ["-1", "-0.5", "nan", "NaN", "inf", "-inf", "soon"])
+def test_a_retry_after_that_is_not_a_usable_wait_stays_within_bounds(value: str) -> None:
+    wait = daily_job._retry_after({"Retry-After": value}, default=5)
+    assert 0 <= wait <= 30
+
+
+@pytest.mark.parametrize(
+    ("value", "wait"), [("-1", 0), ("nan", 5), ("inf", 5), ("12", 12), ("90", 30)]
+)
+def test_retry_after_is_clamped_to_zero_and_the_cap(value: str, wait: float) -> None:
+    assert daily_job._retry_after({"Retry-After": value}, default=5) == wait
+
+
+@pytest.mark.parametrize("value", ["-1", "nan"])
+def test_a_503_with_an_unusable_retry_after_is_waited_out(
+    value: str, http: FakeHttp, sleeps: list[float]
+) -> None:
+    http.on(API + "/freshness", (503, {"Retry-After": value}, "busy"), (200, {}, "{}"))
+    assert daily_job._get_json(API + "/freshness", "the API's /freshness") == {}
+    assert len(sleeps) == 1
+    assert 0 <= sleeps[0] <= 30

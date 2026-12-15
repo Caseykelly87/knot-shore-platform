@@ -94,6 +94,10 @@ pins are part of this repository, so a pin change is listed as a change.
   (`maxDuration`). The warm step's 30-minute limit, sized for 355 pages
   at 8 seconds, now covers up to 129 pages at 30 seconds; today's 41
   need at most 19 minutes.
+- A `Retry-After` header on a 503 from the API is kept between 0 and 30
+  seconds, and one that is not a finite number (`nan`, `inf`) gives the
+  step's own backoff. A negative or `nan` value used to stop the step
+  with an error from `time.sleep`.
 
 ### Removed
 
