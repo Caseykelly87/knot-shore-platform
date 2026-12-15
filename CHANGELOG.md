@@ -108,6 +108,14 @@ pins are part of this repository, so a pin change is listed as a change.
   `seed_data` folder, which the pinned sim removed: its economic fixture
   is package data under `src/knot_shore/seed_data/` and comes with
   `src`.
+- The acceptance script's page-cache check waits for a HIT: up to ten
+  requests per page, half a second apart (`scripts/page_cache.sh`),
+  where it used to send three back to back. Next answers MISS until it
+  has written a freshly rendered page to its cache, and a request that
+  arrives during the write gets that MISS too; three immediate requests
+  could all land in that window, which failed the e2e-smoke run on main
+  once. Only HIT passes, and a failure lists the header of every
+  request.
 - The settings step of the daily and export jobs masks the database
   password at any length, in its written and decoded forms. Before, only
   parts longer than three characters were masked, so a short password
