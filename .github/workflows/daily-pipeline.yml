@@ -147,9 +147,15 @@ jobs:
           import os
           from urllib.parse import unquote, urlsplit
           parts = urlsplit(os.environ["DATABASE_URL_DIRECT"].strip())
-          values = {parts.username, parts.password, parts.hostname, parts.path.lstrip("/")}
+          values = {parts.username, parts.hostname, parts.path.lstrip("/")}
           values |= {unquote(v) for v in values if v}
-          for value in sorted(v for v in values if v and len(v) > 3):
+          # Parts of three characters or fewer would hide every match in
+          # the log, so they stay unmasked; the password is masked at any
+          # length.
+          masked = {v for v in values if v and len(v) > 3}
+          if parts.password:
+              masked |= {parts.password, unquote(parts.password)}
+          for value in sorted(masked):
               print(f"::add-mask::{value}")
           PY
 
@@ -608,9 +614,15 @@ jobs:
           import os
           from urllib.parse import unquote, urlsplit
           parts = urlsplit(os.environ["DATABASE_URL_EXPORT"].strip())
-          values = {parts.username, parts.password, parts.hostname, parts.path.lstrip("/")}
+          values = {parts.username, parts.hostname, parts.path.lstrip("/")}
           values |= {unquote(v) for v in values if v}
-          for value in sorted(v for v in values if v and len(v) > 3):
+          # Parts of three characters or fewer would hide every match in
+          # the log, so they stay unmasked; the password is masked at any
+          # length.
+          masked = {v for v in values if v and len(v) > 3}
+          if parts.password:
+              masked |= {parts.password, unquote(parts.password)}
+          for value in sorted(masked):
               print(f"::add-mask::{value}")
           PY
 

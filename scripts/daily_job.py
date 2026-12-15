@@ -74,6 +74,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import subprocess
@@ -227,11 +228,19 @@ def _http(method: str, url: str, headers: dict[str, str] | None = None) -> tuple
 
 
 def _retry_after(headers: dict, default: float, cap: float = 30.0) -> float:
+    """Seconds to wait from a Retry-After header.
+
+    The header's value is kept between 0 and ``cap``. A missing,
+    unparseable or non-finite value (nan, inf) gives ``default``.
+    """
     value = {k.lower(): v for k, v in headers.items()}.get("retry-after", "")
     try:
-        return min(float(value), cap)
+        seconds = float(value)
     except ValueError:
         return default
+    if not math.isfinite(seconds):
+        return default
+    return min(max(seconds, 0.0), cap)
 
 
 def _delays() -> list[float]:
