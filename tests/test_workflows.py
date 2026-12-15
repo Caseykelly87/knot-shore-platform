@@ -3,7 +3,11 @@ other check noticing."""
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
@@ -247,3 +251,53 @@ def test_the_export_job_name_matches_what_the_streak_looks_for() -> None:
 
     assert f"    name: {export_bigquery.EXPORT_JOB_NAME}\n" in export_job()
     assert export_bigquery.ISSUE_AT == 3
+
+
+def mask_scripts() -> list[tuple[str, str]]:
+    """Each workflow script that masks the parts of a database URL, as
+    (environment variable it reads, the script)."""
+    found = []
+    heredoc = re.compile(r"python3 - <<'PY'\n(.*?)\n *PY\n", re.DOTALL)
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for block in heredoc.findall(path.read_text(encoding="utf-8")):
+            if "::add-mask::" in block:
+                script = textwrap.dedent(block)
+                variable = re.search(r'os\.environ\["(\w+)"\]', script)
+                assert variable, script
+                found.append((variable.group(1), script))
+    return found
+
+
+def masked(script: str, variable: str, url: str) -> set[str]:
+    result = subprocess.run(
+        [sys.executable, "-c", script], env={**os.environ, variable: url},
+        capture_output=True, text=True, check=True,
+    )
+    return {line.removeprefix("::add-mask::") for line in result.stdout.splitlines()}
+
+
+def test_both_database_urls_are_masked_in_parts() -> None:
+    assert [variable for variable, _ in mask_scripts()] == [
+        "DATABASE_URL_DIRECT", "DATABASE_URL_EXPORT",
+    ]
+
+
+def test_a_short_password_is_masked_whatever_its_length() -> None:
+    for variable, script in mask_scripts():
+        values = masked(script, variable, "postgresql://ks:abc@db.example.net/knot_shore")
+        assert "abc" in values, variable
+        assert {"db.example.net", "knot_shore"} <= values, variable
+
+
+def test_an_encoded_short_password_is_masked_in_both_spellings() -> None:
+    for variable, script in mask_scripts():
+        values = masked(script, variable, "postgresql://reader:a%2Fb@db.example.net/knot_shore")
+        assert {"a%2Fb", "a/b", "reader"} <= values, variable
+
+
+def test_other_parts_of_three_characters_or_fewer_stay_unmasked() -> None:
+    """Masking a part as short as "ks" would hide every "ks" in the log;
+    only the password is masked at any length."""
+    for variable, script in mask_scripts():
+        values = masked(script, variable, "postgresql://ks:longer-password@db/ks")
+        assert values == {"longer-password"}, variable

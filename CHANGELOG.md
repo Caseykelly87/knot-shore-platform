@@ -98,6 +98,11 @@ pins are part of this repository, so a pin change is listed as a change.
   seconds, and one that is not a finite number (`nan`, `inf`) gives the
   step's own backoff. A negative or `nan` value used to stop the step
   with an error from `time.sleep`.
+- The settings step of the daily and export jobs masks the database
+  password at any length, in its written and decoded forms. Before, only
+  parts longer than three characters were masked, so a short password
+  could appear in a log; the length rule still holds for the user, host
+  and database name.
 
 ### Removed
 
