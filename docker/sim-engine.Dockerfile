@@ -17,13 +17,11 @@ WORKDIR /app
 # The sim's own requirements.txt pins its runtime libraries (pyproject.toml
 # sets lower bounds only); it is the one list, installed here, in the
 # daily image and in both workflows that run the sim. Then the package,
-# editable and without dependencies, so knot_shore stays under src/ next
-# to seed_data/: the realism layer finds its bundled economic fixture by
-# a path relative to the package, and a regular install moves the
-# package into site-packages and breaks that lookup.
+# editable and without dependencies, as the workflows install it. The
+# bundled economic fixture is package data under
+# src/knot_shore/seed_data/, so copying src brings it along.
 COPY requirements.txt pyproject.toml ./
 COPY src ./src
-COPY seed_data ./seed_data
 RUN pip install --no-cache-dir -r requirements.txt \
  && pip install --no-cache-dir --no-deps -e .
 

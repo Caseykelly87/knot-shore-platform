@@ -104,6 +104,10 @@ pins are part of this repository, so a pin change is listed as a change.
   seconds, and one that is not a finite number (`nan`, `inf`) gives the
   step's own backoff. A negative or `nan` value used to stop the step
   with an error from `time.sleep`.
+- The sim-engine and daily images no longer copy the sim's top-level
+  `seed_data` folder, which the pinned sim removed: its economic fixture
+  is package data under `src/knot_shore/seed_data/` and comes with
+  `src`.
 - The settings step of the daily and export jobs masks the database
   password at any length, in its written and decoded forms. Before, only
   parts longer than three characters were masked, so a short password
