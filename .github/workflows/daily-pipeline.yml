@@ -195,7 +195,7 @@ jobs:
       # from the checkout at its pinned commit either way.
       - name: Restore the sim, ETL and dbt environments
         id: venvs
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .venv-sim
@@ -640,7 +640,7 @@ jobs:
 
       - name: Restore the export environment
         id: venv
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv-bq
           key: bq-venv-${{ runner.os }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('requirements-bigquery.txt') }}
@@ -660,7 +660,7 @@ jobs:
           .venv-bq/bin/pip install --disable-pip-version-check -q --require-hashes -r requirements-bigquery.txt
 
       - name: Sign in to Google Cloud
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ vars.GCP_EXPORT_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_EXPORT_SERVICE_ACCOUNT }}

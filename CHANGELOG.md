@@ -68,6 +68,10 @@ pins are part of this repository, so a pin change is listed as a change.
 - Every workflow gives its token read-only contents permission by
   default (the alert job alone may write issues), and every action is
   pinned to a full commit hash with its release in a comment.
+- The daily pipeline's `actions/cache` (v6.1.0) and
+  `google-github-actions/auth` (v3.0.0) pins, both of which run on
+  Node 24. The earlier pins targeted Node 20, which the runners warn is
+  deprecated.
 - The `scripts` workflow audits `requirements-dev.txt` with pip-audit and
   fails on any advisory not accepted, with a reason, in
   `.github/pip-audit-allowlist.txt` (none today).
@@ -121,6 +125,18 @@ pins are part of this repository, so a pin change is listed as a change.
   parts longer than three characters were masked, so a short password
   could appear in a log; the length rule still holds for the user, host
   and database name.
+- The BigQuery export's load jobs name the table schema and no longer
+  set `decimal_target_types`. BigQuery refuses a load job that sets both
+  ("Cannot specify both decimal target types and schema"), so the first
+  real export (daily-pipeline run 44) loaded none of the seven landing
+  tables. NUMERIC columns stay exact: the Parquet files carry them as
+  decimal(38, 9), NUMERIC's own precision and scale. The export's tests
+  now run its own BigQuery class against an in-memory client that
+  refuses the jobs BigQuery documents as invalid (both settings at once,
+  a partition decorator whose rows fall outside it or whose format is
+  wrong, a change of partitioning, more than four or unclusterable
+  clustering columns, a null in a required column, a decimal NUMERIC
+  cannot hold, a missing dataset).
 
 ### Removed
 

@@ -243,6 +243,7 @@ keeps the same rows (Preview is free).
 | `... is new in the database (add it to bq_tables.py)` or `... is missing from the database` | The ETL changed a table. Update the table's columns in `scripts/bq_tables.py` in a pull request; the next night replaces that table whole if its schema changed (dispatch with the full-copy box ticked to do it at once). |
 | `... is not in the database, or the export role cannot read it` | Check that `ks_reader` still has SELECT on the table and that `ks_export` is still a member of `ks_reader`. |
 | `BigQuery has N rows, Postgres M` | The table changed in a way the monthly copy and the full copy that follows did not resolve. Dispatch with the full-copy box ticked. |
+| `404 Not found: Dataset <project-id>:<dataset>` | Step 7 for that dataset: the Dataset ID exactly as written there, in the US multi-region. The other datasets' tables still load. |
 | `Access Denied` on a dataset | Step 8 for that dataset. |
 | `Quota exceeded` in the dbt step | The per-user or project query quota for the day is used up; the next day's build runs again. Look at who used it in BigQuery, Monitoring, or Jobs explorer. |
 | `Query exceeded limit for bytes billed` in the dbt step | A model reads more than 200 MB. Check the model before raising the cap in `bigquery/profiles.yml`. |
