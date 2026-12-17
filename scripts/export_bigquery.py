@@ -293,13 +293,18 @@ def bq_schema(table: Table) -> list[Any]:
 
 
 def load_config(table: Table) -> Any:
+    """A Parquet load that replaces the table, or the month its
+    destination names. The schema types every column: NUMERIC columns
+    arrive as Parquet decimal(38, 9), which is NUMERIC's own precision
+    and scale, so no value is rounded. decimal_target_types is left
+    unset: it only applies when BigQuery detects the schema, and the
+    service refuses a load job that sets it with a schema."""
     from google.cloud import bigquery
 
     config = bigquery.LoadJobConfig(
         source_format=bigquery.SourceFormat.PARQUET,
         write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         schema=bq_schema(table),
-        decimal_target_types=["NUMERIC"],
     )
     if table.partition_column is not None:
         config.time_partitioning = bigquery.TimePartitioning(
