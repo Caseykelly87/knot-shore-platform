@@ -6,7 +6,7 @@
 # space-separated ("-" for no header, "error" for no answer). Succeeds on
 # HIT and on nothing else.
 #
-# The caller has just rendered the page. Next 14 answers that render
+# The caller has just rendered the page. Next answers that render
 # with MISS before it has written the page to its cache, and a request
 # for the same page that arrives while the write is under way joins the
 # render and gets its MISS as well. So the requests are spaced out:
