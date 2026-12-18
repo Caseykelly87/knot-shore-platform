@@ -8,6 +8,10 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- `docs/runbook.md`: deploying the portal during an API outage with
+  `PUBLISH_FIXTURE_PAGES`, and what to do when the portal's deploy check
+  fails. The settings table lists `PUBLISH_FIXTURE_PAGES` and the portal
+  repository's `PORTAL_URL`.
 - A nightly export to BigQuery: the `export` job in `daily-pipeline.yml`
   runs after a successful production load, copies 21 tables with batch
   loads (`scripts/export_bigquery.py`, schemas in
