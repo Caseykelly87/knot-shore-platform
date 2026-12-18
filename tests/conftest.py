@@ -103,7 +103,7 @@ def html() -> PageHtml:
 
 
 class CachingPortal:
-    """The portal as the revalidation sees it (Next 14.2, the portal's
+    """The portal as the revalidation sees it (Next 16.5, the portal's
     lib/upstream.ts, lib/page-data.ts and lib/api-mode.ts): POST
     /api/revalidate clears the data tag, which drops every cached page; a
     GET of a page that is not cached renders it and caches the render. A

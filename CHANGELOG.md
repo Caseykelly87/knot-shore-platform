@@ -29,7 +29,7 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine 2963b1c, etl 61b7508, api 98e83f6, portal 0cfaa48
+- Pins: sim-engine 2963b1c, etl 61b7508, api 98e83f6, portal 29e85d4
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -50,7 +50,9 @@ pins are part of this repository, so a pin change is listed as a change.
   sales and counts at ingest; the portal has error pages for the
   dashboard, stores and departments index pages, and `/api/metrics`
   answers only a bearer token that matches `METRICS_TOKEN` (404
-  otherwise).
+  otherwise). Then: the portal runs on Next 16.5.1 and React 19.3, shows
+  a loading state on `/exceptions`, and its error pages' Try again
+  renders the page again from the server.
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
