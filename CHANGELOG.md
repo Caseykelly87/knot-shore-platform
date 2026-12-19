@@ -33,7 +33,7 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
-- Pins: sim-engine 2963b1c, etl 61b7508, api 98e83f6, portal 29e85d4
+- Pins: sim-engine bc70d7b, etl 61b7508, api 757dd5a, portal f9e1363
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -56,7 +56,15 @@ pins are part of this repository, so a pin change is listed as a change.
   answers only a bearer token that matches `METRICS_TOKEN` (404
   otherwise). Then: the portal runs on Next 16.5.1 and React 19.3, shows
   a loading state on `/exceptions`, and its error pages' Try again
-  renders the page again from the server.
+  renders the page again from the server. Then: the API answers
+  `GET /health/pipeline` (recent runs with the dates each loaded, run
+  totals, freshness, each mart's last build and the row count of every
+  table it reads) and turns on startup CPU boost for its Cloud Run
+  deploy; the portal shows that answer on a new `/pipeline` page, retries
+  once when Cloud Run answers 500 for a cold API, wakes the API before a
+  Vercel build and stops a production build that would publish fixture
+  pages; the sim reports version 2.3.0; the sim, API and portal run
+  their pull request checks through one gate.
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
