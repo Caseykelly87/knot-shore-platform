@@ -13,9 +13,9 @@ on:
   push:
     branches: [dev, main]
     paths-ignore: ["**.md", "docs/**"]
-  pull_request:
-    branches: [dev, main]
-    paths-ignore: ["**.md", "docs/**"]
+  # Pull requests run this workflow through ci.yml, which ends in the
+  # gate check.
+  workflow_call:
   workflow_dispatch:
 
 # Read-only token: no job here writes to the repository.
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: byte-identity-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

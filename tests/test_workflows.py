@@ -121,10 +121,13 @@ def test_ci_runs_both_acceptance_modes_and_rebuilds_the_canonical_files() -> Non
 
 def test_the_scripts_workflow_runs_when_any_workflow_changes() -> None:
     """This file's tests guard the other workflows, so a change to any of
-    them must run it."""
+    them must run it: on a push by its own filter, on a pull request by
+    the changes job in ci.yml."""
     text = (WORKFLOWS / "scripts.yml").read_text(encoding="utf-8")
-    assert text.count('      - ".github/workflows/*.yml"\n') == 2
+    assert text.count('      - ".github/workflows/*.yml"\n') == 1
     assert '".github/workflows/scripts.yml"' not in text
+    ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    assert "| .github/pip-audit-allowlist.txt | .github/workflows/*.yml) scripts=true ;;" in ci
 
 
 def test_the_scripts_tests_also_run_on_windows_with_git_bash() -> None:
@@ -193,8 +196,10 @@ def test_the_knot_shore_acceptance_has_node_and_pnpm_for_the_portal_test() -> No
 def test_every_workflow_has_a_read_only_default_token_and_pinned_actions() -> None:
     """Each workflow sets its token's default permissions, and every action
     is pinned to a full commit hash, so a moved tag cannot change what runs
-    beside the database URL or the dispatch token."""
-    pinned = re.compile(r"^\s*(?:- )?uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v[\d.]+$")
+    beside the database URL or the dispatch token. A workflow this
+    repository calls is named by its path in the same commit."""
+    pinned = re.compile(r"^\s*(?:- )?uses: (?:[\w.-]+/[\w.-]+@[0-9a-f]{40} # v[\d.]+"
+                        r"|\./\.github/workflows/[\w-]+\.yml)$")
     for path in sorted(WORKFLOWS.glob("*.yml")):
         text = path.read_text(encoding="utf-8")
         assert "\npermissions:\n  contents: read\n" in text, path.name

@@ -672,10 +672,11 @@ contracts moves the pins together.
 | `byte-identity` | Both canonical file sets are complete and the portal's copy of the API's `openapi.json` equals the API's; the constants the API copies from the ETL still match; the API's read models match the ETL's migrations, the marts' dbt contracts and `marts.mart_builds`; and, rebuilt from the pinned sim and ETL (about two minutes), the reference chain's files equal the ETL's and the knot-shore chain's equal the API's; and the portal's offline snapshots equal a fresh export from the pinned API | `bash scripts/check_byte_identity.sh [--rebuild]`, `python3 services/api/scripts/check_etl_contract.py services/etl`, `python3 scripts/check_schema_contract.py` and, in `services/api`, `python scripts/export_summary_snapshots.py --out ../portal/fixtures/api-snapshots --check` |
 | `readme-guard` | This README's rule names, counts, window and about links, the default window in compose and the Dockerfiles, and the API paths, against the pinned services | `python3 scripts/check_platform_readme.py` |
 | `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database), on Ubuntu and on Windows with Git Bash, and a pip-audit of `requirements-dev.txt` that fails on any advisory not accepted in `.github/pip-audit-allowlist.txt`; it also runs when any workflow file changes, since the tests check the workflows | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy`, `python -m pytest` and `pip-audit --strict -r requirements-dev.txt` |
+| `ci` | Not a check of its own: on every pull request it runs each workflow above whose files changed, and its `gate` job fails when any of them failed or was cancelled. `gate` is the one check to require on `main` | none |
 | `daily-pipeline` | Not a check: the live system's daily load, dispatched at 10:07 UTC by Cloud Scheduler with a cron at 11:23 UTC as the backup, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
-`docs/`.
+`docs/`, on a push by their own filters and on a pull request through `ci`.
 
 ## Contributing
 

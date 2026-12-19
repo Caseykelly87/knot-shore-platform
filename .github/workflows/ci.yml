@@ -1,0 +1,124 @@
+name: ci
+
+# Every pull request into dev or main starts this workflow, so the gate job
+# at the end always reports. The changes job lists the files the pull
+# request changes, with plain git diff, and each check workflow runs only
+# when its own files changed, as its push trigger decides on a push:
+#
+# - byte-identity and e2e-smoke: anything outside Markdown and docs/,
+#   a submodule pin included;
+# - bigquery: the export, its models, their tests and pins;
+# - scripts: scripts/, tests/, the tool pins and any workflow file, since
+#   tests/test_workflows.py checks the workflows;
+# - readme-guard: always.
+#
+# A change to this file runs every check. The gate is the one check to
+# require on main: it passes when every job it needs passed or was skipped
+# because its files did not change, and fails when any of them failed or
+# was cancelled. A path filter on a required check would leave it waiting
+# for a run that never starts.
+on:
+  pull_request:
+    branches: [dev, main]
+
+# Read-only token: no job here writes to the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      smoke: ${{ steps.diff.outputs.smoke }}
+      bigquery: ${{ steps.diff.outputs.bigquery }}
+      scripts: ${{ steps.diff.outputs.scripts }}
+    steps:
+      # The pull request's merge commit and its first parent, the tip of
+      # the base branch, so the diff is what merging would change. The
+      # submodules are not needed: a pin change shows as the submodule's
+      # path.
+      - name: Check out the merge commit and the base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: List the changed files
+        id: diff
+        shell: bash
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          echo "$changed"
+          smoke=false
+          bigquery=false
+          scripts=false
+          while IFS= read -r path; do
+            case "$path" in
+              "") continue ;;
+              .github/workflows/ci.yml) smoke=true; bigquery=true; scripts=true ;;
+            esac
+            case "$path" in
+              *.md | docs/*) ;;
+              *) smoke=true ;;
+            esac
+            case "$path" in
+              bigquery/* | scripts/export_bigquery.py | scripts/bq_tables.py \
+              | tests/test_export_bigquery.py | tests/test_bigquery_models.py \
+              | tests/test_bigquery_project.py | requirements-bigquery*.txt \
+              | .github/workflows/bigquery.yml) bigquery=true ;;
+            esac
+            case "$path" in
+              scripts/* | tests/* | pyproject.toml | requirements-dev.txt \
+              | .github/pip-audit-allowlist.txt | .github/workflows/*.yml) scripts=true ;;
+            esac
+          done <<< "$changed"
+          {
+            echo "smoke=$smoke"
+            echo "bigquery=$bigquery"
+            echo "scripts=$scripts"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  readme-guard:
+    uses: ./.github/workflows/readme-guard.yml
+
+  byte-identity:
+    needs: changes
+    if: needs.changes.outputs.smoke == 'true'
+    uses: ./.github/workflows/byte-identity.yml
+
+  e2e-smoke:
+    needs: changes
+    if: needs.changes.outputs.smoke == 'true'
+    uses: ./.github/workflows/e2e-smoke.yml
+
+  bigquery:
+    needs: changes
+    if: needs.changes.outputs.bigquery == 'true'
+    uses: ./.github/workflows/bigquery.yml
+
+  scripts:
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    uses: ./.github/workflows/scripts.yml
+
+  gate:
+    if: always()
+    needs: [changes, readme-guard, byte-identity, e2e-smoke, bigquery, scripts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if a job failed or was cancelled
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$RESULTS" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
+            echo "::error::A job this gate needs failed or was cancelled."
+            exit 1
+          fi

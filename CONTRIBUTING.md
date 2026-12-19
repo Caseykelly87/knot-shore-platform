@@ -69,5 +69,8 @@ and the providers' consoles.
 
 ## Pull requests
 
-Fill in the pull request template. The workflows in `.github/workflows` must
-pass before a merge. Documentation-only changes run the README guard alone.
+Fill in the pull request template. Every pull request runs `ci`, which runs
+each check workflow whose files changed (a documentation-only change runs
+the README guard alone) and ends in the `gate` job. The gate fails when any
+check it ran failed or was cancelled, and it is the one check to require
+on `main`.
