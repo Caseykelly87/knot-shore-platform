@@ -25,6 +25,8 @@ merged.
 | `DATABASE_URL` | secret | Google Secret Manager, read by Cloud Run | the API (Neon pooled URL, read-only role) |
 | `DATABASE_URL_SECRET_VERSION` | variable | GitHub, the API repository | the version of `DATABASE_URL` the API's Deploy workflow deploys; `latest` when unset |
 | `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 15000; a page waits at most 20 seconds for the API in total) |
+| `PUBLISH_FIXTURE_PAGES` | setting | the portal's Vercel project, Production, only during an API outage | the portal's build: `true` lets a production build publish pages built from fixtures (see "Deploying the portal during an API outage"); unset otherwise |
+| `PORTAL_URL` | variable | GitHub, the portal repository | the portal's `deploy-check` workflow, which reads every page at that address after each production deployment; the workflow does nothing while it is unset |
 | GitHub dispatch token | fine-grained personal access token | the `Authorization` header of the Cloud Scheduler job `daily-pipeline-dispatch` | the daily dispatch at 10:07 UTC (see "The daily trigger") |
 
 `LIVE_PIPELINE_ENABLED` must be a repository variable: GitHub decides
@@ -1020,6 +1022,50 @@ after a revalidation, and reads a page that came back from the fixtures
 again once the portal renders it anew. To recover, fix the API, then run
 the workflow by hand with no dates: it clears the cache and rebuilds
 every listed page.
+
+## Deploying the portal during an API outage
+
+The portal's Vercel build wakes the API first: it asks `/health` every
+2 seconds for at most 60 seconds, and says in the build log why when it
+gives up. After `next build` it reads every prerendered data page, and a
+production build in which any page was built from fixtures fails with
+the pages named ("N of M prerendered data pages were built from
+fixtures, not the database"). The deployment already live stays live.
+The portal's README describes both steps ("The Vercel build").
+
+Usually, wait: fix the API (see "When a run fails" and the API's logs),
+then redeploy the portal from Vercel.
+
+To publish a portal change during a real outage anyway:
+
+1. In the portal's Vercel project, set `PUBLISH_FIXTURE_PAGES` to `true`
+   for the Production environment. Only exactly `true` turns it on; the
+   build log reports any other value as off.
+2. Redeploy. The build log says "PUBLISH_FIXTURE_PAGES is true, so this
+   production build publishes N of M data pages built from fixtures
+   instead of the database" and names them. Each page says on the page
+   that it shows the portal's copy.
+3. The portal's deploy check fails for this deployment and opens the
+   issue "Production deploy has pages built from fixtures". That is
+   expected.
+4. Once the API serves the database again, delete the variable in
+   Vercel. Then either run the daily workflow by hand with no dates,
+   which revalidates and checks every page, or let the pages recover on
+   their own: Next renders a fixture page from the API again on its
+   first visit after 5 minutes. Close the issue once the pages show the
+   database.
+
+### When the portal's deploy check fails
+
+The portal repository's `deploy-check` workflow runs after each
+successful production deployment and reads every prerendered data page
+at `PORTAL_URL` once, without revalidating. Its log lists each page and
+what it says it was built from. A page built from fixtures there means
+the deployment was published with `PUBLISH_FIXTURE_PAGES` on, or a page
+fell back after the build. Fix the API if it is down, then run the
+daily workflow by hand with no dates. A page that answers an error or
+has no freshness element is a portal fault: look at the portal's
+runtime logs in Vercel.
 
 ## The simulator's calendar
 
