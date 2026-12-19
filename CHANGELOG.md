@@ -85,6 +85,18 @@ pins are part of this repository, so a pin change is listed as a change.
   changed; 0017 records the switch. The runbook calls the switch's
   command-line steps "operator" steps and keeps the dispatch token's
   settings and dates in the owner's private notes.
+- Pull requests run one workflow, `ci.yml`. Its `changes` job lists the
+  changed files with `git diff` and runs `byte-identity`, `e2e-smoke`,
+  `bigquery` and `scripts` only when their own files changed, as their
+  push filters do; `readme-guard` always runs. Its `gate` job always runs
+  and fails when any of them failed or was cancelled, and it is the one
+  check to require on `main`. The five check workflows keep their push
+  triggers, take `workflow_call` in place of `pull_request`, and each
+  names its own concurrency group, since a called workflow sees the
+  caller's name. Before, a pull request that changed only Markdown
+  started no check but the README guard, so a required check never
+  reported. `tests/test_ci_gate.py` checks the triggers, the gate and the
+  changes job's decisions.
 
 ### Fixed
 

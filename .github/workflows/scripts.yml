@@ -16,23 +16,16 @@ on:
       - ".github/pip-audit-allowlist.txt"
       # tests/test_workflows.py checks the other workflows too.
       - ".github/workflows/*.yml"
-  pull_request:
-    branches: [dev, main]
-    paths:
-      - "scripts/**"
-      - "tests/**"
-      - "pyproject.toml"
-      - "requirements-dev.txt"
-      - ".github/pip-audit-allowlist.txt"
-      # tests/test_workflows.py checks the other workflows too.
-      - ".github/workflows/*.yml"
+  # Pull requests run this workflow through ci.yml, which ends in the
+  # gate check.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: scripts-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

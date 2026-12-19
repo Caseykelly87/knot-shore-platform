@@ -3,8 +3,9 @@ name: readme-guard
 on:
   push:
     branches: [dev, main]
-  pull_request:
-    branches: [dev, main]
+  # Pull requests run this workflow through ci.yml, which ends in the
+  # gate check.
+  workflow_call:
   workflow_dispatch:
 
 # Read-only token: no job here writes to the repository.
@@ -12,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: readme-guard-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

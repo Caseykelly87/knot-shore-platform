@@ -21,24 +21,16 @@ on:
       - "tests/test_bigquery_project.py"
       - "requirements-bigquery*.txt"
       - ".github/workflows/bigquery.yml"
-  pull_request:
-    branches: [dev, main]
-    paths:
-      - "bigquery/**"
-      - "scripts/export_bigquery.py"
-      - "scripts/bq_tables.py"
-      - "tests/test_export_bigquery.py"
-      - "tests/test_bigquery_models.py"
-      - "tests/test_bigquery_project.py"
-      - "requirements-bigquery*.txt"
-      - ".github/workflows/bigquery.yml"
+  # Pull requests run this workflow through ci.yml, which ends in the
+  # gate check.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: bigquery-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
