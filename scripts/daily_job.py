@@ -33,7 +33,8 @@ Commands::
                                                  run-daily (gap-fill)
     replace --output DIR --start D --end D [--with-macro] [--trigger NAME]
                                                  backfill (re-load a range)
-    build-marts --dbt-python PY                  dbt build (incremental) under the ETL's run lock
+    build-marts --dbt-python PY                  dbt build (incremental) under the ETL's run lock,
+                                                 then record its results (warns only)
     status [--run-ids IDS]                       data through, this job's run (the newest of
                                                  IDS, else the newest run), row counts (JSON)
     counts                                       row counts as one line
@@ -85,7 +86,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
@@ -730,7 +731,20 @@ def _dbt_build(dbt_python: str) -> int:
 
 
 def cmd_build_marts(args: argparse.Namespace) -> int:
-    """Build the dbt marts incrementally while holding the run lock."""
+    """Build the dbt marts incrementally while holding the run lock, then
+    record the build's results (``_record_dbt_results``) whatever dbt's
+    exit code was. Recording never changes this command's outcome."""
+    ran: dict[str, Any] = {}
+    try:
+        return _build_marts_under_lock(args, ran)
+    finally:
+        if ran:
+            _record_dbt_results(ran["load_id"], ran["started_at"])
+
+
+def _build_marts_under_lock(args: argparse.Namespace, ran: dict[str, Any]) -> int:
+    """The build under the run lock. Fills ``ran`` with the newest load id
+    and the time just before dbt started, once dbt has run."""
     lock = _run_lock_session(_run_lock_key())
     waited = 0.0
     locked = False
@@ -747,7 +761,9 @@ def cmd_build_marts(args: argparse.Namespace) -> int:
         print("build-marts: holding the grocery run lock; no load can start until the "
               "build ends", flush=True)
         before = _newest_load_id()
+        started_at = datetime.now(UTC)
         code = _dbt_build(args.dbt_python)
+        ran.update(load_id=before, started_at=started_at)
         locked = False
         released = _release(lock)
         if code != 0:
@@ -767,6 +783,46 @@ def cmd_build_marts(args: argparse.Namespace) -> int:
                 _release(lock)
         finally:
             lock.close()
+
+
+# How long the ETL's recorder may take before the job gives up on it.
+DBT_RECORD_TIMEOUT_SECONDS = 60
+
+
+def _record_dbt_results(load_id: int | None, started_at: datetime) -> bool:
+    """Record the build that just ran: the ETL's ``python -m src.dbt_results
+    record`` reads the run_results.json and manifest.json dbt left in the
+    warehouse's target folder and writes ops.dbt_builds and
+    ops.dbt_test_results. ``--not-before`` is when dbt started, so a file
+    from an earlier build is refused. A recorder that is missing (an ETL
+    pinned before it), fails, or runs past DBT_RECORD_TIMEOUT_SECONDS
+    only prints a warning: recording never fails the pipeline. Returns
+    whether the build was recorded."""
+    target = ETL_DIR / "warehouse" / "target"
+    command = [
+        sys.executable, "-m", "src.dbt_results", "record",
+        "--results", str(target / "run_results.json"),
+        "--manifest", str(target / "manifest.json"),
+        "--not-before", started_at.isoformat(),
+    ]
+    if load_id is not None:
+        command += ["--load-id", str(load_id)]
+    try:
+        result = subprocess.run(
+            command, cwd=ETL_DIR, check=False, timeout=DBT_RECORD_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        reason = f"the recorder ran past {DBT_RECORD_TIMEOUT_SECONDS} s"
+    except OSError as exc:
+        reason = f"could not start the recorder ({type(exc).__name__})"
+    else:
+        if result.returncode == 0:
+            print("build-marts: recorded the build's results in ops.dbt_builds", flush=True)
+            return True
+        reason = f"the recorder exited {result.returncode}; its log line above says why"
+    print(f"::warning title=dbt results not recorded::{reason}. The build's outcome is "
+          "unchanged; only the pipeline page's record of it is missing.", flush=True)
+    return False
 
 
 def _release(lock: Any) -> bool:

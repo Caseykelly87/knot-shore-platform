@@ -8,6 +8,11 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- `build-marts` records every dbt build's results after the build, also
+  for a build a failing test stopped, with the ETL's `python -m
+  src.dbt_results record` (the dbt start time as `--not-before`, the load
+  id read before the build). A recorder that fails, is missing or runs
+  past 60 seconds only prints a "dbt results not recorded" warning.
 - `docs/runbook.md`: deploying the portal during an API outage with
   `PUBLISH_FIXTURE_PAGES`, and what to do when the portal's deploy check
   fails. The settings table lists `PUBLISH_FIXTURE_PAGES` and the portal

@@ -8,8 +8,10 @@ load that is still running."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 
 import daily_job
@@ -74,6 +76,24 @@ def use(
     monkeypatch.setattr(daily_job, "_run_lock_session", session)
     monkeypatch.setattr(daily_job, "_dbt_build", dbt)
     monkeypatch.setattr(daily_job, "_newest_load_id", newest_load_id)
+    monkeypatch.setattr(daily_job, "_record_dbt_results", record)
+
+
+# The real recorder call, kept before any test replaces it.
+_real_record = daily_job._record_dbt_results
+
+# What build-marts asked the recorder to record: (load id, dbt start), in order.
+RECORDED: list[tuple[int | None, object]] = []
+
+
+def record(load_id: int | None, started_at: object) -> bool:
+    RECORDED.append((load_id, started_at))
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _clear_recorded() -> None:
+    RECORDED.clear()
 
 
 def build() -> int:
@@ -257,3 +277,102 @@ def test_dbt_gets_extra_vars_only_when_ks_dbt_vars_is_set(
         ["/opt/dbt/bin/python", "run_dbt.py", "build",
          "--vars", '{"expected_net_sales_by_chain": {}}'],
     ]
+
+
+# --- recording the build's results -----------------------------------------
+
+
+def test_a_build_is_recorded_after_the_lock_is_released(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(monkeypatch, FakeLock(events))
+    assert build() == 0
+    [(load_id, started_at)] = RECORDED
+    assert load_id == 41
+    assert isinstance(started_at, datetime) and started_at.tzinfo is not None
+
+
+def test_a_build_a_test_failed_is_recorded_too_and_still_fails(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(monkeypatch, FakeLock(events), dbt_exit=1)
+    assert build() == daily_job.EXIT_FAILED
+    assert [r[0] for r in RECORDED] == [41]
+
+
+def test_nothing_is_recorded_when_dbt_never_ran(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(monkeypatch, FakeLock(events, busy=10_000))
+    assert build() == daily_job.EXIT_FAILED
+    assert RECORDED == []
+
+
+@pytest.mark.parametrize("dbt_exit", [0, 1])
+def test_a_recorder_that_fails_changes_nothing_but_a_warning(
+    events: list[str], sleeps: list[float], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], dbt_exit: int,
+) -> None:
+    use(monkeypatch, FakeLock(events), dbt_exit=dbt_exit)
+    monkeypatch.setattr(daily_job, "_record_dbt_results", _real_record)
+
+    def recorder(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(daily_job.subprocess, "run", recorder)
+    expected = 0 if dbt_exit == 0 else daily_job.EXIT_FAILED
+    assert build() == expected
+    warning = "::warning title=dbt results not recorded::the recorder exited 1"
+    assert warning in capsys.readouterr().out
+
+
+def test_the_recorder_is_the_etls_command_on_dbts_own_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[tuple[list[str], dict]] = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(daily_job, "ETL_DIR", tmp_path)
+    monkeypatch.setattr(daily_job.subprocess, "run", run)
+    started = datetime(2026, 12, 19, 10, 7, tzinfo=timezone.utc)
+    assert _real_record(47, started) is True
+    [(command, kwargs)] = calls
+    target = tmp_path / "warehouse" / "target"
+    assert command[1:] == [
+        "-m", "src.dbt_results", "record",
+        "--results", str(target / "run_results.json"),
+        "--manifest", str(target / "manifest.json"),
+        "--not-before", "2026-12-19T10:07:00+00:00",
+        "--load-id", "47",
+    ]
+    assert kwargs["cwd"] == tmp_path and kwargs["check"] is False
+    assert kwargs["timeout"] == daily_job.DBT_RECORD_TIMEOUT_SECONDS
+    assert "recorded the build's results" in capsys.readouterr().out
+
+    calls.clear()
+    assert _real_record(None, started) is True
+    assert "--load-id" not in calls[0][0]
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (subprocess.TimeoutExpired(["x"], 60), "ran past 60 s"),
+        (FileNotFoundError("no python"), "could not start the recorder (FileNotFoundError)"),
+    ],
+)
+def test_a_recorder_that_hangs_or_cannot_start_only_warns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    error: Exception, reason: str,
+) -> None:
+    def run(command, **kwargs):
+        raise error
+
+    monkeypatch.setattr(daily_job, "ETL_DIR", tmp_path)
+    monkeypatch.setattr(daily_job.subprocess, "run", run)
+    assert _real_record(1, datetime.now(timezone.utc)) is False
+    out = capsys.readouterr().out
+    assert "::warning title=dbt results not recorded::" in out and reason in out
