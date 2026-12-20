@@ -8,6 +8,35 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- Signed-in exception triage in the local stack and the daily job
+  (decision 0019). The compose stack creates `ks_app`, the role the
+  API's `/triage` routes connect as, before the ETL migrates, and turns
+  the routes on in the `api` service with a local issuer and the public
+  half of a key pair that `scripts/acceptance.sh` makes for each run in
+  the git-ignored `.local/triage-test-key`. Once the pinned ETL has the
+  triage schema and the pinned API its routes, the acceptance run signs
+  its own session tokens and checks the round trip: tokens refused when
+  missing, expired or minted for another origin; an analyst added to
+  the main workspace acknowledges a flag, changes its status with the
+  version it read (and is refused with an older one), adds a note and
+  reads the audit trail; a second user's demo shows none of the main
+  workspace's rows, through the API and as `ks_app` in the database;
+  `/summary/exceptions` answers the same before and after (apart from
+  `freshness.as_of`) and sets no cookie; and `purge-demos` deletes the
+  demo once it has expired.
+- `daily_job.py purge-demos` and the step "Purge expired triage demos"
+  after the dbt build: runs `triage.purge_expired_demos()` as the owner
+  and deletes at Clerk, with the secret `CLERK_SECRET_KEY`, each user it
+  returns whose account the demo sign-up made; anyone signed in another
+  way (GitHub) is kept and counted. It does nothing before the ETL's
+  revision 0008,
+  skips Clerk with a warning when the secret is not set, never fails the
+  run (`continue-on-error`, and a Clerk error is a warning) and logs
+  counts, never user ids. The job summary has a row for it.
+- `docs/runbook.md`, "Signed-in triage": turning triage on and off, the
+  purge, rotating the Clerk keys and what to do when the demo limit is
+  reached. Decision 0019 records the design.
+
 - `build-marts` records every dbt build's results after the build, also
   for a build a failing test stopped, with the ETL's `python -m
   src.dbt_results record` (the dbt start time as `--not-before`, the load
@@ -38,6 +67,13 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
+- `scripts/check_schema_contract.py` reads the ETL's revision 0008: a
+  migration may keep its statements in a module-level tuple of strings
+  and f-strings over module-level string constants, `JSONB` is a known
+  column type, and `INSERT`, `SELECT`, `GRANT`, `REVOKE`, `CREATE
+  FUNCTION`, `CREATE TRIGGER`, `CREATE POLICY` and `ALTER TABLE ...
+  ENABLE ROW LEVEL SECURITY` are passed over as statements that change no
+  table's columns.
 - README: the live demo is at https://knotshore.caseykelly.dev, the
   portal's public address. The Vercel address still serves the same
   deployment.

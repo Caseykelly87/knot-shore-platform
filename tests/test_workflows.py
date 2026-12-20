@@ -165,6 +165,24 @@ def test_a_quiet_scheduled_run_skips_only_the_build_and_the_warm_up() -> None:
         "- name: Build the dbt marts")
 
 
+def test_the_demo_purge_runs_after_the_build_and_cannot_fail_the_run() -> None:
+    """Expired triage demos are purged after the dbt build, on production
+    only, with the Clerk key from its own secret; a failure of the step
+    is shown but never fails the run (decision 0019)."""
+    text = daily()
+    purge = step_block(text, "Purge expired triage demos")
+    assert "daily_job.py purge-demos" in purge
+    assert "        continue-on-error: true\n" in purge
+    assert "        if: env.TARGET == 'production'\n" in purge
+    assert "CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}" in purge
+    assert "DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}" in purge
+    assert text.index("- name: Build the dbt marts") < text.index(
+        "- name: Purge expired triage demos") < text.index("- name: Wake the API")
+    # The key reaches this step and no other.
+    assert text.count("secrets.CLERK_SECRET_KEY") == 1
+    assert "PURGE_OUTCOME: ${{ steps.purge.outcome }}" in text
+    assert '"| Expired triage demos |' in text
+
 def test_the_environments_come_from_a_cache_keyed_on_what_they_install() -> None:
     text = daily()
     cache = step_block(text, "Restore the sim, ETL and dbt environments")

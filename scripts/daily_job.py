@@ -52,6 +52,9 @@ Commands::
                                                  refresh failures in a row
     mark-failed --run-ids IDS --reason TEXT [--trigger NAME]
                                                  leave this job's runs failed
+    purge-demos                                  delete expired triage demo workspaces, then
+                                                 their users at Clerk (CLERK_SECRET_KEY);
+                                                 warns, never fails, on a Clerk error
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
 run lock (nothing was loaded; not a failure of this run).
@@ -64,10 +67,11 @@ index and insight pages, then a drilldown for every store in
 ``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
 
 ``trigger``, ``chain-check``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
-``quiet-check``, ``macro-check`` and ``mark-failed`` also write their results as
-``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
-prints the database URL, any part of it or the revalidation secret;
-database errors are reported by exception type only.
+``quiet-check``, ``macro-check``, ``mark-failed`` and ``purge-demos`` also write their
+results as ``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
+prints the database URL, any part of it, the revalidation secret or the
+Clerk secret key; database errors are reported by exception type only,
+and ``purge-demos`` reports user ids only as a count.
 """
 
 from __future__ import annotations
@@ -1556,6 +1560,158 @@ def cmd_mark_failed(args: argparse.Namespace) -> int:
     return 0
 
 
+# Demo workspaces of signed-in triage (the ETL's revision 0008, decision
+# 0019) expire after 24 hours. The database deletes them; their users are
+# then deleted at Clerk with its Backend API, so a demo leaves no account
+# behind. Only a user the purge left with no workspace at all is deleted,
+# and only when Clerk shows an account the demo sign-up made: a generated
+# username and no GitHub link, email address or phone number. Anyone else
+# who started a demo (someone signed in with GitHub) keeps their account.
+CLERK_API_URL = "https://api.clerk.com/v1"
+CLERK_KEY_ENV = "CLERK_SECRET_KEY"
+CLERK_TIMEOUT_SECONDS = 15
+# Waits before the second and third try of one user's deletion, after no
+# answer, 429 or a 5xx; a Retry-After header is honoured up to 10 s.
+CLERK_RETRY_DELAYS = (2.0, 5.0)
+# The database holds user ids to this shape (triage.members_user_id_check);
+# anything else is never put into a URL.
+CLERK_USER_ID = re.compile(r"[A-Za-z0-9_]{1,64}")
+# The portal's demo sign-up (lib/auth/demo-credentials.ts) makes these.
+DEMO_USERNAME = re.compile(r"demo_[0-9a-f]{16}")
+PURGE_SQL = "SELECT user_id FROM triage.purge_expired_demos() AS purged (user_id)"
+PURGE_PRESENT_SQL = (
+    "SELECT to_regprocedure('triage.purge_expired_demos()') IS NOT NULL AS present"
+)
+
+
+def _clerk_call(method: str, user_id: str, secret: str) -> tuple[int, bytes]:
+    """One Backend API call on one user, tried again after no answer, 429
+    or a 5xx: the last HTTP status (0: no answer) and the body of a 2xx.
+    Neither the key nor the user id is printed, here or by the caller."""
+    url = f"{CLERK_API_URL}/users/{user_id}"
+    headers = {"Authorization": f"Bearer {secret}", "User-Agent": "knot-shore-daily-job"}
+    status = 0
+    for attempt in range(len(CLERK_RETRY_DELAYS) + 1):
+        request = urllib.request.Request(url, method=method, headers=headers)
+        retry_headers: dict = {}
+        try:
+            with urllib.request.urlopen(request, timeout=CLERK_TIMEOUT_SECONDS) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as exc:
+            status, retry_headers = exc.code, dict(exc.headers or {})
+        except (urllib.error.URLError, OSError):
+            status = 0
+        if status not in (0, 429) and status < 500:
+            return status, b""
+        if attempt < len(CLERK_RETRY_DELAYS):
+            time.sleep(_retry_after(retry_headers, CLERK_RETRY_DELAYS[attempt], cap=10.0))
+    return status, b""
+
+
+def _clerk_delete(user_id: str, secret: str) -> int:
+    """DELETE one user at Clerk: the last HTTP status (0: no answer)."""
+    return _clerk_call("DELETE", user_id, secret)[0]
+
+
+def is_generated_demo_account(user: object) -> bool:
+    """True only for an account the portal's demo sign-up made: a
+    generated username and no external account, email address or phone
+    number. Anything missing or of another shape is not one."""
+    if not isinstance(user, dict):
+        return False
+    username = user.get("username")
+    if not isinstance(username, str) or not DEMO_USERNAME.fullmatch(username):
+        return False
+    return all(user.get(field) == [] for field in
+               ("external_accounts", "email_addresses", "phone_numbers"))
+
+
+def _clerk_demo_account(user_id: str, secret: str) -> tuple[int, bool]:
+    """GET one user: the status, and whether it is a generated demo account."""
+    status, body = _clerk_call("GET", user_id, secret)
+    if not 200 <= status < 300:
+        return status, False
+    try:
+        user = json.loads(body)
+    except ValueError:
+        return status, False
+    return status, is_generated_demo_account(user)
+
+
+def clerk_outcome(statuses: Sequence[int]) -> tuple[int, int, str]:
+    """(deleted, failed, a summary of the failures by status) for the last
+    status of each user's deletion. 404 counts as deleted: the user is
+    already gone at Clerk."""
+    deleted = sum(1 for s in statuses if 200 <= s < 300 or s == 404)
+    failures: dict[str, int] = {}
+    for s in statuses:
+        if not (200 <= s < 300 or s == 404):
+            name = "no answer" if s == 0 else f"HTTP {s}"
+            failures[name] = failures.get(name, 0) + 1
+    summary = ", ".join(f"{n} x {name}" for name, n in sorted(failures.items()))
+    return deleted, len(statuses) - deleted, summary
+
+
+def cmd_purge_demos(_: argparse.Namespace) -> int:
+    """Run triage.purge_expired_demos() as the owner, then delete each user
+    it returns at Clerk. Skipped with a note when the database has no
+    triage schema yet. Without CLERK_SECRET_KEY the database rows are
+    still purged and Clerk is skipped. A Clerk error is a warning, never a
+    failure: the purge has committed by then, and the run goes on."""
+    present = _query(PURGE_PRESENT_SQL)
+    if not present or not present[0]["present"]:
+        print("purge-demos: the database has no triage schema yet (the ETL's revision "
+              "0008); nothing to purge")
+        _github_output({"purge_status": "no-schema", "purged_users": 0})
+        return 0
+    user_ids = [str(r["user_id"]) for r in _query(PURGE_SQL, write=True)]
+    count = len(user_ids)
+    print(f"purge-demos: expired demo workspaces deleted; {count} user"
+          f"{'' if count == 1 else 's'} left with no workspace")
+    values: dict[str, object] = {"purge_status": "purged", "purged_users": count,
+                                 "clerk_deleted": 0, "clerk_failed": 0}
+    if not count:
+        _github_output(values)
+        return 0
+    secret = os.environ.get(CLERK_KEY_ENV, "").strip()
+    if not secret:
+        print(f"purge-demos: warning: {CLERK_KEY_ENV} is not set, so the {count} user"
+              f"{'' if count == 1 else 's'} were not deleted at Clerk", file=sys.stderr)
+        values["purge_status"] = "clerk-skipped"
+        _github_output(values)
+        return 0
+    statuses: list[int] = []
+    refused = kept = 0
+    for user_id in user_ids:
+        if not CLERK_USER_ID.fullmatch(user_id):
+            refused += 1
+            continue
+        status, generated = _clerk_demo_account(user_id, secret)
+        if status == 404 or not 200 <= status < 300:
+            # Already gone (404 counts as deleted), or Clerk did not answer.
+            statuses.append(status)
+        elif not generated:
+            kept += 1
+        else:
+            statuses.append(_clerk_delete(user_id, secret))
+    deleted, failed, summary = clerk_outcome(statuses)
+    failed += refused
+    if refused:
+        summary = ", ".join(x for x in (summary, f"{refused} x not a user id") if x)
+    print(f"purge-demos: deleted {deleted} of {count} at Clerk")
+    if kept:
+        print(f"purge-demos: kept {kept} account{'' if kept == 1 else 's'} the demo sign-up "
+              f"did not make (signed in another way)")
+    if failed:
+        print(f"purge-demos: warning: {failed} of {count} could not be deleted at Clerk "
+              f"({summary}); delete them by hand (docs/runbook.md, Signed-in triage)",
+              file=sys.stderr)
+    values.update({"clerk_deleted": deleted, "clerk_failed": failed, "clerk_kept": kept,
+                   "purge_status": "clerk-failed" if failed else "purged"})
+    _github_output(values)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="daily_job.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1612,6 +1768,7 @@ def build_parser() -> argparse.ArgumentParser:
     quiet.add_argument("--trigger", default="")
     quiet.add_argument("--run-id", type=_optional_int, default=None,
                        help="this run's own run id (the status step's run_id)")
+    sub.add_parser("purge-demos")
     trig = sub.add_parser("trigger")
     trig.add_argument("--event", required=True)
     trig.add_argument("--requested", default="")
@@ -1624,7 +1781,7 @@ COMMANDS = {
     "clean-day-flags": cmd_clean_day_flags, "warm": cmd_warm, "revalidate": cmd_revalidate,
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
     "trigger": cmd_trigger, "build-marts": cmd_build_marts, "chain-check": cmd_chain_check,
-    "quiet-check": cmd_quiet_check,
+    "quiet-check": cmd_quiet_check, "purge-demos": cmd_purge_demos,
 }
 
 

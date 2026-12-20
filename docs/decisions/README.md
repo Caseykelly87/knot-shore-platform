@@ -22,3 +22,4 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0016](0016-cloud-scheduler-dispatches-the-daily-run.md) | Cloud Scheduler dispatches the daily run at a fixed time; GitHub's cron stays as the backup |
 | [0017](0017-switch-the-live-chain-through-a-rebuilt-branch.md) | The live chain is switched by building its history in a Neon branch, checking it through an untrafficked API revision and pointing the settings at it |
 | [0018](0018-nightly-bigquery-export.md) | Each night a separate, non-fatal job copies the database to BigQuery with batch loads and builds same-store sales there, every query capped in bytes billed |
+| [0019](0019-signed-in-triage-on-the-portal-subdomain.md) | Signed-in exception triage: Clerk on the portal's subdomain only, state in Postgres under row-level security with a trigger-written audit log, one API entry point, a sandbox-only demo |

@@ -138,6 +138,24 @@ follow the list.
   `/summary/departments` (10). `/departments`, `/exceptions` and
   `/about/detection-quality` answer 200, and `/stores/99`, `/stores/9`
   (no such store in this chain) and `/stores/1abc` answer 404.
+- **Signed-in triage** ([0019](docs/decisions/0019-signed-in-triage-on-the-portal-subdomain.md)),
+  once the pinned ETL has the triage schema and the pinned API its
+  `/triage` routes. The run makes an RSA key pair for itself in the
+  git-ignored `.local/triage-test-key`, gives the API the public half and
+  signs session tokens with the private half, so no sign-in service is
+  involved. A request with no token, an expired one or one minted for
+  another origin answers 401. An analyst whom the owner added to the main
+  workspace acknowledges the newest flag, changes its status with the
+  version it read (an older version answers 409 `stale`), adds a note,
+  and reads the audit trail the database wrote. A second user has no
+  workspace, starts a demo, and sees none of the main workspace's rows,
+  through the API and as `ks_app` in the database. `/summary/exceptions`
+  answers the same before and after, apart from the time of the answer
+  (`freshness.as_of`), and sets no cookie. Then
+  `daily_job.py purge-demos` leaves the live demo alone, and deletes it
+  and names its one user once it has expired (Clerk is skipped: no
+  secret key exists here). With pins from before triage, the run checks
+  only that `purge-demos` finds no triage schema and does nothing.
 - **The marts' access and content.** `marts.department_summary` covers
   2026-01-03; `ks_reader` can select from every mart table when logged
   in with its own password, as the API is, and `ks_landing_reader` from
@@ -277,6 +295,9 @@ graph LR
    it for `ks_reader`, and gives `ks_landing_reader` the same grants on
    the landing, run-log and macro tables and nothing on `marts`. Both are
    login roles Postgres creates on first start (`docker/postgres-init/`).
+   So is `ks_app`, the role the API's triage routes connect as; it gets
+   its grants from the ETL's revision 0008, which grants them when the
+   role exists.
 6. **warehouse** runs `dbt build` on Postgres with
    `KS_READ_ROLE=ks_reader` once read-role-grants exited 0: staging views
    and mart tables over the landing tables for the frozen window, the
@@ -290,7 +311,11 @@ graph LR
    the database stops answering). `api-landing` connects as
    `ks_landing_reader`, which cannot read the marts, so it computes every
    `/summary/*` answer from the landing tables. It has no published port;
-   only the checks talk to it. Healthchecks call `/health`.
+   only the checks talk to it. Healthchecks call `/health`. `api` also
+   has the signed-in triage routes on, through their own pool as
+   `ks_app`, for tokens from a local issuer signed by the key in
+   `KS_TRIAGE_JWT_KEY` (set by the acceptance script; without it a triage
+   request with a token answers 503 and nothing else changes).
 8. **frozen-window-checks** runs once warehouse exited 0 and both APIs
    are healthy. It asks both for every `/summary/*` request
    (`scripts/check_mart_matches_landing.py`) and requires equal figures
@@ -625,6 +650,12 @@ and in `ops.pipeline_runs.trigger`.
   variable `BQ_EXPORT_ENABLED` is `true` ([docs/bigquery.md](docs/bigquery.md),
   [0018](docs/decisions/0018-nightly-bigquery-export.md)). The written
   analysis is [Same-store sales](docs/analysis/same-store-sales.md).
+- After the dbt build, the job purges the expired demo workspaces of
+  signed-in triage and deletes, at Clerk, the accounts the demo sign-up
+  made for them (`purge-demos`); anyone signed in another way is kept. It
+  cannot fail the run, does nothing before the ETL has the triage schema,
+  and logs counts, never user ids
+  ([0019](docs/decisions/0019-signed-in-triage-on-the-portal-subdomain.md)).
 
 The job's steps are in `scripts/daily_job.py`, the same code the compose
 `daily` service runs. Setup, re-runs, backfills, failures, secret
@@ -632,8 +663,9 @@ rotation and restores are in the [runbook](docs/runbook.md); the reasons
 are in decisions [0008](docs/decisions/0008-hosting-on-free-tiers.md) to
 [0012](docs/decisions/0012-dated-threshold-revision.md),
 [0016](docs/decisions/0016-cloud-scheduler-dispatches-the-daily-run.md),
-[0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md)
-and [0018](docs/decisions/0018-nightly-bigquery-export.md).
+[0017](docs/decisions/0017-switch-the-live-chain-through-a-rebuilt-branch.md),
+[0018](docs/decisions/0018-nightly-bigquery-export.md) and
+[0019](docs/decisions/0019-signed-in-triage-on-the-portal-subdomain.md).
 
 ## Service repositories
 

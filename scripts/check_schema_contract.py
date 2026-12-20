@@ -26,10 +26,21 @@ indentation and fails on a mart it cannot find rather than skipping it.
 A column added later with ``ALTER TABLE ... ADD COLUMN`` (one per
 statement) is appended to its table; one renamed with ``ALTER TABLE ...
 RENAME COLUMN`` keeps its place and type under the new name; an
-``UPDATE`` changes rows, not columns, and is passed over. Any other
-statement in an ``upgrade()`` that this script does not understand
-(another ``ALTER TABLE``, ``DROP``, a table ``RENAME``) fails the check
-instead of being skipped, so a later migration cannot slip past it.
+``UPDATE`` changes rows, not columns, and is passed over. So are the
+statements that change no table's columns: ``INSERT`` and ``SELECT``,
+``GRANT`` and ``REVOKE``, ``CREATE FUNCTION``, ``CREATE TRIGGER`` and
+``CREATE POLICY``, and ``ALTER TABLE ... ENABLE ROW LEVEL SECURITY``
+(the ETL's revision 0008, the triage schema). A function's body is not
+read: a function a migration only creates changes nothing until it is
+called. Any other statement in an ``upgrade()`` that this script does
+not understand (another ``ALTER TABLE``, ``DROP``, a table ``RENAME``)
+fails the check instead of being skipped, so a later migration cannot
+slip past it.
+
+The statements may sit in a module-level tuple that ``upgrade()`` loops
+over, written as strings or as f-strings that use module-level string
+constants (revision 0008 writes its id patterns into its checks that
+way).
 
 Standard library only. Exits 0 when every declared table matches, 1
 otherwise, listing each difference.
@@ -56,7 +67,7 @@ SQL_TYPES = {
     "BIGSERIAL": "bigint", "BIGINT": "bigint", "INTEGER": "integer", "INT": "integer",
     "TEXT": "text", "DATE": "date", "DOUBLE PRECISION": "double precision",
     "TIMESTAMPTZ": "timestamptz", "TIMESTAMP WITH TIME ZONE": "timestamptz",
-    "UUID": "uuid",
+    "UUID": "uuid", "JSONB": "jsonb",
 }
 # SQLAlchemy type names, as the Postgres dialect compiles them. String and
 # Text read the same; Float without precision is double precision.
@@ -90,26 +101,35 @@ class Table:
 
 
 def _string_constants(tree: ast.Module) -> dict[str, list[str]]:
-    """Module-level ``NAME = ("a", "b")`` tuples, for ``for x in NAME`` loops."""
+    """Module-level ``NAME = ("a", "b")`` tuples, for ``for x in NAME`` loops.
+
+    An item may be an f-string that uses a module-level string constant
+    defined above it (``USER_ID = r"..."``, then ``f"... '{USER_ID}' ..."``);
+    a tuple with any other item is left out, and a loop over it fails."""
+    strings: dict[str, str] = {}
     found: dict[str, list[str]] = {}
     for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
-            try:
-                value = ast.literal_eval(node.value) if node.value is not None else None
-            except ValueError:
-                continue
-            if isinstance(target, ast.Name) and isinstance(value, tuple) and all(
-                isinstance(v, str) for v in value
-            ):
-                found[target.id] = list(value)
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            continue
+        target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+        if not isinstance(target, ast.Name):
+            continue
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            strings[target.id] = node.value.value
+        elif isinstance(node.value, ast.Tuple):
+            items = [_render(item, strings) for item in node.value.elts]
+            if all(item is not None for item in items):
+                found[target.id] = [item for item in items if item is not None]
     return found
 
 
 def _render(node: ast.expr, names: dict[str, str]) -> str | None:
-    """A string or f-string argument with loop variables substituted."""
+    """A string or f-string argument with loop variables substituted, or a
+    loop variable itself."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if isinstance(node, ast.Name) and node.id in names:
+        return names[node.id]
     if isinstance(node, ast.JoinedStr):
         parts = []
         for value in node.values:
@@ -208,10 +228,16 @@ ADD_COLUMN = re.compile(
 RENAME_COLUMN = re.compile(
     r"^\s*ALTER TABLE ([a-z_]+\.[a-z_]+) RENAME COLUMN ([a-z_]+) TO ([a-z_]+)\s*$", re.I,
 )
-ALLOWED = re.compile(r"^\s*(CREATE (SCHEMA|INDEX|UNIQUE INDEX)|COMMENT ON|UPDATE)\b", re.I)
+# Statements that change no table's columns.
+ALLOWED = re.compile(
+    r"^\s*(CREATE (SCHEMA|INDEX|UNIQUE INDEX|FUNCTION|TRIGGER|POLICY)|COMMENT ON|UPDATE"
+    r"|INSERT INTO|SELECT|GRANT|REVOKE)\b"
+    r"|^\s*ALTER TABLE [a-z_]+\.[a-z_]+ (ENABLE|FORCE) ROW LEVEL SECURITY\s*$",
+    re.I,
+)
 TYPE_AT_START = re.compile(
     r"^(BIGSERIAL|BIGINT|INTEGER|INT|TEXT|DATE|DOUBLE PRECISION|TIMESTAMPTZ|"
-    r"TIMESTAMP WITH TIME ZONE|UUID)\b", re.I,
+    r"TIMESTAMP WITH TIME ZONE|UUID|JSONB)\b", re.I,
 )
 
 

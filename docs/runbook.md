@@ -27,6 +27,7 @@ merged.
 | `API_MODE`, `API_BASE_URL`, `REVALIDATE_SECRET` | settings | the portal's Vercel project | `online`, the API's address, and the same token as the GitHub secret; `API_PAGE_TIMEOUT_MS` is optional (default 15000; a page waits at most 20 seconds for the API in total) |
 | `PUBLISH_FIXTURE_PAGES` | setting | the portal's Vercel project, Production, only during an API outage | the portal's build: `true` lets a production build publish pages built from fixtures (see "Deploying the portal during an API outage"); unset otherwise |
 | `PORTAL_URL` | variable | GitHub, the portal repository | the portal's `deploy-check` workflow, which reads every page at that address after each production deployment; the workflow does nothing while it is unset |
+| `CLERK_SECRET_KEY` | secret | GitHub environment `production` | the job's purge of expired triage demos: deletes their users at Clerk (see "Signed-in triage"); without it the purge removes the database rows only and warns |
 | GitHub dispatch token | fine-grained personal access token | the `Authorization` header of the Cloud Scheduler job `daily-pipeline-dispatch` | the daily dispatch at 10:07 UTC (see "The daily trigger") |
 
 `LIVE_PIPELINE_ENABLED` must be a repository variable: GitHub decides
@@ -982,6 +983,146 @@ deployed before or after this step: it does not read either table. The
 earlier API release does not read them either, so the drop does not wait
 for the API's deploy.
 
+## Signed-in triage
+
+Signed-in users of the portal can triage the flags of
+`marts.exception_list`: acknowledge one, set its status, add notes, and
+read an audit trail ([decision 0019](decisions/0019-signed-in-triage-on-the-portal-subdomain.md)).
+Sign-in is Clerk, on `knotshore.caseykelly.dev` only. Each service
+documents its own part, and this section ties them together:
+
+- the ETL's `docs/database.md`, "Exception triage": the `triage` schema
+  (revision `0008`), the role `ks_app`, the demo limits and the error
+  codes;
+- the API's `docs/deploy.md`, "Triage": the secret `TRIAGE_DATABASE_URL`
+  and the service variables `TRIAGE_ENABLED`, `CLERK_ISSUER`,
+  `CLERK_AUTHORIZED_PARTIES` and `CLERK_JWT_KEY`;
+- the portal's own documentation for its Clerk settings.
+
+### Turning triage on and off
+
+Triage is on only when the API's Cloud Run variable `TRIAGE_ENABLED` is
+`true`. Before that, these must hold, in this order:
+
+1. The role `ks_app` exists, created by the owner with SQL (not on the
+   Neon console's Roles page, where a role joins `neon_superuser`), with
+   `LOGIN` and `NOBYPASSRLS`. Neon takes only a plaintext password, so
+   psql's `\password` does not work there; set it with
+   `ALTER ROLE ks_app PASSWORD '<password>';`.
+2. The ETL's revision `0008` has run on the live database. The daily
+   job's first step migrates, so this happens on the first run after the
+   ETL pin moves. If `ks_app` was created after that run, the owner runs
+   `SELECT triage.grant_app_role();` once.
+3. The API's secret and variables are set as its `docs/deploy.md` says,
+   and the API is deployed.
+4. The portal's Clerk settings are set and the portal is deployed.
+5. The owner's own Clerk user is added to the main workspace with the
+   analyst role:
+
+   ```sql
+   INSERT INTO triage.members (workspace_id, user_id, role)
+   SELECT workspace_id, '<Clerk user id>', 'analyst'
+   FROM triage.workspaces WHERE kind = 'main';
+   ```
+
+   Every other signed-in user can only start a demo.
+6. The secret `CLERK_SECRET_KEY` is set in the GitHub environment
+   `production`, so the daily purge deletes demo users at Clerk.
+
+To turn triage off, turn it off in both places, the portal first:
+
+1. Set the portal's `TRIAGE_ENABLED` to `false` in Vercel and redeploy
+   the portal (the portal reads it when it builds). The header's sign-in
+   link, the `/triage` pages and the triage server actions then answer
+   404, so no visitor can start a sign-up or a demo.
+2. Set the API's `TRIAGE_ENABLED` to `false` on the Cloud Run service:
+   every `/triage` route answers 404 at once.
+
+With only the API off, the portal still shows the sign-in link and its
+demo button, and a visitor can still make a sign-in account that then
+gets nothing; with only the portal off, the API's routes still answer
+anyone with a session token. Nothing public changes either way. The
+triage rows stay in the database. The purge keeps running and keeps
+removing demos as they expire.
+
+`bash scripts/acceptance.sh` checks the whole round trip on the local
+stack with a key pair it makes for each run, so no Clerk instance is
+needed to test a change.
+
+### The purge of expired demos
+
+After the dbt build, the step "Purge expired triage demos" runs
+`scripts/daily_job.py purge-demos` with the owner's connection. It runs
+`triage.purge_expired_demos()`, which deletes every demo workspace past
+its expiry (with its members, triage rows, notes and audit rows) and
+returns the users it left with no workspace. It takes the same lock as
+`triage.start_demo`, so a user restarting a demo waits for it and is not
+returned. Each user returned is then read at Clerk
+(`GET https://api.clerk.com/v1/users/<id>`, with `CLERK_SECRET_KEY`) and
+deleted (`DELETE` on the same address) only when it is an account the
+portal's demo sign-up made: a `demo_` username of 16 hex characters and
+no GitHub link, email address or phone number. Anyone else who started a
+demo, such as someone signed in with GitHub, keeps their account, and
+the summary counts them as kept. The step runs on production only, logs counts and
+never a user id, and cannot fail the run: a Clerk error is a warning, and
+the step has `continue-on-error`. The job summary's row "Expired triage
+demos" shows what it did.
+
+| What the summary or a warning says | What it means | What to do |
+|---|---|---|
+| no triage schema yet | the ETL's revision `0008` has not run | nothing |
+| Clerk skipped, `CLERK_SECRET_KEY` is not set | the rows were purged and the users were not deleted at Clerk | set the secret; delete the leftover users by hand (below) |
+| failed N, with `HTTP 401` or `HTTP 403` in the step's log | the key is wrong, revoked or from another instance | rotate it (below), then delete the leftover users by hand |
+| failed N, with `HTTP 429`, a 5xx or no answer | Clerk was busy or down after three tries | delete the leftover users by hand |
+| kept N | those users signed in another way (GitHub) and keep their accounts | nothing |
+| failed (see the step's log) | the database query failed; nothing was purged | nothing: the next run purges the same demos |
+
+A user whose deletion failed is not named again: their demo is gone. To
+find leftover users, compare Clerk's user list with the members the
+database knows, as the owner role:
+
+```sql
+SELECT DISTINCT user_id FROM triage.members ORDER BY user_id;
+```
+
+A Clerk user who is not in that list, whose last sign-in is more than a
+day old, and who is not the owner has no workspace and can be deleted in
+Clerk's dashboard.
+
+### Rotating the Clerk keys
+
+- `CLERK_SECRET_KEY`: create a new secret key in Clerk's dashboard (API
+  keys), set it in the GitHub environment `production` and in the
+  portal's Vercel project if the portal uses it, redeploy the portal,
+  then delete the old key in Clerk. Dispatch the workflow once; the
+  summary's "Expired triage demos" row shows whether Clerk accepted it
+  (it only reaches Clerk when a demo has expired).
+- `CLERK_JWT_KEY` (the API's variable) is the instance's public key, not
+  a secret. When Clerk rotates its signing key, the API reads the new key
+  from the issuer's JWKS on its own, so sign-in keeps working; set the
+  variable to the new PEM so that tokens are checked again without a
+  network call.
+
+### When the demo limit is reached
+
+At most 50 demos are live at once. The 51st visitor's start answers 429
+`demo_full` with `Retry-After`, and the portal asks them to try later. An
+expired demo stops counting at once, before the purge removes it, so the
+limit frees itself within 24 hours. To see the live demos, as the owner
+role:
+
+```sql
+SELECT count(*) AS live, min(expires_at) AS next_free
+FROM triage.workspaces WHERE kind = 'demo' AND expires_at > now();
+```
+
+If the demos come from a wave of sign-ups rather than visitors, tighten
+sign-ups in Clerk's dashboard (bot protection, or sign-ups off for a
+while). Ending demos early is a write to the live database
+(`UPDATE triage.workspaces SET expires_at = now() WHERE kind = 'demo'
+...`), so only the owner decides it. The limit itself is in the ETL's
+`triage.start_demo()`, and changing it is a new ETL migration.
+
 ## Rotate a secret
 
 Change the value at its source, then everywhere it is stored, then run
@@ -1001,6 +1142,8 @@ the workflow once with no dates to prove it.
   redeploy the portal, then set it in GitHub. Until both match, the
   revalidation step fails.
 - The dispatch token: see "Rotate the token" under "The daily trigger".
+- `CLERK_SECRET_KEY`: see "Rotating the Clerk keys" under "Signed-in
+  triage".
 - `DATABASE_URL_EXPORT` (environment `bigquery`): set a new password
   for `ks_export` in the Neon SQL Editor (`ALTER ROLE ks_export WITH
   PASSWORD ...`), update the secret, then dispatch the workflow; the

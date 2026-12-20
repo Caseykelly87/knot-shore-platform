@@ -19,7 +19,9 @@
 #        v     v                    frozen window, granted to the read role
 #   api        api-landing          the same image on :8000, as the
 #        v     v    (services)      read-only role (marts) and as a role
-#        v     v                    that cannot read them (landing only)
+#        v     v                    that cannot read them (landing only);
+#        v     v                    the api also serves signed-in triage
+#        v     v                    as ks_app
 #   frozen-window-checks (one-shot) the marts give the figures the landing
 #        v                          tables give, and the portal's
 #        v                          committed snapshots equal what the api
@@ -51,6 +53,16 @@
 # scripts/acceptance.sh sets them for its short knot-shore mode
 # (--chain knot-shore): six weeks of knot-shore, then three rehearsal
 # dates across store 25's opening on 2026-04-13.
+#
+# Signed-in triage (decision 0019) is on in the api service. The API
+# accepts a session token signed by the public key in KS_TRIAGE_JWT_KEY
+# (PEM, newlines as literal \n). scripts/acceptance.sh makes a fresh key
+# pair for each run in .local/triage-test-key (git-ignored), sets the
+# variable and signs its own tokens with the private key, so no real
+# sign-in service is involved and no private key is ever committed.
+# Without the variable the stack runs as before, and a triage request
+# with a token answers 503: the issuer below does not exist, so no key
+# can be read from it.
 
 # Local-only settings. Postgres is reachable only on the compose network
 # (no host port), and this user and password exist only so the containers
@@ -66,6 +78,11 @@ x-local-revalidate-secret: &local-revalidate-secret local-only-revalidate-secret
 # The role api-landing connects as: the same grants as ks_reader on the
 # landing tables, none on the marts (docker/postgres-init/01-read-role.sql).
 x-local-landing-reader-url: &local-landing-reader-url postgresql://ks_landing_reader:local-only-landing-password@postgres:5432/knotshore
+# The role the api's triage routes connect as: owns nothing and has no
+# BYPASSRLS, so the triage schema's row-level security applies to it, as
+# to the production role of that name (docker/postgres-init/02-app-role.sql).
+# The ETL's revision 0008 grants it the triage tables when it exists.
+x-local-app-url: &local-app-url postgresql://ks_app:local-only-app-password@postgres:5432/knotshore
 
 # What both API instances share: the port, and the canonical files the
 # API falls back to if the database stops answering. The detection report
@@ -102,8 +119,9 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
       # Creates ks_reader, a local stand-in for the API's read-only role,
-      # on the first start of an empty volume. Its grants come later, from
-      # read-role-grants, because the schemas do not exist yet.
+      # and ks_app, the triage routes' role, on the first start of an
+      # empty volume. Their grants come later, from read-role-grants and
+      # the ETL's migrations, because the schemas do not exist yet.
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # TCP on 127.0.0.1, not the socket: during first start the image
@@ -308,6 +326,16 @@ services:
       # read-only role's, as in production, so a missing grant fails the
       # acceptance run instead of the live API.
       DATABASE_URL: *local-reader-url
+      # Signed-in triage: the /triage routes on, through their own pool
+      # as ks_app, accepting tokens from a local issuer that does not
+      # exist, minted for the local portal and signed by the per-run test
+      # key (see the header). An API pinned before the triage routes
+      # ignores these settings.
+      TRIAGE_ENABLED: "true"
+      TRIAGE_DATABASE_URL: *local-app-url
+      CLERK_ISSUER: https://clerk.knotshore.invalid
+      CLERK_AUTHORIZED_PARTIES: http://localhost:3000
+      CLERK_JWT_KEY: ${KS_TRIAGE_JWT_KEY:-}
     depends_on:
       postgres:
         condition: service_healthy
