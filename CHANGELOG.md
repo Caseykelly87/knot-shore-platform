@@ -38,6 +38,9 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
+- README: the live demo is at https://knotshore.caseykelly.dev, the
+  portal's public address. The Vercel address still serves the same
+  deployment.
 - Pins: sim-engine bc70d7b, etl 61b7508, api 757dd5a, portal f9e1363
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
