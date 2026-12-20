@@ -56,6 +56,7 @@ SQL_TYPES = {
     "BIGSERIAL": "bigint", "BIGINT": "bigint", "INTEGER": "integer", "INT": "integer",
     "TEXT": "text", "DATE": "date", "DOUBLE PRECISION": "double precision",
     "TIMESTAMPTZ": "timestamptz", "TIMESTAMP WITH TIME ZONE": "timestamptz",
+    "UUID": "uuid",
 }
 # SQLAlchemy type names, as the Postgres dialect compiles them. String and
 # Text read the same; Float without precision is double precision.
@@ -210,7 +211,7 @@ RENAME_COLUMN = re.compile(
 ALLOWED = re.compile(r"^\s*(CREATE (SCHEMA|INDEX|UNIQUE INDEX)|COMMENT ON|UPDATE)\b", re.I)
 TYPE_AT_START = re.compile(
     r"^(BIGSERIAL|BIGINT|INTEGER|INT|TEXT|DATE|DOUBLE PRECISION|TIMESTAMPTZ|"
-    r"TIMESTAMP WITH TIME ZONE)\b", re.I,
+    r"TIMESTAMP WITH TIME ZONE|UUID)\b", re.I,
 )
 
 

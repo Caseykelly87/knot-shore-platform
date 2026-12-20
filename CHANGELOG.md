@@ -120,6 +120,10 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Fixed
 
+- `scripts/check_schema_contract.py` reads a `UUID` column. The ETL's
+  revision 0007 keys `ops.dbt_builds` on dbt's invocation id, and before
+  this the check stopped on it ("type not understood"), so the
+  `byte-identity` workflow would fail on any pin that takes that ETL.
 - `build-marts` reads the newest load id in the grocery landing tables
   before the dbt build. If releasing the run lock fails afterwards (its
   session was lost, so the server let the lock go during the build), it
