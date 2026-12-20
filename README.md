@@ -16,7 +16,7 @@ openings a year after that, 24 stores open by 2025-12-31 and 34 by 2030.
 One setting, `KS_CHAIN`, chooses the chain for the stack and for the
 daily job.
 
-**Live demo:** https://knot-shore-portal.vercel.app. The portal reads
+**Live demo:** https://knotshore.caseykelly.dev. The portal reads
 the API on Cloud Run, which reads a Neon Postgres database that this
 repository's daily job loads (see [The live pipeline](#the-live-pipeline)).
 If the API or the database is unavailable, the portal serves its bundled
