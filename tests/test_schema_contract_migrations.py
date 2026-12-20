@@ -127,3 +127,19 @@ def test_the_chain_migration_reads_as_the_api_declares_dim_stores(
         ("store_id", "integer"), ("street", "text"), ("open_date", "date"),
         ("close_date", "date"),
     ]
+
+
+def test_a_uuid_column_is_understood(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The ETL's revision 0007 keys each dbt build on dbt's invocation id.
+    migrations(tmp_path, monkeypatch,
+               "CREATE TABLE ops.dbt_builds ("
+               "build_id BIGSERIAL PRIMARY KEY, "
+               "invocation_id UUID NOT NULL CONSTRAINT dbt_builds_invocation_id_key UNIQUE, "
+               "load_id BIGINT REFERENCES ops.pipeline_runs (run_id))")
+    table = contract.etl_tables()["ops.dbt_builds"]
+    assert [(c.name, c.type, c.nullable) for c in table.columns] == [
+        ("build_id", "bigint", False), ("invocation_id", "uuid", False),
+        ("load_id", "bigint", True),
+    ]

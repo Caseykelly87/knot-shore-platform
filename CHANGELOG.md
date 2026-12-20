@@ -41,7 +41,7 @@ pins are part of this repository, so a pin change is listed as a change.
 - README: the live demo is at https://knotshore.caseykelly.dev, the
   portal's public address. The Vercel address still serves the same
   deployment.
-- Pins: sim-engine bc70d7b, etl 61b7508, api 757dd5a, portal f9e1363
+- Pins: sim-engine cab3b91, etl 75e64d9, api b21eeae, portal 6c3a494
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -72,7 +72,15 @@ pins are part of this repository, so a pin change is listed as a change.
   once when Cloud Run answers 500 for a cold API, wakes the API before a
   Vercel build and stops a production build that would publish fixture
   pages; the sim reports version 2.3.0; the sim, API and portal run
-  their pull request checks through one gate.
+  their pull request checks through one gate. Then: the ETL's revision
+  0007 adds `ops.dbt_builds` and `ops.dbt_test_results` and its
+  `python -m src.dbt_results record` command, which `build-marts`
+  already calls, so every daily dbt build's results are stored from the
+  first run after this pin (the job's `migrate` step applies 0007); the
+  API adds `dbt_builds` and `dbt_problems` to `/health/pipeline`; the
+  portal's `/pipeline` page shows a dbt tests check, the newest builds
+  and the tests that did not pass; the ETL, the portal and the sim give
+  the live demo's address as https://knotshore.caseykelly.dev.
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
@@ -120,6 +128,10 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Fixed
 
+- `scripts/check_schema_contract.py` reads a `UUID` column. The ETL's
+  revision 0007 keys `ops.dbt_builds` on dbt's invocation id, and before
+  this the check stopped on it ("type not understood"), so the
+  `byte-identity` workflow would fail on any pin that takes that ETL.
 - `build-marts` reads the newest load id in the grocery landing tables
   before the dbt build. If releasing the run lock fails afterwards (its
   session was lost, so the server let the lock go during the build), it
