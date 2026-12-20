@@ -584,6 +584,14 @@ and in `ops.pipeline_runs.trigger`.
   reads. If the lock's session is lost during the build and a load
   commits meanwhile, the step fails. The job summary shows how long it
   took and dbt's pass, warning and error counts.
+- After every dbt build, also one a failing test stopped, `build-marts`
+  runs the ETL's `python -m src.dbt_results record`, which writes the
+  build and each test's result to `ops.dbt_builds` and
+  `ops.dbt_test_results` (the API's `/health/pipeline` and the portal's
+  pipeline page read them). Recording never fails the job: a recorder
+  that fails, is missing from the pinned ETL or runs past 60 seconds
+  leaves a "dbt results not recorded" warning on the run, and the step's
+  outcome is dbt's alone.
 - After the load and the dbt build, the job clears the portal's cached
   pages, reads the warm list from the API (the five index pages, every
   store in `/summary/stores` and every department in
