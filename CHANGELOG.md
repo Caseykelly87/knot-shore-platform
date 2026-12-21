@@ -41,7 +41,7 @@ pins are part of this repository, so a pin change is listed as a change.
 - README: the live demo is at https://knotshore.caseykelly.dev, the
   portal's public address. The Vercel address still serves the same
   deployment.
-- Pins: sim-engine cab3b91, etl 75e64d9, api b21eeae, portal 6c3a494
+- Pins: sim-engine 2be68dd, etl 887d8ca, api 9c5480c, portal 0e01ac0
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -80,7 +80,16 @@ pins are part of this repository, so a pin change is listed as a change.
   API adds `dbt_builds` and `dbt_problems` to `/health/pipeline`; the
   portal's `/pipeline` page shows a dbt tests check, the newest builds
   and the tests that did not pass; the ETL, the portal and the sim give
-  the live demo's address as https://knotshore.caseykelly.dev.
+  the live demo's address as https://knotshore.caseykelly.dev. Then:
+  the sim rejects `--mix` weights that are not finite and parses
+  `chain.yaml` from the bytes it hashes; the ETL's macro refresh takes
+  its dates in America/Chicago, as the grocery side does; the API's row
+  endpoints count and page in one snapshot, its grocery file cache keeps
+  no frame read while the file changed, and its Deploy workflow deploys
+  only commits that change what the service runs; the portal's
+  `/pipeline` page marks a missing value with "n/a" and says a mart that
+  records no build time is rebuilt on every build, and its offline
+  routes take their rule ids from the rule catalog.
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
