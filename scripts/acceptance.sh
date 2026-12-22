@@ -32,6 +32,20 @@
 #     request in the portal's snapshot manifest, sent to this stack's
 #     api, answers with exactly the fields of the portal's copy of the
 #     OpenAPI document and passes the portal's runtime checks;
+#   - signed-in triage (decision 0019), once the pinned ETL has the
+#     triage schema and the pinned API its /triage routes: tokens signed
+#     with a key pair made for this run; no token and an expired one are
+#     refused; an analyst added to the main workspace (by the owner, as
+#     an approved write would) acknowledges a flag, changes its status
+#     with the version it read (and is refused with an older one), adds
+#     a note and reads the audit trail; a second user starts a demo and
+#     sees none of the main workspace's rows, through the API and in the
+#     database as the API's role; the public /summary/exceptions answer
+#     is the same before and after (apart from freshness.as_of, the time
+#     of the answer) and sets no cookie; and the daily
+#     job's purge-demos deletes the demo once it has expired (Clerk is
+#     skipped: no secret key exists here). Before then it checks that
+#     purge-demos finds no triage schema and does nothing;
 #   - the marts' access and content: the read role reads every mart and
 #     the landing-only role none, and a dbt build --full-refresh gives
 #     the rows the incremental builds left, table by table.
@@ -57,7 +71,8 @@
 #                          are replaced (KS_DBT_VARS) and its canaries are
 #                          its own.
 #
-# Needs bash, curl and Docker Compose v2; the knot-shore mode also needs
+# Needs bash, curl, openssl (for the triage test key) and Docker Compose
+# v2; the knot-shore mode also needs
 # Node 22 and pnpm for the portal's test (it installs the portal's
 # packages with the lockfile). Runs under Git Bash on Windows.
 # Set KEEP_UP=1 to leave the stack running after a pass.
@@ -159,6 +174,17 @@ READ_PASSWORD=local-only-reader-password
 # The role of the second API instance, which can read the landing tables
 # and no mart (docker/postgres-init/01-read-role.sql).
 LANDING_ROLE=ks_landing_reader
+# Signed-in triage: the issuer and the portal origin compose.yml gives the
+# api, the role its triage routes connect as and that role's local-only
+# password, and the git-ignored folder for this run's key pair. The
+# private key never leaves this machine and is made afresh on every run.
+TRIAGE_ISSUER=https://clerk.knotshore.invalid
+TRIAGE_PARTY=http://localhost:3000
+APP_ROLE=ks_app
+APP_PASSWORD=local-only-app-password
+TRIAGE_KEY_DIR=.local/triage-test-key
+TRIAGE_ANALYST=user_acceptance_analyst
+TRIAGE_DEMO_USER=user_acceptance_demo
 
 fail() {
   echo "FAIL: $1"
@@ -254,8 +280,242 @@ wait_exited() {
   docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$id" 2>/dev/null
 }
 
+# make_triage_key: a fresh RSA key pair for this run's session tokens.
+# The api reads the public half from KS_TRIAGE_JWT_KEY (compose.yml), as
+# one line with literal \n, the form it also accepts from Cloud Run.
+make_triage_key() {
+  command -v openssl >/dev/null || fail "openssl is not on PATH; it makes the key the triage check signs its session tokens with"
+  rm -rf "$TRIAGE_KEY_DIR"
+  mkdir -p "$TRIAGE_KEY_DIR" || fail "could not create $TRIAGE_KEY_DIR"
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TRIAGE_KEY_DIR/private.pem" 2>/dev/null \
+    || fail "openssl could not make the triage test key"
+  openssl pkey -in "$TRIAGE_KEY_DIR/private.pem" -pubout -out "$TRIAGE_KEY_DIR/public.pem" 2>/dev/null \
+    || fail "openssl could not write the triage test key's public half"
+  KS_TRIAGE_JWT_KEY=$(awk '{printf "%s\\n", $0}' "$TRIAGE_KEY_DIR/public.pem" | tr -d '\r')
+  export KS_TRIAGE_JWT_KEY
+}
+
+# mint <sub> [seconds valid] [azp]: a session token shaped like the sign-in
+# service's (RS256, a key id, iss, sub, azp, iat, nbf, exp), signed in the
+# api container with the API's own JWT library; the private key goes in
+# on stdin and is not written there. A negative lifetime gives an expired
+# token.
+MINT_PY='
+import sys, time
+import jwt
+sub, iss, azp, life = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+now = int(time.time())
+claims = {"iss": iss, "sub": sub, "azp": azp, "sid": "sess_acceptance",
+          "iat": now if life > 0 else now + life - 60, "nbf": now - 5 if life > 0 else now + life - 60,
+          "exp": now + life}
+print(jwt.encode(claims, sys.stdin.read(), algorithm="RS256", headers={"kid": "local-test-key"}))
+'
+mint() {
+  docker compose exec -T api python -c "$MINT_PY" "$1" "$TRIAGE_ISSUER" "${3:-$TRIAGE_PARTY}" "${2:-600}" \
+    < "$TRIAGE_KEY_DIR/private.pem" | tr -d '\r'
+}
+
+# triage <token|-> <method> <path> [json body]: one request to the api,
+# printed as the body, a newline and the status. "-" sends no token.
+triage() {
+  local token=$1 method=$2 path=$3 body=${4:-}
+  local args=(-sS --max-time 30 -X "$method" -w '\n%{http_code}')
+  [ "$token" = - ] || args+=(-H "Authorization: Bearer $token")
+  [ -z "$body" ] || args+=(-H "Content-Type: application/json" --data "$body")
+  curl "${args[@]}" "$API$path"
+}
+
+# status_of / body_of: the two parts of triage's output.
+status_of() { printf '%s' "${1##*$'\n'}"; }
+body_of() { printf '%s' "${1%$'\n'*}"; }
+
+# expect_status <label> <output> <status>
+expect_status() {
+  local got
+  got=$(status_of "$2")
+  [ "$got" = "$3" ] || fail "triage $1: status $got, expected $3 ($(body_of "$2" | head -c 300))"
+}
+
+# sql_as_app <user id> <query>: the last value the query prints, logged in
+# as the triage role the way the api is and naming the user for one
+# transaction, as the api does on every request.
+sql_as_app() {
+  docker compose exec -T -e PGPASSWORD="$APP_PASSWORD" postgres \
+    psql -h 127.0.0.1 -U "$APP_ROLE" -d knotshore -tA -v ON_ERROR_STOP=1 \
+    -c "BEGIN" -c "SELECT set_config('app.user_id', '$1', true)" -c "$2" -c "COMMIT" \
+    | grep -v '^\(BEGIN\|COMMIT\)$' | tail -n 1
+}
+
+# public_exceptions <headers file>: the public /summary/exceptions answer
+# without freshness.as_of (the time of the answer), its headers written
+# to the file.
+public_exceptions() {
+  local body
+  body=$(curl -fsS --max-time 30 -D "$1" "$API/summary/exceptions") || return 1
+  printf '%s' "$body" | py 'import json, sys; b = json.load(sys.stdin); b.get("freshness", {}).pop("as_of", None); print(json.dumps(b, sort_keys=True))' | tr -d '\r'
+}
+
+# purge_demos: the daily job's purge-demos in the daily image, against the
+# stack's database as the owner, with no Clerk secret key.
+purge_demos() {
+  docker compose run --rm --no-deps -T daily /opt/etl/bin/python /app/scripts/daily_job.py purge-demos 2>&1 | tr -d '\r'
+}
+
+check_triage() {
+  local analyst demo expired out got main_ws flag total d store rule status version kind v2 by path demo_ws table tmp before after
+
+  tmp=$(mktemp -d)
+  before=$(public_exceptions "$tmp/before") || fail "api /summary/exceptions did not answer 200 before triage"
+
+  out=$(triage - GET /triage/me)
+  expect_status "without a token" "$out" 401
+  echo "  ok  /triage/me without a token answers 401"
+  expired=$(mint "$TRIAGE_ANALYST" -120) && [ -n "$expired" ] || fail "triage: could not sign a test token in the api container"
+  out=$(triage "$expired" GET /triage/me)
+  expect_status "with an expired token" "$out" 401
+  out=$(triage "$(mint "$TRIAGE_ANALYST" 600 https://elsewhere.invalid)" GET /triage/me)
+  expect_status "with a token minted for another origin" "$out" 401
+  echo "  ok  an expired token and one minted for another origin answer 401"
+
+  # The owner adds the analyst to the main workspace, as an approved write
+  # to production would (docs/runbook.md, Signed-in triage).
+  main_ws=$(sql "SELECT workspace_id FROM triage.workspaces WHERE kind = 'main'" | tr -d '\r')
+  [ -n "$main_ws" ] || fail "triage: the migration made no main workspace"
+  sql "INSERT INTO triage.members (workspace_id, user_id, role) VALUES ('$main_ws', '$TRIAGE_ANALYST', 'analyst')" >/dev/null \
+    || fail "triage: the owner could not add the analyst to the main workspace"
+  analyst=$(mint "$TRIAGE_ANALYST")
+
+  out=$(triage "$analyst" GET /triage/me)
+  expect_status "me as the analyst" "$out" 200
+  got=$(body_of "$out" | py 'import json, sys; w = json.load(sys.stdin)["workspaces"]; print(" ".join(":".join((x["kind"], x["role"], x["workspace_id"])) for x in w))' | tr -d '\r')
+  [ "$got" = "main:analyst:$main_ws" ] || fail "triage me as the analyst: workspaces '$got', expected the main workspace as analyst"
+  echo "  ok  the analyst signs in with a locally signed token and sees the main workspace as analyst"
+
+  out=$(triage "$analyst" GET "/triage/exceptions?limit=1")
+  expect_status "the analyst's list" "$out" 200
+  flag=$(body_of "$out" | py 'import json, sys; b = json.load(sys.stdin); i = b["items"][0]; print(b["total"], i["date"], i["store_id"], i["rule_id"], i["status"], i["version"], b["workspace"]["kind"])' | tr -d '\r') \
+    || fail "triage: the analyst's list has no flag to triage"
+  read -r total d store rule status version kind <<< "$flag"
+  [ "$total" -gt 0 ] && [ "$status" = open ] && [ "$version" = 0 ] && [ "$kind" = main ] \
+    || fail "triage: the newest flag reads '$flag', expected an untouched open flag (version 0) in the main workspace"
+  echo "  ok  the analyst lists $total flags of marts.exception_list; the newest, $d store $store $rule, is open at version 0"
+  path="/triage/exceptions/$d/$store/$rule"
+
+  out=$(triage "$analyst" POST "$path/acknowledge")
+  expect_status "acknowledge" "$out" 200
+  got=$(body_of "$out" | py 'import json, sys; e = json.load(sys.stdin)["exception"]; print(e["acknowledged_by"], e["version"])' | tr -d '\r')
+  read -r by version <<< "$got"
+  [ "$by" = "$TRIAGE_ANALYST" ] && [ "$version" -ge 1 ] || fail "triage acknowledge: '$got', expected the analyst and a version of 1 or more"
+  echo "  ok  acknowledged as $by (version $version)"
+
+  out=$(triage "$analyst" PUT "$path/status" "{\"status\": \"investigating\", \"version\": $version}")
+  expect_status "status change with the version read" "$out" 200
+  got=$(body_of "$out" | py 'import json, sys; e = json.load(sys.stdin)["exception"]; print(e["status"], e["version"], e["updated_by"])' | tr -d '\r')
+  read -r status v2 by <<< "$got"
+  [ "$status" = investigating ] && [ "$v2" = $((version + 1)) ] && [ "$by" = "$TRIAGE_ANALYST" ] \
+    || fail "triage status change: '$got', expected investigating at version $((version + 1)) by the analyst"
+  echo "  ok  status set to investigating with version $version read (now version $v2)"
+  out=$(triage "$analyst" PUT "$path/status" "{\"status\": \"resolved\", \"version\": $version}")
+  expect_status "status change with an older version" "$out" 409
+  got=$(body_of "$out" | py 'import json, sys; b = json.load(sys.stdin); print(b["code"], b["current"]["status"], b["current"]["version"])' | tr -d '\r')
+  [ "$got" = "stale investigating $v2" ] || fail "triage stale change: '$got', expected 'stale investigating $v2'"
+  echo "  ok  a change sent with the older version $version is refused as stale, with the state now (version $v2)"
+
+  out=$(triage "$analyst" POST "$path/notes" '{"body": "Checked by the acceptance run."}')
+  expect_status "add a note" "$out" 201
+  got=$(body_of "$out" | py 'import json, sys; print(json.load(sys.stdin)["note"]["author_id"])' | tr -d '\r')
+  [ "$got" = "$TRIAGE_ANALYST" ] || fail "triage note: author '$got', expected the analyst"
+  echo "  ok  note added by the analyst"
+
+  out=$(triage "$analyst" GET "$path")
+  expect_status "the flag's detail" "$out" 200
+  got=$(body_of "$out" | py '
+import json, sys
+b = json.load(sys.stdin)
+actors = {a["actor_id"] for a in b["audit"]} | {n["author_id"] for n in b["notes"]}
+print(" ".join(a["action"] for a in b["audit"]), "|", len(b["notes"]), "|", " ".join(sorted(actors)), "|", b["exception"]["status"])
+' | tr -d '\r')
+  [ "$got" = "created status_changed note_added | 1 | $TRIAGE_ANALYST | investigating" ] \
+    || fail "triage audit trail: '$got', expected 'created status_changed note_added | 1 | $TRIAGE_ANALYST | investigating'"
+  echo "  ok  the audit trail, written by the database: created, status_changed, note_added, all by the analyst"
+
+  # A second user: no workspace until they start a demo, then a sandbox
+  # that holds none of the main workspace's rows.
+  demo=$(mint "$TRIAGE_DEMO_USER")
+  out=$(triage "$demo" GET /triage/me)
+  expect_status "me as the second user" "$out" 200
+  got=$(body_of "$out" | py 'import json, sys; print(len(json.load(sys.stdin)["workspaces"]))' | tr -d '\r')
+  [ "$got" = 0 ] || fail "triage: the second user belongs to $got workspace(s) before starting a demo"
+  out=$(triage "$demo" GET /triage/exceptions)
+  expect_status "the second user's list before a demo" "$out" 404
+  out=$(triage "$demo" POST /triage/demo)
+  expect_status "start a demo" "$out" 200
+  demo_ws=$(body_of "$out" | py 'import json, sys; w = json.load(sys.stdin)["workspace"]; print(w["kind"], w["role"], w["workspace_id"])' | tr -d '\r')
+  case $demo_ws in "demo analyst "*) ;; *) fail "triage demo: '$demo_ws', expected a demo workspace as analyst" ;; esac
+  demo_ws=${demo_ws##* }
+  [ "$demo_ws" != "$main_ws" ] || fail "triage demo: the demo is the main workspace"
+  echo "  ok  the second user has no workspace, then starts a demo as its analyst"
+  out=$(triage "$demo" GET "/triage/exceptions?limit=200")
+  expect_status "the demo's list" "$out" 200
+  got=$(body_of "$out" | py '
+import json, sys
+b = json.load(sys.stdin)
+mine = sys.argv[1]
+seen = [i for i in b["items"] if mine in (i["acknowledged_by"], i["updated_by"])]
+print(b["workspace"]["workspace_id"], len(seen))
+' "$TRIAGE_ANALYST" | tr -d '\r')
+  [ "$got" = "$demo_ws 0" ] || fail "triage demo list: '$got', expected the demo workspace and no row the analyst wrote"
+  out=$(triage "$demo" GET "$path")
+  expect_status "the flag's detail in the demo" "$out" 200
+  got=$(body_of "$out" | py '
+import json, sys
+b = json.load(sys.stdin)
+mine = sys.argv[1]
+print(sum(n["author_id"] == mine for n in b["notes"]) + sum(a["actor_id"] == mine for a in b["audit"]))
+' "$TRIAGE_ANALYST" | tr -d '\r')
+  [ "$got" = 0 ] || fail "triage demo: the flag's detail shows $got note(s) or audit row(s) of the main workspace"
+  for table in exception_triage exception_notes audit_log members; do
+    got=$(sql_as_app "$TRIAGE_DEMO_USER" "SELECT count(*) FROM triage.$table WHERE workspace_id = '$main_ws'" | tr -d '\r') \
+      || fail "triage: could not read triage.$table as $APP_ROLE"
+    [ "$got" = 0 ] || fail "triage: as $APP_ROLE for the demo user, row-level security shows $got row(s) of the main workspace in triage.$table"
+  done
+  got=$(sql_as_app "$TRIAGE_ANALYST" "SELECT count(*) FROM triage.exception_triage WHERE workspace_id = '$main_ws'" | tr -d '\r')
+  [ "$got" = 1 ] || fail "triage: as $APP_ROLE for the analyst, the main workspace shows $got triage row(s), expected 1"
+  echo "  ok  the demo shows none of the main workspace's rows, through the api and as $APP_ROLE in the database (the analyst's own row shows for the analyst)"
+  out=$(triage "$analyst" POST /triage/demo)
+  expect_status "a demo for a member of the main workspace" "$out" 409
+  echo "  ok  a member of the main workspace cannot start a demo (409)"
+
+  after=$(public_exceptions "$tmp/after") || fail "api /summary/exceptions did not answer 200 after triage"
+  [ "$after" = "$before" ] || fail "api /summary/exceptions changed while triage wrote (apart from the time of the answer): the public answer must not show triage state"
+  if grep -qi '^set-cookie:' "$tmp/before" "$tmp/after"; then
+    fail "api /summary/exceptions sets a cookie"
+  fi
+  rm -rf "$tmp"
+  echo "  ok  the public /summary/exceptions answer is the same before and after (apart from the time of the answer), and sets no cookie"
+
+  # The daily job's purge: nothing before the demo expires, the demo and
+  # its user after; Clerk is skipped because no secret key is set.
+  out=$(purge_demos) || { printf '%s\n' "$out"; fail "purge-demos failed before the demo expired"; }
+  case $out in *"0 users left with no workspace"*) ;; *) printf '%s\n' "$out"; fail "purge-demos removed a demo that has not expired" ;; esac
+  sql "UPDATE triage.workspaces SET expires_at = now() - interval '1 minute' WHERE workspace_id = '$demo_ws'" >/dev/null \
+    || fail "triage: could not expire the demo"
+  out=$(purge_demos) || { printf '%s\n' "$out"; fail "purge-demos failed after the demo expired"; }
+  case $out in
+    *"1 user left with no workspace"*"CLERK_SECRET_KEY is not set"*) ;;
+    *) printf '%s\n' "$out"; fail "purge-demos: expected one user left with no workspace and Clerk skipped" ;;
+  esac
+  case $out in *"$TRIAGE_DEMO_USER"*) fail "purge-demos printed a user id" ;; esac
+  got=$(sql "SELECT (SELECT count(*) FROM triage.workspaces WHERE kind = 'demo') || ' ' || (SELECT count(*) FROM triage.exception_triage WHERE workspace_id = '$main_ws') || ' ' || (SELECT count(*) FROM triage.members WHERE workspace_id = '$main_ws')" | tr -d '\r')
+  [ "$got" = "0 1 1" ] || fail "purge-demos: demos, main triage rows and main members are '$got', expected '0 1 1'"
+  out=$(triage "$demo" GET /triage/me)
+  got=$(body_of "$out" | py 'import json, sys; print(len(json.load(sys.stdin)["workspaces"]))' | tr -d '\r')
+  [ "$got" = 0 ] || fail "triage: the demo user still has $got workspace(s) after the purge"
+  echo "  ok  purge-demos deletes the expired demo and names its one user (Clerk skipped, no key here); the main workspace is untouched"
+}
+
 echo "Acceptance for the $CHAIN chain: frozen window $WINDOW_START..$WINDOW_END, rehearsal through $DATA_THROUGH"
-echo "1/7 Checking the copies the services keep of each other's files, and removing any earlier stack and its volumes"
+echo "1/8 Checking the copies the services keep of each other's files, and removing any earlier stack and its volumes"
 if [ "$CHAIN" = knot-shore ]; then
   # Before the long build: the portal's test needs its packages.
   command -v pnpm >/dev/null || fail "pnpm is not on PATH; the knot-shore mode runs the portal's live schema test (Node 22, pnpm 9)"
@@ -266,11 +526,13 @@ fi
 copies=$(bash scripts/check_byte_identity.sh 2>&1) || { printf '%s\n' "$copies"; fail "a service's copy of another's file is missing or differs (a canonical file set, or the portal's copy of the API's openapi.json; see above)"; }
 echo "  ok  both canonical file sets are complete and the OpenAPI copy is identical (the bytes of each set are compared with a build of its chain in CI)"
 docker compose down -v --remove-orphans >/dev/null 2>&1
+make_triage_key
+echo "  ok  a fresh key pair for this run's triage session tokens is in $TRIAGE_KEY_DIR (git-ignored)"
 
-echo "2/7 Building images, starting postgres, running both sim runs, etl, the first dbt build, both api instances, the frozen-window checks, the portal and the daily rehearsal (first build takes several minutes)"
+echo "2/8 Building images, starting postgres, running both sim runs, etl, the first dbt build, both api instances, the frozen-window checks, the portal and the daily rehearsal (first build takes several minutes)"
 docker compose up -d --build || fail "docker compose up: a build failed, postgres never became healthy, sim-engine, sim-engine-holdout, etl, read-role-grants, warehouse, frozen-window-checks or daily exited non-zero, or an api or the portal never became healthy"
 
-echo "3/7 Waiting for the portal healthcheck"
+echo "3/8 Waiting for the portal healthcheck"
 portal=$(docker compose ps -q portal)
 for _ in $(seq 1 36); do
   [ "$(docker inspect -f '{{.State.Health.Status}}' "$portal" 2>/dev/null)" = healthy ] && break
@@ -278,7 +540,7 @@ for _ in $(seq 1 36); do
 done
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$portal" 2>/dev/null)" = healthy ] || fail "portal not healthy after 3 minutes"
 
-echo "4/7 Checking the database"
+echo "4/8 Checking the database"
 state=$(wait_exited daily)
 [ "$state" = "exited 0" ] || fail "daily: rehearsal state '$state', expected 'exited 0' (see the daily-1 lines below)"
 # The ETL ships no command that compares the database with the canonical
@@ -416,7 +678,7 @@ for label in "after the load" "after the re-run" "after the late re-load" "after
   esac
 done
 
-echo "5/7 Checking the API"
+echo "5/8 Checking the API"
 check "api /health mode" "$API/health" database grocery_pipeline mode
 check "api /health data through" "$API/health" "$DATA_THROUGH" grocery_pipeline data_through
 check "api /health chain" "$API/health" "$CHAIN" grocery_pipeline chain_id
@@ -491,7 +753,7 @@ sessions=$(sql "SELECT count(*) FROM pg_stat_activity WHERE usename = '$READ_ROL
 [ "${sessions:-0}" -gt 0 ] || fail "api: no database session as $READ_ROLE; compose.yml must give the api the read-only role's URL"
 echo "  ok  the api reads the database as $READ_ROLE ($sessions session(s))"
 
-echo "6/7 Checking the portal"
+echo "6/8 Checking the portal"
 check "portal /api/health mode" "$PORTAL/api/health" database grocery_pipeline mode
 check "portal /api/health served_from" "$PORTAL/api/health" mart grocery_pipeline served_from
 check "portal net sales $WINDOW_START..$WINDOW_END" "$PORTAL/api/dashboard-summary?start_date=$WINDOW_START&end_date=$WINDOW_END" "$WINDOW_SALES" total_sales
@@ -598,9 +860,21 @@ if [ "$CHAIN" = knot-shore ]; then
   esac
 fi
 
+echo "7/8 Checking signed-in triage"
+openapi=$(curl -fsS --max-time 30 "$API/openapi.json") || fail "api /openapi.json did not answer 200"
+if [ "$(sql "SELECT to_regnamespace('triage') IS NOT NULL" | tr -d '\r')" != t ]; then
+  out=$(purge_demos) || { printf '%s\n' "$out"; fail "purge-demos failed on a database without the triage schema"; }
+  case $out in *"no triage schema yet"*) ;; *) printf '%s\n' "$out"; fail "purge-demos: expected 'no triage schema yet'" ;; esac
+  echo "  ok  the pinned ETL has no triage schema yet (its revision 0008), and purge-demos does nothing; triage not checked"
+elif ! grep -q '"/triage/me"' <<< "$openapi"; then
+  echo "  ok  the pinned API has no triage routes yet; triage not checked"
+else
+  check_triage
+fi
+
 # The first dbt build and its comparison with the landing tables were
 # checked in step 4, before the rehearsal. What is left is the end state.
-echo "7/7 Checking the marts' access and that the incremental builds equal a full refresh"
+echo "8/8 Checking the marts' access and that the incremental builds equal a full refresh"
 mart_end=$(sql "SELECT max(period_end) FROM marts.department_summary WHERE period_grain = 'window'" | tr -d '\r') \
   || fail "marts.department_summary is missing from the database"
 [ "$mart_end" = "$DATA_THROUGH" ] || fail "marts.department_summary ends at '$mart_end', expected $DATA_THROUGH (the rehearsal's last build did not reach it)"

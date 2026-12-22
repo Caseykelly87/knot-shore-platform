@@ -143,3 +143,104 @@ def test_a_uuid_column_is_understood(
         ("build_id", "bigint", False), ("invocation_id", "uuid", False),
         ("load_id", "bigint", True),
     ]
+
+
+TRIAGE = r'''
+from alembic import op
+
+USER_ID = r"^[A-Za-z0-9_]{1,64}$"
+
+STATEMENTS: tuple[str, ...] = (
+    "CREATE SCHEMA IF NOT EXISTS triage",
+    "REVOKE ALL ON SCHEMA triage FROM PUBLIC",
+    f"""
+    CREATE TABLE triage.members (
+        workspace_id UUID NOT NULL,
+        user_id TEXT NOT NULL CONSTRAINT members_user_id_check CHECK (user_id ~ '{USER_ID}'),
+        added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (workspace_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE triage.audit_log (
+        audit_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        new_value JSONB
+    )
+    """,
+    "INSERT INTO triage.members (workspace_id, user_id) VALUES (gen_random_uuid(), 'a')",
+    """
+    CREATE FUNCTION triage.current_user_id() RETURNS TEXT
+        LANGUAGE sql STABLE
+    AS $$ SELECT nullif(current_setting('app.user_id', true), '') $$
+    """,
+    """
+    CREATE TRIGGER members_audit
+        AFTER INSERT ON triage.members
+        FOR EACH ROW EXECUTE FUNCTION triage.current_user_id()
+    """,
+    "ALTER TABLE triage.members ENABLE ROW LEVEL SECURITY",
+    """
+    CREATE POLICY members_read ON triage.members FOR SELECT
+        USING (user_id = triage.current_user_id())
+    """,
+)
+
+FUNCTIONS: tuple[str, ...] = ("triage.current_user_id()",)
+
+
+def upgrade() -> None:
+    for statement in STATEMENTS:
+        op.execute(statement)
+    for function in FUNCTIONS:
+        op.execute(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC")
+    op.execute("GRANT USAGE ON SCHEMA triage TO ks_app")
+    op.execute("SELECT 1")
+'''
+
+
+def test_the_triage_migration_reads_its_tables_and_passes_over_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Revision 0008 keeps its statements in a tuple, some of them f-strings
+    over a module-level pattern, and adds functions, triggers, policies,
+    grants and row-level security, none of which changes a column."""
+    (tmp_path / "0008_triage.py").write_text(TRIAGE, encoding="utf-8")
+    monkeypatch.setattr(contract, "MIGRATIONS", tmp_path)
+    statements = contract._executed_sql(tmp_path / "0008_triage.py")
+    assert "user_id ~ '^[A-Za-z0-9_]{1,64}$'" in statements[2]
+    assert "REVOKE ALL ON FUNCTION triage.current_user_id() FROM PUBLIC" in statements
+    tables = contract.etl_tables()
+    assert [(c.name, c.type, c.nullable) for c in tables["triage.members"].columns] == [
+        ("workspace_id", "uuid", False), ("user_id", "text", False),
+        ("added_at", "timestamptz", False),
+    ]
+    assert [(c.name, c.type) for c in tables["triage.audit_log"].columns] == [
+        ("audit_id", "bigint"), ("new_value", "jsonb"),
+    ]
+
+
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE ops.pipeline_runs DISABLE ROW LEVEL SECURITY",
+    "ALTER TABLE ops.pipeline_runs ENABLE ROW LEVEL SECURITY, DROP COLUMN detail",
+    "DROP POLICY runs_read ON ops.pipeline_runs",
+])
+def test_row_level_security_is_passed_over_only_when_it_is_switched_on(
+    sql: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrations(tmp_path, monkeypatch, sql)
+    with pytest.raises(ValueError, match="not understood"):
+        contract.etl_tables()
+
+
+def test_a_tuple_with_an_item_the_check_cannot_read_fails_its_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = (
+        "from alembic import op\n\nimport os\n\n"
+        "STATEMENTS = ('SELECT 1', os.environ['SQL'])\n\n"
+        "def upgrade() -> None:\n    for statement in STATEMENTS:\n"
+        "        op.execute(statement)\n"
+    )
+    (tmp_path / "0002_later.py").write_text(body, encoding="utf-8")
+    with pytest.raises(ValueError, match="not a literal this check can unroll"):
+        contract._executed_sql(tmp_path / "0002_later.py")

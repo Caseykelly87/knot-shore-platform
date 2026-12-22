@@ -6,7 +6,9 @@ name: daily-pipeline
 # load them (the macro refresh runs after the grocery load and may fail
 # without failing the load), rebuild the dbt marts (incrementally: only the
 # dates the load wrote, under the ETL's run lock so no load commits during
-# the build, and the job summary shows how long that took), then
+# the build, and the job summary shows how long that took), purge the
+# expired demo workspaces of signed-in triage and their users at Clerk
+# (decision 0019; it cannot fail the run), then
 # wake the API,
 # ask the portal to clear its cached pages, render each page the portal
 # lists to warm, and check that the API and every one of those pages show
@@ -377,6 +379,35 @@ jobs:
           echo "dbt_counts=$counts" >> "$GITHUB_OUTPUT"
           exit "$rc"
 
+      # Signed-in triage (decision 0019): demo workspaces expire after 24
+      # hours. The owner's connection runs triage.purge_expired_demos(),
+      # which deletes the expired demos and names the users they leave
+      # with no workspace; each is then deleted at Clerk with the Backend
+      # API and the secret CLERK_SECRET_KEY. Before the ETL's revision
+      # 0008 the step finds no triage schema and does nothing; without the
+      # secret it purges the rows and skips Clerk with a warning. A Clerk
+      # error is a warning, and a database error fails only this step:
+      # continue-on-error keeps the run going, and the failure record
+      # below does not see it. The log carries counts, never a user id.
+      # Production only: a cutover branch's demos are copies of
+      # production's, and their users still live there.
+      - name: Purge expired triage demos
+        id: purge
+        if: env.TARGET == 'production'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+        run: |
+          "$ETL_PY" scripts/daily_job.py purge-demos
+          status=$(grep '^purge_status=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2 || true)
+          case $status in
+            clerk-skipped) echo "::warning::CLERK_SECRET_KEY is not set: expired demo users were removed from the database but not deleted at Clerk (docs/runbook.md, Signed-in triage)" ;;
+            clerk-failed) echo "::warning::Some expired demo users could not be deleted at Clerk; the step's log counts them (docs/runbook.md, Signed-in triage)" ;;
+          esac
+
       # Cloud Run scales to zero, so the first request can take several
       # seconds; a 503 with Retry-After (database busy) is waited out.
       - name: Wake the API
@@ -523,6 +554,12 @@ jobs:
           PAGES: ${{ steps.revalidate.outputs.revalidate_pages }}
           DATABASE_CHAIN: ${{ steps.status.outputs.chain_id }}
           CHECKED_CHAIN: ${{ steps.chain.outcome }}
+          PURGE_OUTCOME: ${{ steps.purge.outcome }}
+          PURGE_STATUS: ${{ steps.purge.outputs.purge_status }}
+          PURGED_USERS: ${{ steps.purge.outputs.purged_users }}
+          CLERK_DELETED: ${{ steps.purge.outputs.clerk_deleted }}
+          CLERK_FAILED: ${{ steps.purge.outputs.clerk_failed }}
+          CLERK_KEPT: ${{ steps.purge.outputs.clerk_kept }}
         run: |
           DBT_TEXT="not reached"
           [ -z "$DBT_SECONDS" ] || DBT_TEXT="$DBT_SECONDS s"
@@ -537,6 +574,14 @@ jobs:
             REVALIDATION="${PAGES:-?} pages from the API's lists, ${RECOVERY_ROUNDS:-0} recovery round(s), $RECLEARS re-clear(s), $RETRIES retried request(s)"
             [ -z "$FELL_BACK" ] || REVALIDATION="$REVALIDATION; built from the fixtures or another date: $FELL_BACK"
           fi
+          PURGE="not reached"
+          [ "$TARGET" = production ] || PURGE="not run: the $TARGET environment"
+          case $PURGE_STATUS in
+            no-schema) PURGE="no triage schema yet" ;;
+            clerk-skipped) PURGE="${PURGED_USERS:-0} user(s) left with no workspace; Clerk skipped, CLERK_SECRET_KEY is not set" ;;
+            purged|clerk-failed) PURGE="${PURGED_USERS:-0} user(s) left with no workspace; deleted at Clerk ${CLERK_DELETED:-0}, failed ${CLERK_FAILED:-0}, kept ${CLERK_KEPT:-0}" ;;
+            *) [ "$PURGE_OUTCOME" != failure ] || PURGE="failed (see the step's log); the run went on" ;;
+          esac
           if [ "$SKIP_BUILD" = true ]; then
             DBT_TEXT="skipped: $SKIP_REASON"
             REVALIDATION="skipped: $SKIP_REASON; the pages were checked"
@@ -556,6 +601,7 @@ jobs:
             echo "| dbt build (incremental) | ${DBT_TEXT}${DBT_COUNTS:+ ($DBT_COUNTS)} |"
             echo "| Data through | ${THROUGH:-unknown} |"
             echo "| Portal revalidation | ${REVALIDATION} |"
+            echo "| Expired triage demos | ${PURGE} |"
             if [ "$BUSY" = true ]; then
               echo "| Skipped | another grocery load held the run lock; nothing was loaded |"
             fi

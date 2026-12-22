@@ -1,0 +1,12 @@
+-- Local stack only: ks_app stands in for the role the API's signed-in
+-- triage routes connect as (decision 0019). Like the production role it
+-- logs in, owns nothing and has no BYPASSRLS, so the triage schema's
+-- row-level security decides what each signed-in user reads and writes.
+-- Its password exists only on the compose network (see compose.yml).
+--
+-- This runs on the first start of an empty volume, before the ETL's
+-- migrations. The ETL's revision 0008 grants it the triage tables and
+-- functions, and membership in ks_reader to read the exception mart,
+-- because the role exists by then; an ETL pinned before that revision
+-- leaves it with nothing.
+CREATE ROLE ks_app LOGIN NOBYPASSRLS PASSWORD 'local-only-app-password';

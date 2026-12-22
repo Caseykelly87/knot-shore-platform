@@ -14,3 +14,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# The per-run key pair the acceptance run signs its triage session tokens
+# with (scripts/acceptance.sh); a private key is never committed.
+.local/
