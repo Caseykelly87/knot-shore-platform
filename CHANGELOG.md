@@ -77,7 +77,7 @@ pins are part of this repository, so a pin change is listed as a change.
 - README: the live demo is at https://knotshore.caseykelly.dev, the
   portal's public address. The Vercel address still serves the same
   deployment.
-- Pins: sim-engine 2be68dd, etl 887d8ca, api 9c5480c, portal 0e01ac0
+- Pins: sim-engine 2be68dd, etl 956ab21, api 7f89471, portal 879d528
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -125,7 +125,16 @@ pins are part of this repository, so a pin change is listed as a change.
   only commits that change what the service runs; the portal's
   `/pipeline` page marks a missing value with "n/a" and says a mart that
   records no build time is rebuilt on every build, and its offline
-  routes take their rule ids from the rule catalog.
+  routes take their rule ids from the rule catalog. Then: the ETL's
+  revision 0008 adds the `triage` schema (workspaces, members, triage
+  state, notes and an audit log written by triggers, under row-level
+  security) and grants it to `ks_app` when that role exists, so the
+  job's `migrate` step applies it and `purge-demos` runs from the first
+  run after this pin; the API adds the `/triage` routes, which answer
+  404 while `TRIAGE_ENABLED` is off, and its `openapi.json` gains them
+  (the portal's copy matches); the portal adds sign-in and the triage
+  pages at `/triage`, which answer 404 while `TRIAGE_ENABLED` is off,
+  and leaves the public pages unchanged.
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
