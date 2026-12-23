@@ -486,13 +486,17 @@ jobs:
       # Runs after the pages are refreshed, so a failure here leaves the
       # grocery data loaded and the portal current. One or two macro
       # refresh failures in a row are the warning above; when the last 3
-      # runs that tried the refresh all failed, this fails the job.
+      # runs that tried the refresh all failed, this fails the job. A
+      # scheduled run also counts the runs its own trigger started, so a
+      # backup run that succeeds does not hide a refresh that fails every
+      # morning.
       - name: Check the macro refresh
         id: macro
         if: steps.load.outputs.busy != 'true' && env.TARGET == 'production'
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}
         run: |
           "$ETL_PY" scripts/daily_job.py macro-check
 
@@ -534,6 +538,7 @@ jobs:
           RUN_STATUS: ${{ steps.status.outputs.run_status }}
           MACRO: ${{ steps.status.outputs.macro_status }}
           MACRO_STREAK: ${{ steps.macro.outputs.macro_failures_in_a_row }}
+          MACRO_TRIGGER_STREAK: ${{ steps.macro.outputs.macro_failures_in_a_row_for_trigger }}
           DBT_SECONDS: ${{ steps.dbt.outputs.dbt_seconds }}
           DBT_COUNTS: ${{ steps.dbt.outputs.dbt_counts }}
           ROWS_STORE: ${{ steps.status.outputs.rows_store }}
@@ -597,7 +602,7 @@ jobs:
             echo "| Plan | ${MODE:-not reached} ${START:+$START to $END} (${DAYS:-?} dates) |"
             echo "| Run | ${RUN_ID:-none} ${RUN_STATUS:+($RUN_STATUS)} |"
             echo "| Rows written | store ${ROWS_STORE:-0}, department ${ROWS_DEPARTMENT:-0}, flags ${ROWS_FLAGS:-0} |"
-            echo "| Macro refresh | ${MACRO:-not reached}${MACRO_STREAK:+ (failures in a row: $MACRO_STREAK)} |"
+            echo "| Macro refresh | ${MACRO:-not reached}${MACRO_STREAK:+ (failures in a row: $MACRO_STREAK${MACRO_TRIGGER_STREAK:+, for this trigger: $MACRO_TRIGGER_STREAK})} |"
             echo "| dbt build (incremental) | ${DBT_TEXT}${DBT_COUNTS:+ ($DBT_COUNTS)} |"
             echo "| Data through | ${THROUGH:-unknown} |"
             echo "| Portal revalidation | ${REVALIDATION} |"

@@ -35,8 +35,8 @@ def test_every_run_names_its_trigger_and_hands_it_to_the_load() -> None:
     assert "      trigger:\n" in text and "        default: manual\n" in text
     assert 'daily_job.py trigger --event "$EVENT" --requested "$REQUESTED"' in text
     assert "EVENT: ${{ github.event_name }}" in text
-    # The load, the quiet check and the failure record.
-    assert text.count("KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}") == 3
+    # The load, the quiet check, the macro check and the failure record.
+    assert text.count("KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}") == 4
     loads = [line for line in text.splitlines()
              if "daily_job.py load " in line or "daily_job.py replace " in line]
     assert len(loads) == 2
@@ -97,6 +97,18 @@ def test_the_warm_list_comes_from_the_api_and_the_summary_counts_it() -> None:
     assert "API_BASE_URL: ${{ vars.API_BASE_URL }}" in revalidate
     assert "PAGES: ${{ steps.revalidate.outputs.revalidate_pages }}" in text
     assert '"| Chain | KS_CHAIN ${KS_CHAIN}; database holds' in text
+
+
+def test_the_macro_check_is_told_what_started_the_run() -> None:
+    """Without the trigger the check can only count every run, and a
+    backup run that succeeds hides a refresh that fails each morning."""
+    text = daily()
+    check = step_block(text, "Check the macro refresh")
+    assert "KS_RUN_TRIGGER: ${{ steps.trigger.outputs.trigger }}" in check
+    summary = step_block(text, "Write the job summary")
+    assert ("MACRO_TRIGGER_STREAK: "
+            "${{ steps.macro.outputs.macro_failures_in_a_row_for_trigger }}") in summary
+    assert "for this trigger: $MACRO_TRIGGER_STREAK" in summary
 
 
 def test_a_cutover_run_loads_and_builds_but_touches_nothing_live() -> None:
