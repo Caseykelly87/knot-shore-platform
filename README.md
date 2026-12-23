@@ -603,7 +603,9 @@ and in `ops.pipeline_runs.trigger`.
 - The macro refresh (FRED, BLS and USDA ERS) runs after the grocery
   load and records its own status. One or two failures in a row are a
   warning; when the last 3 runs that tried it all failed, the job fails
-  after the portal's pages are refreshed.
+  after the portal's pages are refreshed. A scheduled run also counts
+  the runs its own trigger started, so a backup run that succeeds does
+  not hide a refresh that fails every morning.
 - The dbt build is incremental (no `--full-refresh`) and runs under the
   ETL's run lock, so no load can commit between two marts' watermark
   reads. If the lock's session is lost during the build and a load

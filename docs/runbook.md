@@ -809,7 +809,7 @@ FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
 | Wake the API | Cloud Run did not answer `/health` within the retries (a 503 with `Retry-After` is waited out) | check the service in the Cloud Run console |
 | Revalidate the portal and warm its pages | the API's `/summary/stores` or `/summary/departments` lists nothing, so there is no warm list; 401: `REVALIDATE_SECRET` differs between GitHub and Vercel; 503: the portal has no `REVALIDATE_SECRET`; 409 `upstream_serving_fixtures` or 502 `upstream_unavailable`: the API is not serving its database, so the portal kept its cached pages; 409 `run_in_progress` after every retry: a run row is stuck at `running`; after a 200, a listed page that answers other than 200 after its tries, or has no element saying what it was built from; or "portal pages not built from the database ... after 2 recovery round(s)": a page kept rendering from the portal's fixtures through both recovery rounds; or "... after 3 re-clear(s)": a page kept showing the database with another date through three re-clears (see below) | the summary's Portal revalidation row names the pages and counts the recovery rounds, re-clears and retried requests; for fixture pages check the API's latency and logs, then run the workflow by hand with no dates |
 | Check that the API and the portal show the new data | a source, date or run id mismatch on `/freshness`, or a listed page no longer showing the database and the new date | the error says which; source `fixture` means the API cannot reach the database |
-| Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it | see "The macro refresh" below; nothing else needs fixing |
+| Check the macro refresh | the macro refresh failed in each of the last 3 runs that tried it, or in each of the last 3 that the same scheduled trigger started | see "The macro refresh" below; nothing else needs fixing |
 
 ### No run appears
 
@@ -899,6 +899,19 @@ with the run ids. The grocery data stays loaded, the pages stay
 refreshed, and the run rows are not marked failed. The count is
 `MACRO_FAILURES_TO_FAIL` in `scripts/daily_job.py`. After the fix, the
 next run whose refresh succeeds ends the streak.
+
+A scheduled run keeps a second count, over the runs its own trigger
+started (`cloud-scheduler` at 10:07 UTC, `github-schedule` for the
+backup), and fails the same way when the last 3 of those that tried the
+refresh all failed. Without it, a refresh that fails every morning is
+never reported while the backup run succeeds each afternoon: the
+success in between resets the count over every run, as it did on
+Dec 19 and 20, 2026. The error then names the trigger ("the last 3
+cloud-scheduler runs"), and the job summary's "Macro refresh" row
+shows both counts. The series are still refreshed by the other run, so
+look for what differs at that time of day: a source that times out in
+the morning, for example. A success by the same trigger ends its
+streak. A run by hand is counted only among every run.
 
 After fixing the cause, run the workflow with no dates. A new run row
 that succeeds replaces the failed one as the last run.
