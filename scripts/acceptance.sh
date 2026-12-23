@@ -495,7 +495,9 @@ print(sum(n["author_id"] == mine for n in b["notes"]) + sum(a["actor_id"] == min
   echo "  ok  the public /summary/exceptions answer is the same before and after (apart from the time of the answer), and sets no cookie"
 
   # The daily job's purge: nothing before the demo expires, the demo and
-  # its user after; Clerk is skipped because no secret key is set.
+  # its user after; Clerk is skipped because no secret key is set. The
+  # count goes to standard output and the Clerk warning to standard error,
+  # so the two lines come in either order.
   out=$(purge_demos) || { printf '%s\n' "$out"; fail "purge-demos failed before the demo expired"; }
   case $out in *"0 users left with no workspace"*) ;; *) printf '%s\n' "$out"; fail "purge-demos removed a demo that has not expired" ;; esac
   sql "UPDATE triage.workspaces SET expires_at = now() - interval '1 minute' WHERE workspace_id = '$demo_ws'" >/dev/null \
@@ -503,6 +505,7 @@ print(sum(n["author_id"] == mine for n in b["notes"]) + sum(a["actor_id"] == min
   out=$(purge_demos) || { printf '%s\n' "$out"; fail "purge-demos failed after the demo expired"; }
   case $out in
     *"1 user left with no workspace"*"CLERK_SECRET_KEY is not set"*) ;;
+    *"CLERK_SECRET_KEY is not set"*"1 user left with no workspace"*) ;;
     *) printf '%s\n' "$out"; fail "purge-demos: expected one user left with no workspace and Clerk skipped" ;;
   esac
   case $out in *"$TRIAGE_DEMO_USER"*) fail "purge-demos printed a user id" ;; esac
