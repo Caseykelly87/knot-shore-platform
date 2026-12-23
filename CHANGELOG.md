@@ -196,6 +196,12 @@ pins are part of this repository, so a pin change is listed as a change.
   revision 0007 keys `ops.dbt_builds` on dbt's invocation id, and before
   this the check stopped on it ("type not understood"), so the
   `byte-identity` workflow would fail on any pin that takes that ETL.
+- `scripts/acceptance.sh` accepts the two lines of the purge of an
+  expired demo in either order. `purge-demos` prints "1 user left with
+  no workspace" to standard output and its `CLERK_SECRET_KEY` warning to
+  standard error, the script reads both through one pipe, and it
+  required the count first, so `e2e-smoke` failed whenever the warning
+  arrived first, as it did on `main` after the sign-in pin.
 - `build-marts` reads the newest load id in the grocery landing tables
   before the dbt build. If releasing the run lock fails afterwards (its
   session was lost, so the server let the lock go during the build), it
