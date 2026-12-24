@@ -2,7 +2,9 @@
 may fail without failing it. One or two failures in a row stay a
 warning; when the last three runs that tried the refresh all failed,
 the job ends failed so that someone looks. Runs that skipped the
-refresh do not count either way."""
+refresh do not count either way. A scheduled run also counts the runs
+its own trigger started, so a backup run that succeeds each afternoon
+cannot hide a refresh that fails every morning."""
 
 from __future__ import annotations
 
@@ -66,9 +68,12 @@ def test_the_command_reads_only_runs_that_tried_the_refresh(
 
     monkeypatch.setattr(daily_job, "_query", query)
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    assert daily_job.cmd_macro_check(argparse.Namespace()) == 0
+    monkeypatch.delenv("KS_RUN_TRIGGER", raising=False)
+    assert daily_job.cmd_macro_check(argparse.Namespace(trigger=None)) == 0
+    assert len(seen) == 1
     sql, params = seen[0]
     assert "macro_status <> 'skipped'" in sql and "ORDER BY run_id DESC" in sql
+    assert "trigger" not in sql
     assert params == {"n": daily_job.MACRO_FAILURES_TO_FAIL}
     assert "1 failure" in capsys.readouterr().out
 
@@ -77,7 +82,129 @@ def test_the_command_fails_after_three_failures(monkeypatch: pytest.MonkeyPatch)
     rows = runs("failed", "failed", "failed")
     monkeypatch.setattr(daily_job, "_query", lambda sql, params=None: rows)
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("KS_RUN_TRIGGER", raising=False)
     assert daily_job.main(["macro-check"]) == daily_job.EXIT_FAILED
+
+
+# Dec 19 and 20, 2026: the 10:07 UTC run's refresh failed both mornings
+# and the backup run's succeeded in between, so the count over every run
+# read 1 each time. Most recent first.
+MORNINGS_FAIL = (
+    (60, "cloud-scheduler", "failed"),
+    (59, "github-schedule", "succeeded"),
+    (58, "cloud-scheduler", "failed"),
+    (57, "github-schedule", "succeeded"),
+    (56, "cloud-scheduler", "failed"),
+    (55, "github-schedule", "succeeded"),
+)
+
+
+def stub_runs(monkeypatch: pytest.MonkeyPatch,
+              history: tuple[tuple[int, str, str], ...]) -> list[dict[str, object] | None]:
+    """Answer macro-check's queries from ``history`` the way the database
+    would, and return the parameters of each query made."""
+    seen: list[dict[str, object] | None] = []
+
+    def query(sql: str, params: dict[str, object] | None = None) -> list[dict[str, object]]:
+        seen.append(params)
+        wanted = (params or {}).get("trigger")
+        if wanted is not None:
+            assert "trigger = :trigger" in sql
+        rows = [{"run_id": run_id, "macro_status": status}
+                for run_id, trigger, status in history
+                if wanted is None or trigger == wanted]
+        return rows[: daily_job.MACRO_FAILURES_TO_FAIL]
+
+    monkeypatch.setattr(daily_job, "_query", query)
+    return seen
+
+
+def test_a_backup_success_does_not_hide_a_failure_every_morning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_runs(monkeypatch, MORNINGS_FAIL)
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("KS_RUN_TRIGGER", "cloud-scheduler")
+    assert daily_job.main(["macro-check"]) == daily_job.EXIT_FAILED
+    err = capsys.readouterr().err
+    assert "last 3 cloud-scheduler runs" in err
+    assert "60, 58, 56" in err
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert "macro_failures_in_a_row=1" in lines
+    assert "macro_failures_in_a_row_for_trigger=3" in lines
+
+
+def test_the_backup_run_between_failing_mornings_stays_green(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_runs(monkeypatch, MORNINGS_FAIL[1:])
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.delenv("KS_RUN_TRIGGER", raising=False)
+    assert daily_job.main(["macro-check", "--trigger", "github-schedule"]) == 0
+    assert "the last macro refresh succeeded (run 59)" in capsys.readouterr().out
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert "macro_failures_in_a_row=0" in lines
+    assert "macro_failures_in_a_row_for_trigger=0" in lines
+
+
+def test_two_failing_mornings_are_reported_and_stay_a_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    history = MORNINGS_FAIL[:4] + ((56, "cloud-scheduler", "succeeded"),)
+    stub_runs(monkeypatch, history)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setenv("KS_RUN_TRIGGER", "cloud-scheduler")
+    assert daily_job.main(["macro-check"]) == 0
+    out = capsys.readouterr().out
+    assert "1 failure in a row" in out
+    assert "2 failures in a row for cloud-scheduler runs" in out
+
+
+def test_a_success_by_the_same_trigger_ends_its_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    history = ((61, "cloud-scheduler", "succeeded"),) + MORNINGS_FAIL
+    stub_runs(monkeypatch, history)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setenv("KS_RUN_TRIGGER", "cloud-scheduler")
+    assert daily_job.main(["macro-check"]) == 0
+
+
+def test_three_failures_in_a_row_still_fail_whatever_started_them(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    history = (
+        (60, "cloud-scheduler", "failed"),
+        (59, "github-schedule", "failed"),
+        (58, "cloud-scheduler", "failed"),
+        (57, "github-schedule", "succeeded"),
+        (56, "cloud-scheduler", "succeeded"),
+    )
+    stub_runs(monkeypatch, history)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setenv("KS_RUN_TRIGGER", "cloud-scheduler")
+    assert daily_job.main(["macro-check"]) == daily_job.EXIT_FAILED
+    err = capsys.readouterr().err
+    assert "last 3 runs" in err and "60, 59, 58" in err
+
+
+def test_a_run_by_hand_counts_every_run_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Runs by hand happen at no fixed time, so three of them failing
+    months apart say nothing about a time of day."""
+    history = (
+        (60, "manual", "failed"),
+        (59, "github-schedule", "succeeded"),
+        (58, "manual", "failed"),
+        (57, "github-schedule", "succeeded"),
+        (56, "manual", "failed"),
+    )
+    seen = stub_runs(monkeypatch, history)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setenv("KS_RUN_TRIGGER", "manual")
+    assert daily_job.main(["macro-check"]) == 0
+    assert seen == [{"n": daily_job.MACRO_FAILURES_TO_FAIL}]
 
 
 def test_a_load_whose_macro_refresh_exits_1_is_still_a_green_load(

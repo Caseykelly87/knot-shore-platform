@@ -48,8 +48,9 @@ Commands::
     quiet-check --api-url URL --days N --trigger NAME [--run-id N]
                                                  whether a scheduled run with nothing to load
                                                  may skip the dbt build and the warm-up
-    macro-check                                  fail after MACRO_FAILURES_TO_FAIL macro
-                                                 refresh failures in a row
+    macro-check [--trigger NAME]                 fail after MACRO_FAILURES_TO_FAIL macro
+                                                 refresh failures in a row, over every run
+                                                 or over a scheduled trigger's own runs
     mark-failed --run-ids IDS --reason TEXT [--trigger NAME]
                                                  leave this job's runs failed
     purge-demos                                  delete expired triage demo workspaces, then
@@ -1472,13 +1473,32 @@ def cmd_verify(args: argparse.Namespace) -> int:
 # depend on it. This many failures in a row, counting only runs that
 # tried the refresh, end the job failed so that someone looks.
 MACRO_FAILURES_TO_FAIL = 3
+# The count is kept twice: over every run, and over the runs the same
+# scheduled trigger started. Each of these triggers runs at its own time
+# of day, so a refresh that fails every morning shows in the morning
+# trigger's count even when the afternoon backup run succeeds in
+# between and resets the count over every run. A run by hand has no
+# fixed time and is counted only among every run.
+MACRO_TRIGGERS = QUIET_TRIGGERS
 
 
-def macro_failure(rows: list[dict[str, object]]) -> str | None:
+def _macro_streak(rows: list[dict[str, object]]) -> int:
+    """How many of ``rows``, most recent first, failed before the first
+    that did not."""
+    streak = 0
+    for row in rows:
+        if row["macro_status"] != "failed":
+            break
+        streak += 1
+    return streak
+
+
+def macro_failure(rows: list[dict[str, object]], trigger: str | None = None) -> str | None:
     """Given run rows (``run_id``, ``macro_status``), most recent first,
     the error to fail the job with when the last MACRO_FAILURES_TO_FAIL
     runs that tried the macro refresh all failed; None otherwise. Rows
-    whose refresh was skipped or not recorded are ignored."""
+    whose refresh was skipped or not recorded are ignored. With
+    ``trigger``, the rows are that trigger's runs and the error says so."""
     tried = [r for r in rows if r.get("macro_status") not in (None, "skipped")]
     recent = tried[:MACRO_FAILURES_TO_FAIL]
     if len(recent) < MACRO_FAILURES_TO_FAIL or any(
@@ -1486,31 +1506,49 @@ def macro_failure(rows: list[dict[str, object]]) -> str | None:
     ):
         return None
     ids = ", ".join(str(r["run_id"]) for r in recent)
+    which = f"{trigger} runs" if trigger else "runs"
+    other = (" Runs started another way may have refreshed the series since, so check "
+             "what differs at this trigger's time of day.") if trigger else ""
     return (
-        f"the macro refresh failed in each of the last {MACRO_FAILURES_TO_FAIL} runs that "
+        f"the macro refresh failed in each of the last {MACRO_FAILURES_TO_FAIL} {which} that "
         f"tried it (runs {ids}). The grocery data is loaded and the portal's pages are "
         "refreshed; the macro series are going stale. The load step's log shows which "
-        "source failed (docs/runbook.md, When a run fails)."
+        f"source failed (docs/runbook.md, When a run fails).{other}"
     )
 
 
-def cmd_macro_check(_: argparse.Namespace) -> int:
-    """Fail when the macro refresh has failed MACRO_FAILURES_TO_FAIL times
-    in a row; report a shorter run of failures and carry on."""
+def _macro_runs(trigger: str | None = None) -> list[dict[str, object]]:
+    """The last MACRO_FAILURES_TO_FAIL runs that tried the macro refresh,
+    most recent first: every run, or the runs ``trigger`` started."""
+    params: dict[str, object] = {"n": MACRO_FAILURES_TO_FAIL}
+    only = ""
+    if trigger:
+        only = "AND trigger = :trigger "
+        params["trigger"] = trigger
     rows = _query(
         "SELECT run_id, macro_status FROM ops.pipeline_runs "
-        "WHERE macro_status IS NOT NULL AND macro_status <> 'skipped' "
+        f"WHERE macro_status IS NOT NULL AND macro_status <> 'skipped' {only}"
         "ORDER BY run_id DESC LIMIT :n",
-        {"n": MACRO_FAILURES_TO_FAIL},
+        params,
     )
-    rows = [dict(r) for r in rows]
-    message = macro_failure(rows)
-    streak = 0
-    for row in rows:
-        if row["macro_status"] != "failed":
-            break
-        streak += 1
-    _github_output({"macro_failures_in_a_row": streak})
+    return [dict(r) for r in rows]
+
+
+def cmd_macro_check(args: argparse.Namespace) -> int:
+    """Fail when the macro refresh has failed MACRO_FAILURES_TO_FAIL times
+    in a row, over every run or over the runs this run's scheduled
+    trigger started; report a shorter run of failures and carry on."""
+    trigger = _given_trigger(args)
+    if trigger not in MACRO_TRIGGERS:
+        trigger = None
+    rows = _macro_runs()
+    own = _macro_runs(trigger) if trigger else []
+    streak = _macro_streak(rows)
+    outputs: dict[str, object] = {"macro_failures_in_a_row": streak}
+    if trigger:
+        outputs["macro_failures_in_a_row_for_trigger"] = _macro_streak(own)
+    _github_output(outputs)
+    message = macro_failure(rows) or (macro_failure(own, trigger) if trigger else None)
     if message:
         raise JobError(message)
     if not rows:
@@ -1520,6 +1558,10 @@ def cmd_macro_check(_: argparse.Namespace) -> int:
               f"the job fails at {MACRO_FAILURES_TO_FAIL}")
     else:
         print(f"macro-check: the last macro refresh succeeded (run {rows[0]['run_id']})")
+    own_streak = _macro_streak(own)
+    if own_streak:
+        print(f"macro-check: {own_streak} failure{'s' if own_streak > 1 else ''} in a row "
+              f"for {trigger} runs; the job fails at {MACRO_FAILURES_TO_FAIL}")
     return 0
 
 
@@ -1757,7 +1799,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--portal-url", required=True)
     verify.add_argument("--through", type=_iso, required=True)
     verify.add_argument("--run-id", type=int)
-    sub.add_parser("macro-check")
+    macro = sub.add_parser("macro-check")
+    macro.add_argument("--trigger", type=_trigger_name)
     mark = sub.add_parser("mark-failed")
     mark.add_argument("--run-ids", default="")
     mark.add_argument("--reason", required=True)

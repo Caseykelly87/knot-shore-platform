@@ -182,6 +182,16 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Fixed
 
+- `daily_job.py macro-check` no longer lets the backup run hide a macro
+  refresh that fails every morning. It counted failures in a row over
+  every run, so on Dec 19 and 20, 2026 the 10:07 UTC refresh failed both
+  days, the backup run succeeded in between, and the count read 1 each
+  time; it could not reach 3. A scheduled run now also counts the runs
+  its own trigger started (`cloud-scheduler` or `github-schedule`) and
+  fails when the last 3 of those that tried the refresh all failed. The
+  count over every run is unchanged, and a run by hand uses only that
+  one. The step "Check the macro refresh" passes the trigger, the error
+  names it, and the job summary's "Macro refresh" row shows both counts.
 - `scripts/check_schema_contract.py` reads a `UUID` column. The ETL's
   revision 0007 keys `ops.dbt_builds` on dbt's invocation id, and before
   this the check stopped on it ("type not understood"), so the
