@@ -1001,8 +1001,10 @@ for the API's deploy.
 Signed-in users of the portal can triage the flags of
 `marts.exception_list`: acknowledge one, set its status, add notes, and
 read an audit trail ([decision 0019](decisions/0019-signed-in-triage-on-the-portal-subdomain.md)).
-Sign-in is Clerk, on `knotshore.caseykelly.dev` only. Each service
-documents its own part, and this section ties them together:
+Sign-in is Clerk, on `knotshore.caseykelly.dev` only, by username and
+password only: no GitHub or other social sign-in, and no email or phone.
+Each service documents its own part, and this section ties them
+together:
 
 - the ETL's `docs/database.md`, "Exception triage": the `triage` schema
   (revision `0008`), the role `ks_app`, the demo limits and the error
@@ -1029,16 +1031,32 @@ Triage is on only when the API's Cloud Run variable `TRIAGE_ENABLED` is
 3. The API's secret and variables are set as its `docs/deploy.md` says,
    and the API is deployed.
 4. The portal's Clerk settings are set and the portal is deployed.
-5. The owner's own Clerk user is added to the main workspace with the
-   analyst role:
+5. The owner's own Clerk account is a username and password account,
+   made in Clerk's dashboard on the production instance (Users, Create
+   user; the password needs at least 15 characters). Its user id is on
+   its page in the same list (Users, then the account): it starts
+   `user_`. As the owner role, the owner adds it to the main workspace
+   with the analyst role, once:
 
    ```sql
    INSERT INTO triage.members (workspace_id, user_id, role)
    SELECT workspace_id, '<Clerk user id>', 'analyst'
-   FROM triage.workspaces WHERE kind = 'main';
+   FROM triage.workspaces WHERE kind = 'main'
+   ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = 'analyst';
    ```
 
-   Every other signed-in user can only start a demo.
+   It reports `INSERT 0 1`. To confirm, read-only:
+
+   ```sql
+   SELECT w.kind, m.role, m.added_at
+   FROM triage.members m JOIN triage.workspaces w USING (workspace_id)
+   WHERE m.user_id = '<Clerk user id>';
+   ```
+
+   One row, `main` and `analyst`, is right. Every other signed-in user
+   can only start a demo. The owner should not press the demo button
+   while signed in as their own account: it answers that the account
+   already has a workspace.
 6. The secret `CLERK_SECRET_KEY` is set in the GitHub environment
    `production`, so the daily purge deletes demo users at Clerk.
 
@@ -1062,6 +1080,46 @@ removing demos as they expire.
 stack with a key pair it makes for each run, so no Clerk instance is
 needed to test a change.
 
+### When every visitor is signed out: a wrong secret key
+
+What happened on Dec 23 to 25, 2026: the `CLERK_SECRET_KEY` set in the
+portal's Vercel project was the abridged text that Clerk's dashboard
+shows for an existing key, not the key. Clerk shows a production secret
+key in full only once, when it is created. With the wrong key the
+portal's sign-in check could not read any session, so every request was
+treated as signed out. Sign-ups still worked, because they run in the
+browser, so each press of the demo button made a Clerk account. The
+demo's server action was then sent back to the sign-in page, and the page
+showed only "Something went wrong starting the demo". The API and the
+database never saw a request.
+
+How to recognise it, in the browser's developer tools (Network tab, the
+`POST` request to `/triage/sign-in` made by the demo button, Response
+Headers):
+
+| Header | Value with a wrong key |
+|---|---|
+| `x-clerk-auth-status` | `signed-out` |
+| `x-clerk-auth-reason` | `unexpected-error` |
+
+The same values show on any `/triage` page request. Share only these
+headers, never the request's cookies or a screenshot of the panel: those
+carry a live session token. Since the portal fix of Dec 25, 2026, the
+portal's log shows an error line `triage_auth_configuration_problem` with
+`auth_reason` `unexpected-error`, and each failed action a line
+`triage_action_failed` with step `session`. Other reasons in that line
+point the same way: `secret-key-invalid` or a `jwk-` reason is a key
+from another instance, and `token-invalid-authorized-parties` is a
+session minted for another address than `TRIAGE_ORIGIN`.
+
+The fix: in Clerk's dashboard, production instance, API keys, create a
+new secret key and copy it at once, set it as `CLERK_SECRET_KEY` in the
+portal's Vercel project (Production), redeploy the portal, and press the
+demo button once to confirm. Then delete the old key in Clerk, and set
+the new key in the GitHub environment `production` too, as "Rotating the
+Clerk keys" says. Delete the `demo_` accounts that the failed presses
+left in Clerk's Users list.
+
 ### The purge of expired demos
 
 After the dbt build, the step "Purge expired triage demos" runs
@@ -1074,9 +1132,9 @@ returned. Each user returned is then read at Clerk
 (`GET https://api.clerk.com/v1/users/<id>`, with `CLERK_SECRET_KEY`) and
 deleted (`DELETE` on the same address) only when it is an account the
 portal's demo sign-up made: a `demo_` username of 16 hex characters and
-no GitHub link, email address or phone number. Anyone else who started a
-demo, such as someone signed in with GitHub, keeps their account, and
-the summary counts them as kept. The step runs on production only, logs counts and
+no linked sign-in, email address or phone number. Anyone else who
+started a demo, such as the owner's own account, keeps their account,
+and the summary counts them as kept. The step runs on production only, logs counts and
 never a user id, and cannot fail the run: a Clerk error is a warning, and
 the step has `continue-on-error`. The job summary's row "Expired triage
 demos" shows what it did.
@@ -1087,7 +1145,7 @@ demos" shows what it did.
 | Clerk skipped, `CLERK_SECRET_KEY` is not set | the rows were purged and the users were not deleted at Clerk | set the secret; delete the leftover users by hand (below) |
 | failed N, with `HTTP 401` or `HTTP 403` in the step's log | the key is wrong, revoked or from another instance | rotate it (below), then delete the leftover users by hand |
 | failed N, with `HTTP 429`, a 5xx or no answer | Clerk was busy or down after three tries | delete the leftover users by hand |
-| kept N | those users signed in another way (GitHub) and keep their accounts | nothing |
+| kept N | those accounts were not made by the demo sign-up (the owner's, for example) and keep them | nothing |
 | failed (see the step's log) | the database query failed; nothing was purged | nothing: the next run purges the same demos |
 
 A user whose deletion failed is not named again: their demo is gone. To
@@ -1105,8 +1163,11 @@ Clerk's dashboard.
 ### Rotating the Clerk keys
 
 - `CLERK_SECRET_KEY`: create a new secret key in Clerk's dashboard (API
-  keys), set it in the GitHub environment `production` and in the
-  portal's Vercel project if the portal uses it, redeploy the portal,
+  keys) and copy it when it is created, since Clerk shows a production
+  secret key in full only then (the later display is abridged and does
+  not work as a key; see "When every visitor is signed out"). Set it in
+  the GitHub environment `production` and in the portal's Vercel
+  project, redeploy the portal,
   then delete the old key in Clerk. Dispatch the workflow once; the
   summary's "Expired triage demos" row shows whether Clerk accepted it
   (it only reaches Clerk when a demo has expired).
@@ -1129,9 +1190,12 @@ SELECT count(*) AS live, min(expires_at) AS next_free
 FROM triage.workspaces WHERE kind = 'demo' AND expires_at > now();
 ```
 
-If the demos come from a wave of sign-ups rather than visitors, tighten
-sign-ups in Clerk's dashboard (bot protection, or sign-ups off for a
-while). Ending demos early is a write to the live database
+Bot protection for sign-ups should be on (Clerk's dashboard,
+production instance, Attack protection, Bot sign-up protection, with
+the Smart check). If the demos come from a wave of sign-ups rather than
+visitors, turn it on if it is off, or turn sign-ups off for a while
+(User and authentication settings, sign-up mode Restricted); the demo
+button then fails at its sign-up and says so. Ending demos early is a write to the live database
 (`UPDATE triage.workspaces SET expires_at = now() WHERE kind = 'demo'
 ...`), so only the owner decides it. The limit itself is in the ETL's
 `triage.start_demo()`, and changing it is a new ETL migration.
