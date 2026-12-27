@@ -6,6 +6,16 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ## [Unreleased]
 
+### Changed
+
+- Triage sign-in is by username and password only. The runbook's
+  "Signed-in triage" section and decision 0019 drop GitHub sign-in; the
+  runbook gives the owner's account steps, the analyst statement with a
+  read-only check, and a new part, "When every visitor is signed out: a
+  wrong secret key", on the Dec 23 to 25, 2026 outage and how to see it in
+  the response headers. Decision 0019 is marked on in production since
+  Dec 25, 2026.
+
 ### Added
 
 - Signed-in exception triage in the local stack and the daily job
