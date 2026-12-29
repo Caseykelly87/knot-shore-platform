@@ -87,7 +87,7 @@ pins are part of this repository, so a pin change is listed as a change.
 - README: the live demo is at https://knotshore.caseykelly.dev, the
   portal's public address. The Vercel address still serves the same
   deployment.
-- Pins: sim-engine 2be68dd, etl 956ab21, api 7f89471, portal 879d528
+- Pins: sim-engine bf976a1, etl 956ab21, api 7f89471, portal 0a10791
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -144,7 +144,13 @@ pins are part of this repository, so a pin change is listed as a change.
   404 while `TRIAGE_ENABLED` is off, and its `openapi.json` gains them
   (the portal's copy matches); the portal adds sign-in and the triage
   pages at `/triage`, which answer 404 while `TRIAGE_ENABLED` is off,
-  and leaves the public pages unchanged.
+  and leaves the public pages unchanged. Then: the portal's triage pages
+  open the demo with a full page load, show "Signed in as" and the
+  username in the header, format a flag's values by the rule's unit,
+  give times in Central time, remove a demo account that could not
+  start, and log failed actions and a sign-in check that fails for a
+  configuration reason, such as a wrong `CLERK_SECRET_KEY`; sign-in is
+  by username and password only; the sim reports version 2.5.0.
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
