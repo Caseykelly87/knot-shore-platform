@@ -2,6 +2,8 @@
 
 Supersedes the "no scheduler" part of [0007](0007-one-shot-batch-regeneration.md) for the live system. The compose stack still runs once per `up`.
 
+Later: [0020](0020-landing-keys-without-a-department-natural-key.md) adds unique keys to the landing tables. Department rows still keep their duplicates and have no natural key; the "no natural-key uniqueness" sentence below no longer holds for store rows, flags and row positions.
+
 Status: in operation since 2026-12-02.
 
 ## Context

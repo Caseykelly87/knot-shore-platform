@@ -18,6 +18,9 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- Decision 0020: unique keys on the landing tables, and why department
+  rows keep the sim's exact duplicates with no natural key. Decision
+  0009 notes the change.
 - Signed-in exception triage in the local stack and the daily job
   (decision 0019). The compose stack creates `ks_app`, the role the
   API's `/triage` routes connect as, before the ETL migrates, and turns
@@ -87,7 +90,7 @@ pins are part of this repository, so a pin change is listed as a change.
 - README: the live demo is at https://knotshore.caseykelly.dev, the
   portal's public address. The Vercel address still serves the same
   deployment.
-- Pins: sim-engine bf976a1, etl 956ab21, api 7f89471, portal 0a10791
+- Pins: sim-engine bf976a1, etl 5512e2c, api 7f89471, portal 0a10791
   (the sim's init, run and backfill refuse a folder made with another
   chain, seed or realism source, or one with date folders and no
   readable manifest, and the sim writes its files atomically; the ETL
@@ -150,7 +153,13 @@ pins are part of this repository, so a pin change is listed as a change.
   give times in Central time, remove a demo account that could not
   start, and log failed actions and a sign-in check that fails for a
   configuration reason, such as a wrong `CLERK_SECRET_KEY`; sign-in is
-  by username and password only; the sim reports version 2.5.0.
+  by username and password only; the sim reports version 2.5.0. Then:
+  the ETL's revision 0009 adds unique keys to the landing tables
+  (decision 0020), which the job's `migrate` step applies; a reload of a
+  date inside the loaded window detects again the later dates whose
+  look-backs read it, and `python -m src.grocery_cli redetect` does the
+  same for a range when started on purpose (the daily job never runs
+  it).
 - A sim output folder is tied to the chain, seed and realism source its
   `manifest.json` records: the pinned sim refuses (exit 2) a `run` or
   `backfill` into a folder made with others. The daily job, the daily
