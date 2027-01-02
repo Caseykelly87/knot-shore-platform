@@ -56,6 +56,10 @@ Commands::
     purge-demos                                  delete expired triage demo workspaces, then
                                                  their users at Clerk (CLERK_SECRET_KEY);
                                                  warns, never fails, on a Clerk error
+    redetect --start D --end D [--dry-run] [--trigger NAME]
+                                                 detect a loaded range again with the ETL's
+                                                 redetect; report the flags per rule before
+                                                 and after (the redetect workflow)
 
 Exit codes: 0 success, 1 failure, 3 another grocery load holds the ETL's
 run lock (nothing was loaded; not a failure of this run).
@@ -68,7 +72,7 @@ index and insight pages, then a drilldown for every store in
 ``--trigger`` or ``KS_RUN_TRIGGER`` and hand it to the ETL.
 
 ``trigger``, ``chain-check``, ``plan``, ``load``, ``replace``, ``status``, ``revalidate``,
-``quiet-check``, ``macro-check``, ``mark-failed`` and ``purge-demos`` also write their
+``quiet-check``, ``macro-check``, ``mark-failed``, ``purge-demos`` and ``redetect`` also write their
 results as ``key=value`` lines to ``$GITHUB_OUTPUT`` when it is set. No command
 prints the database URL, any part of it, the revalidation secret or the
 Clerk secret key; database errors are reported by exception type only,
@@ -624,6 +628,94 @@ def cmd_replace(args: argparse.Namespace) -> int:
         "backfill", args, "--sim-output-root", str(args.output),
         "--start", args.start.isoformat(), "--end", args.end.isoformat(),
     )
+
+
+def _redetect_report(result: subprocess.CompletedProcess[str]) -> dict | None:
+    """The one JSON line the ETL's redetect prints, among its log lines."""
+    for event in _events(result):
+        if "flags_by_rule" in event:
+            return event
+    return None
+
+
+def redetect_summary(report: dict) -> str:
+    """The job summary of a redetect: the flags per rule before and after,
+    the dates that change and whether anything was kept (Markdown)."""
+    kept = not report.get("dry_run", True)
+    rows = report.get("flags_by_rule") or {}
+    lines = [
+        f"### Redetect {report['start']} to {report['end']}"
+        + ("" if kept else " (dry run: nothing was kept)"),
+        "",
+        f"Chain: {report.get('chain_id') or 'not recorded'}. "
+        f"Dates whose flags change: {report.get('dates_changed', 0)}. "
+        f"Flags added: {report.get('flags_added', 0)}, "
+        f"removed: {report.get('flags_removed', 0)}.",
+        "",
+        "| Rule | Before | After | Change |",
+        "|---|---:|---:|---:|",
+    ]
+    before_total = after_total = 0
+    for rule in sorted(rows):
+        before, after = int(rows[rule]["before"]), int(rows[rule]["after"])
+        before_total += before
+        after_total += after
+        lines.append(f"| `{rule}` | {before:,} | {after:,} | {after - before:+,} |")
+    lines.append(f"| **All rules** | **{before_total:,}** | **{after_total:,}** | "
+                 f"**{after_total - before_total:+,}** |")
+    orphans = report.get("triage_rows_without_flag")
+    lines.append("")
+    if orphans is None:
+        lines.append("The database has no triage schema.")
+    else:
+        lines.append(f"Triage rows in the range left without their flag: {orphans}.")
+    if kept:
+        lines.append("")
+        lines.append("The change is kept. The daily workflow, dispatched next, rebuilds "
+                     "the marts, refreshes the portal's pages and exports to BigQuery.")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_redetect(args: argparse.Namespace) -> int:
+    """Run the ETL's ``grocery_cli redetect`` over ``--start..--end``, with
+    the rules of the chain the database holds (or the chain folder's own
+    rules file), print its report and write it to the job summary. With
+    ``--dry-run`` the ETL rolls everything back, run row included."""
+    if args.end < args.start:
+        raise JobError(f"end {args.end} is before start {args.start}")
+    cli = ["--start", args.start.isoformat(), "--end", args.end.isoformat()]
+    if args.dry_run:
+        cli.append("--dry-run")
+    trigger = _given_trigger(args)
+    env = None
+    if trigger:
+        env = {**os.environ, TRIGGER_ENV: trigger}
+        cli += ["--trigger", trigger]
+    result = _etl("src.grocery_cli", "redetect", *cli, *_chain_rules(), env=env)
+    _relay(result)
+    if result.returncode != 0:
+        if any(e.get("event") == "run_in_progress" for e in _events(result)):
+            raise BusyError("redetect: another grocery load holds the run lock; nothing changed")
+        raise JobError(f"redetect exited {result.returncode}; its log above says why"
+                       + ("" if args.dry_run else ", and the run row records it"))
+    report = _redetect_report(result)
+    if report is None:
+        raise JobError("redetect printed no report")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(redetect_summary(report))
+    rows = report.get("flags_by_rule") or {}
+    _github_output({
+        "dry_run": "true" if report.get("dry_run", True) else "false",
+        "dates_changed": report.get("dates_changed", 0),
+        "flags_added": report.get("flags_added", 0),
+        "flags_removed": report.get("flags_removed", 0),
+        "flags_before": sum(int(r["before"]) for r in rows.values()),
+        "flags_after": sum(int(r["after"]) for r in rows.values()),
+        "triage_rows_without_flag": report.get("triage_rows_without_flag"),
+    })
+    return 0
 
 
 # The incremental marts each pick the dates to rebuild from their own
@@ -1812,6 +1904,12 @@ def build_parser() -> argparse.ArgumentParser:
     quiet.add_argument("--run-id", type=_optional_int, default=None,
                        help="this run's own run id (the status step's run_id)")
     sub.add_parser("purge-demos")
+    again = sub.add_parser("redetect")
+    again.add_argument("--start", type=_iso, required=True)
+    again.add_argument("--end", type=_iso, required=True)
+    again.add_argument("--dry-run", action="store_true",
+                       help="report what would change and keep nothing")
+    again.add_argument("--trigger", type=_trigger_name)
     trig = sub.add_parser("trigger")
     trig.add_argument("--event", required=True)
     trig.add_argument("--requested", default="")
@@ -1825,6 +1923,7 @@ COMMANDS = {
     "verify": cmd_verify, "macro-check": cmd_macro_check, "mark-failed": cmd_mark_failed,
     "trigger": cmd_trigger, "build-marts": cmd_build_marts, "chain-check": cmd_chain_check,
     "quiet-check": cmd_quiet_check, "purge-demos": cmd_purge_demos,
+    "redetect": cmd_redetect,
 }
 
 

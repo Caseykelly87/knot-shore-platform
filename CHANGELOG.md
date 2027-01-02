@@ -8,6 +8,33 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Changed
 
+- Pins: etl 5efc001, api 3195959, portal 6a2f8c6; sim-engine stays at
+  bf976a1. The ETL's `department_reconciliation` counts an exact
+  duplicate department row once, each rule has its own floor in the
+  detection report (blocking the build on the training seed and the
+  seed-43 holdout), and the report scores a time-based holdout on
+  2026-12-01 to 2027-11-30 that is shown but never blocks; the API
+  serves the floors, their checks and a verdict read from them; the
+  portal's detection-quality page shows them and states the labor band
+  result on the later year as a finding, and it picks up the portal's
+  accessibility, chart and demo sign-up changes merged since 0a10791.
+- `docker/snapshots/reference-8/manifest.json`: the reference chain's
+  store, dashboard and exception answers over the frozen window, with
+  29 fewer reconciliation flags; the department answers are unchanged.
+- `scripts/acceptance.sh` and the README: 447 reference flags (was 476)
+  and 450 after the rehearsal (was 479); 73 flags in the knot-shore
+  window (was 78) and 80 after its rehearsal (was 85); 1,199 knot-shore
+  flags in the API's files (was 1,289); `department_reconciliation` 111
+  (was 140). The holdout figures are unchanged.
+- `check_byte_identity.sh --rebuild` also generates each chain's later
+  seed-42 tree (2025-12-02, 729 days) and passes the time-based holdout
+  options, so the rebuilt `detection_quality.json` carries the
+  `time_holdout` block; the `byte-identity` rebuild job's limit is 25
+  minutes (was 15).
+- Runbook, "Re-run a day": later dates whose look-back windows read a
+  re-loaded date are detected again in the same transaction (since the
+  ETL's revision 0009 pin).
+
 - Triage sign-in is by username and password only. The runbook's
   "Signed-in triage" section and decision 0019 drop GitHub sign-in; the
   runbook gives the owner's account steps, the analyst statement with a
@@ -18,6 +45,18 @@ pins are part of this repository, so a pin change is listed as a change.
 
 ### Added
 
+- The `redetect` workflow and `daily_job.py redetect`: started by hand on
+  `main`, it detects a loaded range of the production database again
+  with the pinned ETL's rules, in the daily workflow's concurrency group
+  and under the ETL's run lock. It is a dry run unless unticked, and its
+  job summary shows the flags per rule before and after, the dates whose
+  flags change and the triage rows left without their flag; a kept run
+  dispatches the daily workflow, which rebuilds the marts, refreshes the
+  pages and exports to BigQuery. The runbook's "Detect a range again"
+  gives the steps.
+- Decision 0021: per-rule detection floors, a time-based holdout, the
+  labor band left unrefit until 2027 data, and detecting the live
+  history again only on purpose.
 - Decision 0020: unique keys on the landing tables, and why department
   rows keep the sim's exact duplicates with no natural key. Decision
   0009 notes the change.

@@ -22,7 +22,9 @@ FILES = ("store_daily_metrics.parquet", "department_daily_metrics.parquet",
 pytestmark = pytest.mark.skipif(BASH is None, reason=NO_BASH_REASON)
 
 # Stand-in sim: init writes a manifest naming the chain and seed into the
-# output folder; backfill checks the window it was asked for.
+# output folder; backfill checks the window it was asked for (the frozen
+# window, or the time-based holdout's later tree) and adds it to the
+# manifest.
 SIM = """#!/usr/bin/env bash
 set -e
 [ "$1" = -m ] && [ "$2" = knot_shore ] || exit 9
@@ -40,14 +42,19 @@ done
 mkdir -p "$out"
 case $cmd in
   init) echo "$chain $seed" > "$out/manifest" ;;
-  backfill) [ "$start $days" = "2024-01-01 731" ] || exit 7 ;;
+  backfill)
+    case "$start $days" in
+      "2024-01-01 731" | "2025-12-02 729") echo "$start+$days" >> "$out/manifest" ;;
+      *) exit 7 ;;
+    esac ;;
   *) exit 6 ;;
 esac
 """
 
 # Stand-in ETL: build_canonical_fixtures.py writes the five files, each
 # holding the training tree's chain and seed, the rules file it was
-# given (or "default") and the holdout tree's seed.
+# given (or "default"), the holdout tree's seed, and the later tree's seed
+# and window with the scored window and the last fitted date.
 ETL = """#!/usr/bin/env bash
 set -e
 [ "$1" = scripts/build_canonical_fixtures.py ] || exit 9
@@ -60,21 +67,26 @@ while [ $# -gt 0 ]; do
     --rules-path) rules=$2; shift 2 ;;
     --training-seed|--holdout-seed) shift 2 ;;
     --holdout-sim-output-root) holdout=$2; shift 2 ;;
+    --time-holdout-sim-output-root) later=$2; shift 2 ;;
+    --time-holdout-start) scored_start=$2; shift 2 ;;
+    --time-holdout-end) scored_end=$2; shift 2 ;;
+    --fitted-through) fitted=$2; shift 2 ;;
     *) exit 8 ;;
   esac
 done
 mkdir -p "$out"
-holdout_seed=$(cut -d' ' -f2 "$holdout/manifest")
+holdout_seed=$(head -n 1 "$holdout/manifest" | cut -d' ' -f2)
+later_tree=$(head -n 1 "$later/manifest" | cut -d' ' -f2)@$(sed -n 2p "$later/manifest")
 for f in store_daily_metrics.parquet department_daily_metrics.parquet \\
     anomaly_flags.parquet dim_stores.parquet detection_quality.json; do
-  printf '%s %s %s %s\\n' "$f" "$(cat "$train/manifest")" "$rules" "$holdout_seed" \\
-    > "$out/$f"
+  printf '%s %s %s %s %s %s..%s %s\\n' "$f" "$(head -n 1 "$train/manifest")" "$rules" \\
+    "$holdout_seed" "$later_tree" "$scored_start" "$scored_end" "$fitted" > "$out/$f"
 done
 """
 
 
 def content(name: str, chain: str, rules: str) -> str:
-    return f"{name} {chain} 42 {rules} 43\n"
+    return f"{name} {chain} 42 {rules} 43 42@2025-12-02+729 2026-12-01..2027-11-30 2026-11-30\n"
 
 
 def write(path: Path, text: str) -> None:
