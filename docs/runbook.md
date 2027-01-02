@@ -726,7 +726,10 @@ a re-run writes the same values unless the sim or ETL pin changed.
 
 Limits: `end` must not be after yesterday in America/Chicago, and the
 range may not start before the first loaded date or after the day after
-the last one. Later dates are not re-detected.
+the last one. Later dates whose look-back windows read a re-loaded date
+(each store's next 28 rows, and the dates 364 days on) are detected
+again in the same transaction, and only those whose flags change are
+rewritten.
 
 ## Backfill a range
 
@@ -736,6 +739,40 @@ the last one. Later dates are not re-detected.
   next run.
 - **A range already loaded:** run the workflow with `start` and `end`.
   It re-loads the range in one transaction, as above.
+
+## Detect a range again
+
+After a change to the detection rules, the flags already stored were
+detected with the old rules. The `redetect` workflow detects a loaded
+range again with the pinned ETL's rules for the chain the database
+holds ([0021](decisions/0021-per-rule-detection-floors-and-a-time-based-holdout.md)),
+and rewrites only the dates whose flags change. The daily run never does
+this.
+
+1. **Dry run.** Actions, redetect, Run workflow, on `main`, with `start`
+   and `end` (for the whole history, the first and the last loaded date)
+   and `dry_run` left ticked. The ETL makes every change in one
+   transaction and rolls it back, run row included; only a run id
+   number is used up. The job summary shows the flags per rule before
+   and after, the dates whose flags would change and the triage rows
+   that would be left without their flag (they are kept, and show as
+   orphans once the marts are rebuilt).
+2. **Approval.** The owner reads the counts and says go. A kept run
+   changes public figures, so it waits for that.
+3. **Kept run.** The same dispatch with `dry_run` unticked. It writes one
+   run row (trigger `manual`) with the range and the changes in
+   `detail`; the changed dates' rows take its `load_id`. It then
+   dispatches daily-pipeline with trigger `manual`, which starts once the
+   redetect has finished (the two share a concurrency group), loads any
+   missing date, rebuilds the marts for the changed dates, refreshes and
+   checks the portal's pages, and exports to BigQuery. More than six
+   changed months make the export copy those tables whole (no query, so
+   no bytes billed; the load jobs are free).
+
+If the redetect step exits 3, a load started elsewhere holds the ETL's
+run lock and nothing changed: run it again later. Any other failure of a
+kept run is in its run row's `detail`, and the flags are as they were,
+since the change is one transaction.
 
 ## Alerts
 

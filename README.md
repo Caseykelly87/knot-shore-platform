@@ -34,7 +34,7 @@ What one run of the stack produces with the default chain, `reference-8`:
 - Daily data for 2024-01-01 to 2025-12-31 (731 days), seed 42: 5,848
   store-days and 58,421 department rows, as parquet files and in
   Postgres.
-- 476 anomaly flags from nine detection rules.
+- 447 anomaly flags from nine detection rules.
 - A second dataset over the same window at seed 43, used only to score
   the detection thresholds on data they were not fitted on.
 - 2025 net sales of $231,189,103.51 across the 8 stores
@@ -165,11 +165,11 @@ follow the list.
   afterwards).
 
 **`--chain knot-shore`.** The frozen window is 2026-03-01 to 2026-04-11,
-24 stores and 1,008 store-days ($82,878,080.57 of net sales, 78 flags,
+24 stores and 1,008 store-days ($82,878,080.57 of net sales, 73 flags,
 the seed-43 holdout catching 44 of 44 injected store-days with no false
 positive), and the rehearsal loads 2026-04-12 to 2026-04-14, which
 crosses store 25's opening on 2026-04-13 (1,082 store rows, 10,810
-department rows and 85 flags afterwards). Store 25 is not in the
+department rows and 80 flags afterwards). Store 25 is not in the
 portal's build, so it stands for any store that opens after the portal
 was deployed. The run checks that before the load store 25 is in no
 list, and its summary and its portal page answer 404; that after the
@@ -418,7 +418,7 @@ _About: decisions, knot-shore chain, 2024-01-01 to 2025-12-31: the portal's offl
 The `canonical` volume holds the five files the ETL publishes for the
 stack's chain. For the reference chain they equal the ETL's committed
 canonical files; the API bundles the same five files for the knot-shore
-chain (16,081 store-days, 160,665 department rows, 1,289 flags, 34
+chain (16,081 store-days, 160,665 department rows, 1,199 flags, 34
 stores), built by the same ETL script, and `bash
 scripts/check_byte_identity.sh --rebuild` builds both chains from the
 pinned sim and ETL and compares each with its copy. The reference
@@ -428,13 +428,16 @@ chain's files:
 |---|---|---|
 | `store_daily_metrics.parquet` | store-day | 5,848 |
 | `department_daily_metrics.parquet` | store-day-department | 58,421 |
-| `anomaly_flags.parquet` | flag | 476 |
+| `anomaly_flags.parquet` | flag | 447 |
 | `dim_stores.parquet` | store | 8 |
 | `detection_quality.json` | one report | |
 
 The department file is not a clean 8 x 10 x 731 grid: the sim injects
 88 store-days with a missing department and 29 exact duplicate rows, and
 the canonical files keep them so detection has something to find.
+`department_reconciliation` sums a store-day's department rows after
+dropping exact duplicates, so a duplicated row is flagged once, by
+`department_coverage`, and not a second time as a sales mismatch.
 
 `dim_stores.parquet` lists every store of the chain, open or not, with
 `street` and `subdivision` (no house numbers), `city`, `zip`,
@@ -511,8 +514,8 @@ The ETL defines nine rules, and all nine fire on this data:
 
 | Rule | Grain | Flags |
 |---|---|---:|
-| `department_reconciliation` | department | 140 |
 | `department_coverage` | department | 117 |
+| `department_reconciliation` | department | 111 |
 | `gross_margin_band` | department | 67 |
 | `labor_pct_band` | store-day | 64 |
 | `transactions_band` | store-day | 22 |
@@ -538,6 +541,21 @@ it tests against fitting to the seed-42 instances. It does not test
 other anomaly types, rates or size ranges, because the sim uses the same
 ones for every seed. `detection_quality.json` states these limits in its
 `scope` field.
+
+Each rule has its own floor in the report's `floors` block: the three
+scored rules need a recall of at least 0.99 (0.95 for
+`gross_margin_band`) and a false-positive rate of at most 0.001, and
+each of the other six may flag at most 6 clean store-days per 1,000. The
+ETL's build checks every rule on the training seed and the seed-43
+holdout (`floor_checks`) and publishes nothing when one breaks there.
+The `time_holdout` block scores the rules, unrefit, on a later seed-42
+tree over 2026-12-01 to 2027-11-30, the year after the thresholds were
+fitted: every injected store-day is caught (147 of 147) with no false
+positive, and `labor_pct_band` flags 13.0 clean store-days per 1,000,
+above its ceiling, because the sim raises labor cost every January. That
+year's checks are shown as pass or fail and never block the build; the
+live labor band is left as it is until data from 2027 exists to refit
+it.
 
 ![Detection quality](docs/images/detection-quality.png)
 
@@ -711,11 +729,12 @@ contracts moves the pins together.
 | Workflow | What it checks | Local equivalent |
 |---|---|---|
 | `e2e-smoke` | Builds and runs the stack and checks the database, the marts, the API, the portal and the marts' access and content as described under [Acceptance test](#acceptance-test), for the reference chain and then for a short knot-shore window, where it also runs the portal's live schema test against the stack's API (needs Node 22 and pnpm) | `bash scripts/acceptance.sh` and `bash scripts/acceptance.sh --chain knot-shore` |
-| `byte-identity` | Both canonical file sets are complete and the portal's copy of the API's `openapi.json` equals the API's; the constants the API copies from the ETL still match; the API's read models match the ETL's migrations, the marts' dbt contracts and `marts.mart_builds`; and, rebuilt from the pinned sim and ETL (about two minutes), the reference chain's files equal the ETL's and the knot-shore chain's equal the API's; and the portal's offline snapshots equal a fresh export from the pinned API | `bash scripts/check_byte_identity.sh [--rebuild]`, `python3 services/api/scripts/check_etl_contract.py services/etl`, `python3 scripts/check_schema_contract.py` and, in `services/api`, `python scripts/export_summary_snapshots.py --out ../portal/fixtures/api-snapshots --check` |
+| `byte-identity` | Both canonical file sets are complete and the portal's copy of the API's `openapi.json` equals the API's; the constants the API copies from the ETL still match; the API's read models match the ETL's migrations, the marts' dbt contracts and `marts.mart_builds`; and, rebuilt from the pinned sim and ETL, with the time-based holdout's later tree (about five minutes), the reference chain's files equal the ETL's and the knot-shore chain's equal the API's; and the portal's offline snapshots equal a fresh export from the pinned API | `bash scripts/check_byte_identity.sh [--rebuild]`, `python3 services/api/scripts/check_etl_contract.py services/etl`, `python3 scripts/check_schema_contract.py` and, in `services/api`, `python scripts/export_summary_snapshots.py --out ../portal/fixtures/api-snapshots --check` |
 | `readme-guard` | This README's rule names, counts, window and about links, the default window in compose and the Dockerfiles, and the API paths, against the pinned services | `python3 scripts/check_platform_readme.py` |
 | `scripts` | ruff, mypy and the unit tests for `scripts/` (no network, no database), on Ubuntu and on Windows with Git Bash, and a pip-audit of `requirements-dev.txt` that fails on any advisory not accepted in `.github/pip-audit-allowlist.txt`; it also runs when any workflow file changes, since the tests check the workflows | `pip install -r requirements-dev.txt`, then `ruff check .`, `mypy`, `python -m pytest` and `pip-audit --strict -r requirements-dev.txt` |
 | `ci` | Not a check of its own: on every pull request it runs each workflow above whose files changed, and its `gate` job fails when any of them failed or was cancelled. `gate` is the one check to require on `main` | none |
 | `daily-pipeline` | Not a check: the live system's daily load, dispatched at 10:07 UTC by Cloud Scheduler with a cron at 11:23 UTC as the backup, which runs only while `LIVE_PIPELINE_ENABLED` is `true` | see the [runbook](docs/runbook.md) |
+| `redetect` | Not a check: started by hand on `main`, it detects a loaded range of the production database again with the pinned ETL's rules; a dry run by default, which reports the flags per rule before and after and keeps nothing, and a kept run dispatches `daily-pipeline` to rebuild the marts, refresh the pages and export | see the [runbook](docs/runbook.md#detect-a-range-again) |
 
 `e2e-smoke` and `byte-identity` skip changes that touch only Markdown or
 `docs/`, on a push by their own filters and on a pull request through `ci`.

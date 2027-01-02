@@ -12,12 +12,15 @@
 #    compared with each other. Without options this checks that each
 #    folder holds exactly the five files. With --rebuild it generates
 #    both chains' frozen window (2024-01-01 + 731 days, seeds 42 and 43)
-#    with the pinned sim, builds each with the pinned ETL's
+#    and the later tree of the time-based holdout (seed 42 from
+#    2025-12-02 for 729 days, scored on 2026-12-01 to 2027-11-30 with
+#    the thresholds fitted through 2026-11-30) with the pinned sim,
+#    builds each chain with the pinned ETL's
 #    scripts/build_canonical_fixtures.py, and compares the result byte
 #    for byte with the copy committed for that chain: reference-8 with
 #    the ETL's files, the API's chain with the API's. That needs
 #    SIM_PYTHON (an interpreter with the sim installed) and ETL_PYTHON
-#    (one with the ETL's runtime pins) and takes about two to four
+#    (one with the ETL's runtime pins) and takes about three to six
 #    minutes on two cores.
 #    The API's fixtures folder may also hold trade_area_profiles.csv, a
 #    copy of the ETL's config/profiles/trade_area_profiles.csv that orders
@@ -48,6 +51,14 @@ profiles_source=services/etl/config/profiles/trade_area_profiles.csv
 # 42, holdout 43.
 window_start=2024-01-01
 window_days=731
+# The time-based holdout: a later tree with the training seed, from a
+# year before the scored window so the look-back rules have history,
+# scored on the year after the last fit (the ETL's README).
+later_start=2025-12-02
+later_days=729
+scored_start=2026-12-01
+scored_end=2027-11-30
+fitted_through=2026-11-30
 
 etl_chain=$(sed -n 's/^CANONICAL_CHAIN_ID = "\([a-z0-9-]*\)".*/\1/p' services/etl/src/grocery_load.py)
 # Git Bash on Windows usually has python but not python3.
@@ -124,20 +135,28 @@ if [ -f "$api/$profiles_copy" ]; then
   fi
 fi
 
-# build <chain> <rules file or ""> <dir>: both seeds' trees with the sim,
+# sim_tree <chain> <seed> <start> <days> <name>: init and backfill one
+# tree into $work/<name> (init and backfill share the seed, because the
+# promotion schedule depends on the init seed).
+sim_tree() {
+  local chain=$1 seed=$2 start=$3 days=$4 name=$5
+  env -u KNOT_SHORE_DB_URL "$SIM_PYTHON" -m knot_shore init --chain "$chain" --seed "$seed" \
+    --output "$work/$name" \
+  && env -u KNOT_SHORE_DB_URL "$SIM_PYTHON" -m knot_shore backfill --chain "$chain" \
+    --seed "$seed" --start-date "$start" --days "$days" --output "$work/$name"
+}
+
+# build <chain> <rules file or ""> <dir>: the three trees with the sim
+# (seeds 42 and 43 over the frozen window, and the later seed-42 tree),
 # then the canonical files with the ETL into <dir>.
 build() {
-  local chain=$1 rules=$2 out=$3 seed pids=() rules_args=()
-  for seed in 42 43; do
-    (
-      env -u KNOT_SHORE_DB_URL "$SIM_PYTHON" -m knot_shore init --chain "$chain" --seed "$seed" \
-        --output "$work/$chain-$seed" \
-      && env -u KNOT_SHORE_DB_URL "$SIM_PYTHON" -m knot_shore backfill --chain "$chain" \
-        --seed "$seed" --start-date "$window_start" --days "$window_days" \
-        --output "$work/$chain-$seed"
-    ) >"$work/$chain-$seed.log" 2>&1 &
-    pids+=("$!")
-  done
+  local chain=$1 rules=$2 out=$3 pids=() rules_args=()
+  sim_tree "$chain" 42 "$window_start" "$window_days" "$chain-42" >"$work/$chain-42.log" 2>&1 &
+  pids+=("$!")
+  sim_tree "$chain" 43 "$window_start" "$window_days" "$chain-43" >"$work/$chain-43.log" 2>&1 &
+  pids+=("$!")
+  sim_tree "$chain" 42 "$later_start" "$later_days" "$chain-later" >"$work/$chain-later.log" 2>&1 &
+  pids+=("$!")
   for pid in "${pids[@]}"; do
     wait "$pid" || { tail -n 20 "$work/$chain"-*.log; echo "FAILED     the sim run for $chain"; return 1; }
   done
@@ -145,7 +164,10 @@ build() {
   (
     cd services/etl && "$ETL_PYTHON" scripts/build_canonical_fixtures.py \
       --sim-output-root "$work/$chain-42" --output-dir "$out" "${rules_args[@]}" \
-      --training-seed 42 --holdout-sim-output-root "$work/$chain-43" --holdout-seed 43
+      --training-seed 42 --holdout-sim-output-root "$work/$chain-43" --holdout-seed 43 \
+      --time-holdout-sim-output-root "$work/$chain-later" \
+      --time-holdout-start "$scored_start" --time-holdout-end "$scored_end" \
+      --fitted-through "$fitted_through"
   ) >"$work/$chain-build.log" 2>&1 || { tail -n 20 "$work/$chain-build.log"; echo "FAILED     the ETL build for $chain"; return 1; }
 }
 

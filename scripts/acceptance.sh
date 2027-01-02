@@ -117,7 +117,7 @@ if [ "$CHAIN" = reference-8 ]; then
   WINDOW_DAYS=731
   WINDOW_END=2025-12-31
   WINDOW_SALES=456705957.38
-  FLAGS=476
+  FLAGS=447
   STORE_DAYS=5848
   HOLDOUT_INJECTED=313
   HOLDOUT_CAUGHT=313
@@ -128,7 +128,7 @@ if [ "$CHAIN" = reference-8 ]; then
   # department) and 3 flags, all on that store-day, under the thresholds
   # in force from 2026-01-01.
   DATA_THROUGH=2026-01-03
-  DAILY_COUNTS="store=5872 department=58660 flags=479"
+  DAILY_COUNTS="store=5872 department=58660 flags=450"
   STORES_AT_END=8
   # No store opens in the rehearsal's dates; store 9 does not exist.
   OPENING=""
@@ -145,12 +145,12 @@ else
   WINDOW_DAYS=42
   WINDOW_END=2026-04-11
   WINDOW_SALES=82878080.57
-  FLAGS=78
+  FLAGS=73
   STORE_DAYS=1008
   HOLDOUT_INJECTED=44
   HOLDOUT_CAUGHT=44
   DATA_THROUGH=2026-04-14
-  DAILY_COUNTS="store=1082 department=10810 flags=85"
+  DAILY_COUNTS="store=1082 department=10810 flags=80"
   STORES_AT_END=25
   OPENING=25
   # Store 26 opens on 2026-10-19.

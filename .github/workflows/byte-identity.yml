@@ -54,9 +54,11 @@ jobs:
 
   rebuild-canonical-files:
     runs-on: ubuntu-latest
-    # Installing the sim and the ETL takes about a minute; generating both
-    # chains' two seeds and building their files took 119 s on two cores.
-    timeout-minutes: 15
+    # Installing the sim and the ETL takes about a minute. Generating both
+    # chains' two seeds and building their files took 119 s on two cores;
+    # with the time-based holdout's later tree (729 more days per chain)
+    # the rebuild took about four and a half minutes on four cores.
+    timeout-minutes: 25
     steps:
       - name: Check out repository with submodules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
