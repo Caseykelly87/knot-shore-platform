@@ -312,8 +312,10 @@ def masked(script: str, variable: str, url: str) -> set[str]:
 
 
 def test_both_database_urls_are_masked_in_parts() -> None:
+    """The daily workflow masks both URLs; the redetect workflow masks the
+    one it uses."""
     assert [variable for variable, _ in mask_scripts()] == [
-        "DATABASE_URL_DIRECT", "DATABASE_URL_EXPORT",
+        "DATABASE_URL_DIRECT", "DATABASE_URL_EXPORT", "DATABASE_URL_DIRECT",
     ]
 
 
@@ -336,3 +338,51 @@ def test_other_parts_of_three_characters_or_fewer_stay_unmasked() -> None:
     for variable, script in mask_scripts():
         values = masked(script, variable, "postgresql://ks:longer-password@db/ks")
         assert values == {"longer-password"}, variable
+
+
+def redetect_workflow() -> str:
+    return (WORKFLOWS / "redetect.yml").read_text(encoding="utf-8")
+
+
+def test_the_redetect_runs_only_by_hand_on_main_against_production() -> None:
+    """A redetect rewrites live flags, so it starts only from a dispatch,
+    only on main, with the production environment's direct URL."""
+    text = redetect_workflow()
+    triggers = text[text.index("\non:\n"):text.index("\npermissions:\n")]
+    assert "  workflow_dispatch:\n" in triggers
+    assert "schedule" not in triggers and "push" not in triggers
+    assert "if: vars.LIVE_PIPELINE_ENABLED == 'true' && github.ref == 'refs/heads/main'" in text
+    assert "    environment: production\n" in text
+    assert "DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}" in text
+    assert "secrets.DATABASE_URL\n" not in text and "DATABASE_URL_EXPORT" not in text
+
+
+def test_a_redetect_is_a_dry_run_unless_unticked() -> None:
+    text = redetect_workflow()
+    dry_run = text[text.index("      dry_run:\n"):text.index("\npermissions:\n")]
+    assert "        default: true\n" in dry_run and "        type: boolean\n" in dry_run
+    step = step_block(text, "Detect the range again")
+    assert '[ "$DRY_RUN" != true ] || args+=(--dry-run)' in step
+    assert 'daily_job.py redetect "${args[@]}"' in step
+
+
+def test_a_redetect_waits_for_the_daily_run_and_the_daily_run_for_it() -> None:
+    """The same concurrency group, never cancelled, so a redetect and a
+    daily load never run at once; the ETL's run lock covers loads started
+    anywhere else."""
+    for text in (daily(), redetect_workflow()):
+        assert "\nconcurrency:\n  group: daily-pipeline\n  cancel-in-progress: false\n" in text
+
+
+def test_only_a_kept_redetect_dispatches_the_daily_run() -> None:
+    """A kept change is followed by the mart rebuild, the page refresh and
+    the export, which the daily workflow does; a dry run dispatches
+    nothing. Only this job's token may dispatch, and only workflows."""
+    text = redetect_workflow()
+    step = step_block(text, "Dispatch the daily workflow to rebuild, refresh and export")
+    assert "if: steps.redetect.outputs.dry_run == 'false'" in step
+    assert "gh workflow run daily-pipeline.yml" in step and "-f trigger=manual" in step
+    assert "-f target=production" in step
+    assert text.count("actions: write") == 1
+    assert "      actions: write\n" in text
+    assert "contents: write" not in text

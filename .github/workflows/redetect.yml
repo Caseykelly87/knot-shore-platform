@@ -1,0 +1,139 @@
+name: redetect
+
+# Detects a loaded date range of the production database again, with the
+# pinned ETL's rules for the chain the database holds, and rewrites only
+# the dates whose flags change (the ETL's grocery_cli redetect,
+# src/redetect.py). The daily run never does this; it is started by hand,
+# after a change to the detection rules, from the Actions page, on main.
+#
+# A dispatch is a dry run unless dry_run is unticked: the ETL makes every
+# change inside one transaction and rolls it back, run row included, and
+# the job summary shows the flags per rule before and after, the dates
+# whose flags would change and the triage rows that would be left without
+# their flag. Run the dry run first and keep the change only once the
+# owner has approved those counts (docs/runbook.md, Detecting a range
+# again).
+#
+# A kept run writes one ops.pipeline_runs row (trigger manual) with the
+# range and the changes in its detail. The changed dates' store and
+# department rows take the run's load_id, so the incremental marts rebuild
+# those dates. The job then dispatches the daily workflow (trigger
+# manual), which waits for this run to finish and does the rest: it loads
+# any missing date, rebuilds the marts, refreshes and checks the portal's
+# pages and exports to BigQuery.
+#
+# The same concurrency group as the daily workflow, so neither starts
+# while the other runs, and the ETL's run lock besides, so a load started
+# anywhere else stops this run (exit 3, nothing changed). The database
+# URL is the production environment's DATABASE_URL_DIRECT, a direct
+# connection, because the run lock belongs to the session.
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: "First loaded business date to detect again, YYYY-MM-DD."
+        required: true
+        type: string
+      end:
+        description: "Last loaded business date to detect again, YYYY-MM-DD."
+        required: true
+        type: string
+      dry_run:
+        description: "Report the flags per rule before and after and keep nothing. Untick only after the counts are approved."
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-pipeline
+  cancel-in-progress: false
+
+jobs:
+  redetect:
+    if: vars.LIVE_PIPELINE_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # To dispatch the daily workflow after a kept run.
+      actions: write
+    env:
+      ETL_DIR: ${{ github.workspace }}/services/etl
+      ETL_PY: ${{ github.workspace }}/.venv-etl/bin/python
+      LOG_FORMAT: json
+      KS_CHAIN: ${{ vars.KS_CHAIN || 'knot-shore' }}
+    steps:
+      - name: Check the settings and mask the parts of the database URL
+        shell: bash
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+        run: |
+          if [ -z "$DATABASE_URL_DIRECT" ]; then
+            echo "::error::Not set in the production environment: DATABASE_URL_DIRECT (see docs/runbook.md, First-time setup)"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os
+          from urllib.parse import unquote, urlsplit
+          parts = urlsplit(os.environ["DATABASE_URL_DIRECT"].strip())
+          values = {parts.username, parts.hostname, parts.path.lstrip("/")}
+          values |= {unquote(v) for v in values if v}
+          masked = {v for v in values if v and len(v) > 3}
+          if parts.password:
+              masked |= {parts.password, unquote(parts.password)}
+          for value in sorted(masked):
+              print(f"::add-mask::{value}")
+          PY
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out the pinned ETL
+        shell: bash
+        run: git submodule update --init services/etl
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the ETL
+        shell: bash
+        run: |
+          python -m venv .venv-etl
+          .venv-etl/bin/pip install --disable-pip-version-check -q -r services/etl/requirements.txt
+
+      # Exit 3: another grocery load holds the run lock, and nothing
+      # changed. Any other failure of a kept run is recorded in its run
+      # row; a dry run keeps no row.
+      - name: Detect the range again
+        id: redetect
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          START: ${{ inputs.start }}
+          END: ${{ inputs.end }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--start "$START" --end "$END" --trigger manual)
+          [ "$DRY_RUN" != true ] || args+=(--dry-run)
+          "$ETL_PY" scripts/daily_job.py redetect "${args[@]}"
+
+      # The daily workflow is in this run's concurrency group, so it starts
+      # once this run has finished.
+      - name: Dispatch the daily workflow to rebuild, refresh and export
+        if: steps.redetect.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh workflow run daily-pipeline.yml --repo "$REPO" --ref main -f trigger=manual -f target=production
+          echo "Dispatched the daily workflow (trigger manual): it rebuilds the marts, refreshes the portal's pages and exports to BigQuery once this run ends." >> "$GITHUB_STEP_SUMMARY"
