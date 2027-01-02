@@ -12,7 +12,7 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0006](0006-one-repository-per-service.md) | One repository per service, joined by submodule pins |
 | [0007](0007-one-shot-batch-regeneration.md) | One-shot batch regeneration in the compose stack (partly superseded by 0009 and 0011) |
 | [0008](0008-hosting-on-free-tiers.md) | Hosting the live system on Vercel, Cloud Run, Neon and GitHub Actions free tiers, and not on GitHub Pages |
-| [0009](0009-daily-pipeline-design.md) | The daily pipeline: one transform path, landing tables that keep duplicates, gap-fill and a non-blocking macro refresh |
+| [0009](0009-daily-pipeline-design.md) | The daily pipeline: one transform path, landing tables that keep duplicates, gap-fill and a non-blocking macro refresh (its landing key sentence replaced by 0020) |
 | [0010](0010-sim-on-bundled-economic-fixture.md) | The simulator stays on its bundled economic fixture (now its only source) |
 | [0011](0011-dbt-on-postgres.md) | dbt runs on Postgres only, granting the marts to the API's read role |
 | [0012](0012-dated-threshold-revision.md) | Detection thresholds revised from 2026-01-01, and how the drift was noticed |
@@ -23,3 +23,4 @@ Short records of the choices that shape this platform. Each says what the situat
 | [0017](0017-switch-the-live-chain-through-a-rebuilt-branch.md) | The live chain is switched by building its history in a Neon branch, checking it through an untrafficked API revision and pointing the settings at it |
 | [0018](0018-nightly-bigquery-export.md) | Each night a separate, non-fatal job copies the database to BigQuery with batch loads and builds same-store sales there, every query capped in bytes billed |
 | [0019](0019-signed-in-triage-on-the-portal-subdomain.md) | Signed-in exception triage: Clerk on the portal's subdomain only, state in Postgres under row-level security with a trigger-written audit log, one API entry point, a sandbox-only demo |
+| [0020](0020-landing-keys-without-a-department-natural-key.md) | Unique keys on the landing tables: store-day, flag and row position; department rows keep the sim's exact duplicates and get no natural key |
